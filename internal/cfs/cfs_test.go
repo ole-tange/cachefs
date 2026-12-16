@@ -836,3 +836,22 @@ func TestNoDirMergeAfterOwnChanges(t *testing.T) {
 		t.Fatalf("%d directories re-checked against backing", n)
 	}
 }
+
+func TestNoUploadOfDeletedOpenFile(t *testing.T) {
+	e := newEnv(t, Config{FlushDelay: time.Hour})
+	e.mount()
+	f, err := os.Create(e.m("tmp"))
+	must(t, err)
+	_, err = f.Write(bytes.Repeat([]byte("x"), 3<<20))
+	must(t, err)
+	must(t, os.Remove(e.m("tmp")))
+	e.ctl("sync")
+	st := e.ctl("status")
+	if !strings.Contains(st, "uploaded_bytes       0\n") || !strings.Contains(st, "skipped_uploads      1\n") {
+		t.Fatalf("status: %s", st)
+	}
+	if _, err := os.Stat(e.b("tmp")); err == nil {
+		t.Fatal("deleted file still in backing")
+	}
+	f.Close()
+}

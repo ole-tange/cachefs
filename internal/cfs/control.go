@@ -202,6 +202,7 @@ func (cfs *FS) Status() string {
 		}
 	}
 	p("flushed_ops", cfs.flushedOps.Load())
+	p("skipped_uploads", cfs.skippedUploads.Load())
 	p("flush_ops_per_s", fmt.Sprintf("%.1f", cfs.flushRate()))
 	return b.String()
 }

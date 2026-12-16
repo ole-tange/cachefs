@@ -125,10 +125,13 @@ type FS struct {
 
 	curOp      atomic.Pointer[curOp]
 	flushedOps atomic.Int64
-	upDone     atomic.Int64 // bytes of the current upload written
-	upTotal    atomic.Int64 // dirty bytes of the current upload
-	rateMu     sync.Mutex
-	rate       float64
+	// skippedUploads counts data records not uploaded because the file
+	// was deleted before the flush.
+	skippedUploads atomic.Int64
+	upDone         atomic.Int64 // bytes of the current upload written
+	upTotal        atomic.Int64 // dirty bytes of the current upload
+	rateMu         sync.Mutex
+	rate           float64
 
 	stackMu sync.Mutex
 	stack   string

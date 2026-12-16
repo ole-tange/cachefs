@@ -387,9 +387,19 @@ func utimes(p string, r *Record) error {
 func (fs *FS) upload(r *Record) error {
 	st := fs.stateByIno(r.Ino, r.Gen)
 	if st == nil {
+		fs.skippedUploads.Add(1)
 		return nil // deleted since
 	}
 	defer fs.putState(st)
+	st.mu.Lock()
+	gone := st.gonePend
+	st.mu.Unlock()
+	if gone {
+		// Last name removed while still open: the unlink follows in
+		// the journal, so the data would only be thrown away there.
+		fs.skippedUploads.Add(1)
+		return nil
+	}
 	bs := fs.bs
 
 	st.mu.Lock()
