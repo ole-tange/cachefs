@@ -120,7 +120,11 @@ type FS struct {
 	flushedOps atomic.Int64
 	rateMu     sync.Mutex
 	rate       float64
-	wg         sync.WaitGroup
+
+	stackMu sync.Mutex
+	stack   string
+	stackAt time.Time
+	wg      sync.WaitGroup
 }
 
 // New opens (or creates) the cache directory and prepares the file

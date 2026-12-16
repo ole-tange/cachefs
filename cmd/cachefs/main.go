@@ -121,6 +121,15 @@ func main() {
 	c.Start()
 	log.Printf("cachefs %s: mounted %s on %s (cache %s)", cfs.VersionString(), flag.Arg(0), flag.Arg(2), flag.Arg(1))
 
+	// SIGUSR1 writes a goroutine dump to the log, for bug reports.
+	usr1 := make(chan os.Signal, 1)
+	signal.Notify(usr1, syscall.SIGUSR1)
+	go func() {
+		for range usr1 {
+			log.Printf("goroutine dump:\n%s", c.Stacks())
+		}
+	}()
+
 	sig := make(chan os.Signal, 1)
 	signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM)
 	go func() {

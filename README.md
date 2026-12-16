@@ -49,6 +49,7 @@ cat MOUNTPOINT/.cachefs/resume   # genoptag
 cat MOUNTPOINT/.cachefs/version  # version af den kørende cachefs
 cachefs -version                 # version af binæren
 cat MOUNTPOINT/.cachefs/stacks   # goroutine-dump, hvis flush hænger (til fejlrapporter)
+kill -USR1 PID                   # samme dump i loggen, uden at stoppe cachefs
 ```
 
 Under flush logges fremgangen hvert 30. sekund. Hænger en enkelt operation mod

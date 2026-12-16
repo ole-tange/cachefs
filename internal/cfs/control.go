@@ -104,6 +104,8 @@ func (cfs *FS) ctlSize(name string) uint64 {
 		return uint64(len(cfs.Status()))
 	case "version":
 		return uint64(len(VersionString()) + 1)
+	case "stacks":
+		return uint64(len(cfs.stackSnapshot(true)))
 	}
 	return 0
 }
@@ -136,7 +138,7 @@ func (f *ctlFile) Open(ctx context.Context, flags uint32) (fs.FileHandle, uint32
 	case "version":
 		content = VersionString() + "\n"
 	case "stacks":
-		content = stacks()
+		content = f.cfs.stackSnapshot(false)
 	}
 	return &ctlHandle{data: []byte(content)}, fuse.FOPEN_DIRECT_IO, 0
 }
@@ -209,6 +211,22 @@ func stacks() string {
 		}
 		buf = make([]byte, 2*len(buf))
 	}
+}
+
+// Stacks returns a dump of all goroutines.
+func (cfs *FS) Stacks() string { return stacks() }
+
+// stackSnapshot returns a goroutine dump. The dump taken for stat is
+// reused by the open that follows, so the size shown matches the
+// content on kernels that do not honour direct I/O.
+func (cfs *FS) stackSnapshot(fresh bool) string {
+	cfs.stackMu.Lock()
+	defer cfs.stackMu.Unlock()
+	if fresh || time.Since(cfs.stackAt) > 2*time.Second {
+		cfs.stack = stacks()
+		cfs.stackAt = time.Now()
+	}
+	return cfs.stack
 }
 
 // PendingOps returns the number of journal records not yet applied.
