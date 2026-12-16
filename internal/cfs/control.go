@@ -53,6 +53,7 @@ var ctlFiles = []string{"sync", "flush", "pause", "resume", "status"}
 func (d *ctlDir) Getattr(ctx context.Context, f fs.FileHandle, out *fuse.AttrOut) syscall.Errno {
 	out.Mode = syscall.S_IFDIR | 0555
 	out.Ino = ctlIno
+	out.Nlink = 2
 	return 0
 }
 
@@ -62,6 +63,8 @@ func (d *ctlDir) Lookup(ctx context.Context, name string, out *fuse.EntryOut) (*
 			ino := uint64(ctlIno + 1 + i)
 			out.Attr.Mode = syscall.S_IFREG | 0444
 			out.Attr.Ino = ino
+			out.Attr.Nlink = 1
+			out.Attr.Size = d.cfs.ctlSize(name)
 			out.SetEntryTimeout(0)
 			out.SetAttrTimeout(0)
 			return d.NewInode(ctx, &ctlFile{cfs: d.cfs, name: name}, fs.StableAttr{Mode: syscall.S_IFREG, Ino: ino}), 0
@@ -80,8 +83,23 @@ func (d *ctlDir) Readdir(ctx context.Context) (fs.DirStream, syscall.Errno) {
 
 func (f *ctlFile) Getattr(ctx context.Context, fh fs.FileHandle, out *fuse.AttrOut) syscall.Errno {
 	out.Mode = syscall.S_IFREG | 0444
-	out.Size = 0
+	out.Nlink = 1
+	if h, ok := fh.(*ctlHandle); ok {
+		out.Size = uint64(len(h.data))
+	} else {
+		out.Size = f.cfs.ctlSize(f.name)
+	}
 	out.SetTimeout(0)
+	return 0
+}
+
+// ctlSize is the size shown for a control file. Reads are direct I/O,
+// but some kernels and tools trust the size, so status reports its
+// real length. The action files show 0: stat must not trigger them.
+func (cfs *FS) ctlSize(name string) uint64 {
+	if name == "status" {
+		return uint64(len(cfs.Status()))
+	}
 	return 0
 }
 
