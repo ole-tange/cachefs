@@ -3,10 +3,15 @@
 PREFIX ?= /usr/local
 BINDIR ?= $(PREFIX)/bin
 GO ?= go
-VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
+# Releases are numbered YYYYMMDD; if that number is taken, it is
+# incremented until it is free (make release). A build that is not the
+# release commit gets +<commit> appended.
+RELEASE := $(shell cat VERSION 2>/dev/null || echo 0)
+COMMIT := $(shell git describe --always --dirty --exclude '*' 2>/dev/null)
+VERSION ?= $(shell if [ "$$(git describe --tags --exact-match --dirty 2>/dev/null)" = "$(RELEASE)" ]; then echo $(RELEASE); else echo $(RELEASE)+$(COMMIT); fi)
 LDFLAGS = -X github.com/prosole/cachefs/internal/cfs.Version=$(VERSION)
 
-.PHONY: all build test test-race test-long vet fmt install uninstall clean
+.PHONY: release all build test test-race test-long vet fmt install uninstall clean
 
 all: build
 
@@ -39,3 +44,10 @@ uninstall:
 
 clean:
 	rm -f cachefs
+
+# Make a release: write the next free YYYYMMDD to VERSION, commit and tag.
+release:
+	@test -z "$$(git status --porcelain)" || { echo "commit your changes first" >&2; exit 1; }
+	@n=$$(date +%Y%m%d); while git rev-parse -q --verify "refs/tags/$$n" >/dev/null; do n=$$((n+1)); done; \
+	echo $$n > VERSION; git add VERSION; git commit -q -m "Release $$n"; git tag -a $$n -m "cachefs $$n"; \
+	echo "released $$n (push with: git push && git push origin $$n)"
