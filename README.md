@@ -68,9 +68,12 @@ sudo CFS_TEST_BACKING=/mnt/sshfs go test ./internal/cfs/
 CFS_TEST_SEEDS=40 sudo go test -run TestRandomOps ./internal/cfs/
 ```
 
-Stresstest af flusheren (kræver desuden GNU parallel og shuf):
+Stresstest af flusheren (kræver desuden GNU parallel og shuf). Den er en
+del af `make test` (`go test ./test/`, ca. 25 sekunder, springes over med
+`-short` eller hvis værktøjerne mangler) og kan også køres alene:
 
 ```
+sudo make test-stress                              # kun stresstesten
 test/stress-race.sh                                # ca. 15 sekunder
 FLUSH_JOBS=32 BLOCK_SIZE=4K PLAIN_RENAME=1 RESTART_EVERY=3 test/stress-race.sh
 ```

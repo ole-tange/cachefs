@@ -9,7 +9,7 @@ GO ?= go
 VERSION ?= $(shell cat VERSION 2>/dev/null || echo 0)
 LDFLAGS = -X github.com/prosole/cachefs/internal/cfs.Version=$(VERSION)
 
-.PHONY: bump all build test test-race test-long vet fmt install uninstall clean
+.PHONY: bump all build test test-race test-long test-stress vet fmt install uninstall clean
 
 all: build
 
@@ -21,6 +21,10 @@ build:
 # directory on another file system (sshfs, NFS, ...).
 test:
 	$(GO) test -count=1 ./...
+
+# Stresstest af flusheren (test/stress-race.sh); også en del af "test".
+test-stress:
+	$(GO) test -count=1 -v ./test/
 
 test-race:
 	$(GO) test -count=1 -race ./...
