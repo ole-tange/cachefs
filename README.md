@@ -67,3 +67,18 @@ sudo make test                                     # backing på samme fs
 sudo CFS_TEST_BACKING=/mnt/sshfs go test ./internal/cfs/
 CFS_TEST_SEEDS=40 sudo go test -run TestRandomOps ./internal/cfs/
 ```
+
+Stresstest af flusheren (kræver desuden GNU parallel og shuf):
+
+```
+test/stress-race.sh                                # ca. 15 sekunder
+FLUSH_JOBS=32 BLOCK_SIZE=4K PLAIN_RENAME=1 RESTART_EVERY=3 test/stress-race.sh
+```
+
+Scriptet bygger cachefs, monterer med `-debug-slow-flush` og kører i flere
+runder mange `mv` af mapper og `>>` til filer parallelt, flere kopier ad
+gangen. Efter `.cachefs/sync` skal mountet og BACKING være ens (navne, typer,
+rettigheder, størrelser, indhold og mtime), også efter umount og nyt mount, og
+ingen tilføjede linjer må mangle. Indstillingerne (`ROUNDS`, `COPIES`,
+`FLUSH_JOBS`, ...) står øverst i scriptet. Ved forskelle vises de, exit-status
+er 1, og arbejdsmappen med log bevares.
