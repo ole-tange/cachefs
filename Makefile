@@ -48,6 +48,6 @@ clean:
 # Make a release: write the next free YYYYMMDD to VERSION, commit and tag.
 release:
 	@test -z "$$(git status --porcelain)" || { echo "commit your changes first" >&2; exit 1; }
-	@n=$$(date +%Y%m%d); while git rev-parse -q --verify "refs/tags/$$n" >/dev/null; do n=$$((n+1)); done; \
+	@git fetch -q --tags 2>/dev/null; n=$$(date +%Y%m%d); while git rev-parse -q --verify "refs/tags/$$n" >/dev/null; do n=$$((n+1)); done; \
 	echo $$n > VERSION; git add VERSION; git commit -q -m "Release $$n"; git tag -a $$n -m "cachefs $$n"; \
 	echo "released $$n (push with: git push && git push origin $$n)"
