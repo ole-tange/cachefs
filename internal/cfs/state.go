@@ -39,6 +39,7 @@ type fileState struct {
 	metaDirty bool // in-memory meta is newer than the meta file
 	dataDirty bool // data written since last fdatasync
 	queued    bool // a data record for this file is pending in the journal
+	uploading int  // uploads of this file running right now
 	truncGen  uint64
 	evictGen  uint64
 	blockVer  map[int64]uint64

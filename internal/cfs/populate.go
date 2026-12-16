@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 
 	"golang.org/x/sys/unix"
@@ -74,6 +75,7 @@ func (fs *FS) ensureListed(ino uint64, rel string) syscall.Errno {
 	defer d.Close()
 	for {
 		names, err := d.Readdirnames(4096)
+		var todo []string
 		for _, name := range names {
 			if rel == "" && name == fs.cfg.CtlName {
 				continue
@@ -82,7 +84,19 @@ func (fs *FS) ensureListed(ino uint64, rel string) syscall.Errno {
 			if unix.Lstat(fs.cpath(joinPath(rel, name)), &st) == nil {
 				continue
 			}
-			if e := fs.placeholder(rel, brel, name); e != 0 && e != syscall.ENOENT {
+			todo = append(todo, name)
+		}
+		// The backing stats are the slow part over a network: ask
+		// for many at once. Placeholders are then made in order.
+		sts, errs := fs.lstatMany(brel, todo)
+		for i, name := range todo {
+			if errs[i] != nil {
+				if e := errnoOf(errs[i]); e != syscall.ENOENT {
+					return e
+				}
+				continue
+			}
+			if e := fs.placeholderStat(rel, brel, name, &sts[i]); e != 0 && e != syscall.ENOENT {
 				return e
 			}
 		}
@@ -146,12 +160,18 @@ func (fs *FS) lookupEntry(dirIno uint64, rel, name string) syscall.Errno {
 // placeholder creates cache entry rel/name from backing entry
 // brel/name. Caller holds the directory lock and has acquired brel (Journal.Acquire).
 func (fs *FS) placeholder(rel, brel, name string) syscall.Errno {
-	bp := fs.bpath(joinPath(brel, name))
-	cp := fs.cpath(joinPath(rel, name))
 	var st unix.Stat_t
-	if err := unix.Lstat(bp, &st); err != nil {
+	if err := unix.Lstat(fs.bpath(joinPath(brel, name)), &st); err != nil {
 		return errnoOf(err)
 	}
+	return fs.placeholderStat(rel, brel, name, &st)
+}
+
+// placeholderStat is placeholder with the backing entry's stat known.
+func (fs *FS) placeholderStat(rel, brel, name string, bst *unix.Stat_t) syscall.Errno {
+	bp := fs.bpath(joinPath(brel, name))
+	cp := fs.cpath(joinPath(rel, name))
+	st := *bst
 	mode := st.Mode & 07777
 	typ := st.Mode & unix.S_IFMT
 	override := false
@@ -369,4 +389,24 @@ func saveTimes(p string) (savedTimes, error) {
 
 func restoreTimes(p string, t savedTimes) {
 	unix.UtimesNanoAt(unix.AT_FDCWD, p, t[:], unix.AT_SYMLINK_NOFOLLOW)
+}
+
+// lstatMany stats brel/name for all names in the backing directory,
+// with up to 32 calls in flight.
+func (fs *FS) lstatMany(brel string, names []string) ([]unix.Stat_t, []error) {
+	sts := make([]unix.Stat_t, len(names))
+	errs := make([]error, len(names))
+	var wg sync.WaitGroup
+	sem := make(chan struct{}, 32)
+	for i, name := range names {
+		wg.Add(1)
+		sem <- struct{}{}
+		go func(i int, name string) {
+			defer wg.Done()
+			defer func() { <-sem }()
+			errs[i] = unix.Lstat(fs.bpath(joinPath(brel, name)), &sts[i])
+		}(i, name)
+	}
+	wg.Wait()
+	return sts, errs
 }

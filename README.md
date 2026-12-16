@@ -28,6 +28,7 @@ cachefs [flag] BACKING CACHE MOUNTPOINT
 | `-cache-size` | `0` | max cachede data; 0 = 50 % af fri plads i CACHE |
 | `-read-ahead` | `2` | ekstra blokke ved sekventiel læsning |
 | `-flush-delay` | `5s` | hvor længe ændringer venter, før de skrives til BACKING |
+| `-flush-jobs` | `8` | hvor mange uafhængige operationer der skrives til BACKING samtidig |
 | `-paused` / `-resume` | | start med pause / fjern en gemt pause |
 | `-offline` | `false` | tjek ikke cachede filer mod BACKING efter mount |
 | `-ttl` | `1h` | kernens cachetid for navne og attributter |

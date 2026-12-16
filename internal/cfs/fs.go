@@ -125,7 +125,8 @@ type FS struct {
 	stop     chan struct{}
 	stopOnce sync.Once
 
-	curOp      atomic.Pointer[curOp]
+	curMu      sync.Mutex
+	curOps     map[uint64]curOp
 	flushedOps atomic.Int64
 	// skippedUploads counts data records not uploaded because the file
 	// was deleted before the flush.

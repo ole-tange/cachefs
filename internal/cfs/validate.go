@@ -33,16 +33,27 @@ func (fs *FS) validate(st *fileState, rel string) bool {
 		return false
 	}
 
-	st.mu.Lock()
-	h := st.metaHdr
-	dirty := st.queued
-	for b := int64(0); !dirty && b < int64(len(st.bitmap))*4; b++ {
-		dirty = st.bits(b) == bDirty
+	// Local changes, queued or being uploaded, win: nothing to check.
+	// Looked at again once the backing path is held, since an upload
+	// may have started in between.
+	localChanges := func() bool {
+		// queued is not kept when the state is dropped from memory.
+		if fs.j.HasData(st.ino) {
+			return true
+		}
+		st.mu.Lock()
+		defer st.mu.Unlock()
+		if st.queued || st.uploading > 0 {
+			return true
+		}
+		for b := int64(0); b < int64(len(st.bitmap))*4; b++ {
+			if st.bits(b) == bDirty {
+				return true
+			}
+		}
+		return false
 	}
-	var cst unix.Stat_t
-	unix.Fstat(st.fd, &cst)
-	st.mu.Unlock()
-	if dirty {
+	if localChanges() {
 		return false
 	}
 
@@ -55,6 +66,23 @@ func (fs *FS) validate(st *fileState, rel string) bool {
 	fs.j.Release(brel)
 	if err != nil {
 		fs.log.Printf("check %q against backing: %v", rel, err)
+		return false
+	}
+	if localChanges() {
+		return false
+	}
+	st.mu.Lock()
+	h := st.metaHdr
+	var cst unix.Stat_t
+	unix.Fstat(st.fd, &cst)
+	st.mu.Unlock()
+	// We changed it ourselves and the new snapshot is not taken yet.
+	fs.snapMu.Lock()
+	_, own := fs.snapPend[st.ino]
+	delete(fs.snapPend, st.ino)
+	fs.snapMu.Unlock()
+	if own {
+		fs.refreshSnap(st.ino, &b, brel)
 		return false
 	}
 	var changed bool

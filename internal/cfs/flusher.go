@@ -22,8 +22,9 @@ import (
 func (fs *FS) flushLoop() {
 	defer fs.wg.Done()
 	var workers sync.WaitGroup
-	defer workers.Wait()
+	// Runs after the workers are done: their snapshots must be in.
 	defer fs.flushSnaps()
+	defer workers.Wait()
 	jobs := fs.cfg.FlushJobs
 	if jobs < 1 {
 		jobs = 1
@@ -75,6 +76,7 @@ func (fs *FS) flushLoop() {
 			defer func() { <-sem }()
 			fs.setCurrentOp(r)
 			err := fs.apply(r)
+			fs.clearCurrentOp(r)
 			if err == errStopping {
 				fs.j.Done(r, err, 0)
 				return
@@ -110,22 +112,36 @@ type curOp struct {
 }
 
 func (fs *FS) setCurrentOp(r *Record) {
-	if r == nil {
-		fs.curOp.Store(nil)
-		return
-	}
 	d := fmt.Sprintf("%s %q", r.Op, r.P)
 	if r.P2 != "" {
 		d += fmt.Sprintf(" -> %q", r.P2)
 	}
-	fs.curOp.Store(&curOp{d, time.Now()})
+	fs.curMu.Lock()
+	if fs.curOps == nil {
+		fs.curOps = map[uint64]curOp{}
+	}
+	fs.curOps[r.Seq] = curOp{d, time.Now()}
+	fs.curMu.Unlock()
 }
 
+func (fs *FS) clearCurrentOp(r *Record) {
+	fs.curMu.Lock()
+	delete(fs.curOps, r.Seq)
+	fs.curMu.Unlock()
+}
+
+// currentOp returns the longest-running operation the flush workers
+// are applying right now, or "" when none is running.
 func (fs *FS) currentOp() (string, time.Time) {
-	if c := fs.curOp.Load(); c != nil {
-		return c.desc, c.since
+	fs.curMu.Lock()
+	defer fs.curMu.Unlock()
+	var c curOp
+	for _, o := range fs.curOps {
+		if c.desc == "" || o.since.Before(c.since) {
+			c = o
+		}
 	}
-	return "", time.Time{}
+	return c.desc, c.since
 }
 
 // flushRate is flushed operations per second over the last progress
@@ -162,6 +178,10 @@ func (fs *FS) progressLoop() {
 			fs.log.Printf("flush: %d operations done in %v (%.1f MB uploaded), %d left", done-last, every, float64(up-lastUp)/1e6, n)
 		} else if op != "" && time.Since(since) > every {
 			fs.log.Printf("flush: %s has run for %.0fs; backing directory slow or hung? (cat .cachefs/stacks for details)", op, time.Since(since).Seconds())
+		} else if op == "" && n > 0 {
+			if rd := fs.j.Readers(); len(rd) > 0 {
+				fs.log.Printf("flush: %d operations waiting while files are read from backing: %s", n, strings.Join(rd, ", "))
+			}
 		}
 		last, lastUp = done, up
 	}
@@ -247,6 +267,10 @@ func (fs *FS) flushSnaps() {
 	for ino, p := range pend {
 		var b unix.Stat_t
 		if unix.Lstat(fs.bpath(p), &b) != nil {
+			// Gone under that name. A hard link may live on under
+			// another one we do not know: forget the snapshot, so the
+			// next check compares size and mtime only.
+			fs.dropSnap(ino)
 			continue
 		}
 		if t := b.Mode & unix.S_IFMT; t == unix.S_IFREG || t == unix.S_IFDIR {
@@ -281,6 +305,29 @@ func (fs *FS) refreshSnap(ino uint64, b *unix.Stat_t, p string) {
 	}
 	fs.checkBackingIno(h, b, p)
 	h.setSnap(b, fs.mountID)
+	fs.mcache.put(ino, h)
+	fs.writeMetaFile(ino, encodeMeta(fs.bs, h, bm), false)
+}
+
+// dropSnap forgets the backing snapshot of cache inode ino.
+func (fs *FS) dropSnap(ino uint64) {
+	fs.statesMu.Lock()
+	st := fs.states[ino]
+	fs.statesMu.Unlock()
+	if st != nil {
+		st.mu.Lock()
+		if st.flags&fSnap != 0 {
+			st.flags &^= fSnap
+			st.metaDirty = true
+		}
+		st.mu.Unlock()
+		return
+	}
+	h, bm, err := fs.readMetaFile(ino)
+	if err != nil || h.flags&fSnap == 0 {
+		return
+	}
+	h.flags &^= fSnap
 	fs.mcache.put(ino, h)
 	fs.writeMetaFile(ino, encodeMeta(fs.bs, h, bm), false)
 }
@@ -461,6 +508,14 @@ func (fs *FS) upload(r *Record) error {
 
 	st.mu.Lock()
 	st.queued = false
+	// Until the upload is done, the backing file is neither the old
+	// nor the new version: validate must not compare against it.
+	st.uploading++
+	defer func() {
+		st.mu.Lock()
+		st.uploading--
+		st.mu.Unlock()
+	}()
 	size := st.sizeLocked()
 	bsize := st.backingSize
 	tgen := st.truncGen

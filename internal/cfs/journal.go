@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -90,6 +91,8 @@ type Journal struct {
 	// renames counts pending rename records, so translation can be
 	// skipped in the common case.
 	renames int
+	// dataPend counts the data records per inode not popped yet.
+	dataPend map[uint64]int
 	dirtyW  bool  // buffered data not yet written+fsynced
 	closing bool  // WaitChange returns at once
 	merged  int64 // records saved by compaction
@@ -170,9 +173,13 @@ func OpenJournal(dir string) (*Journal, error) {
 		}
 	}
 	j.renames = 0
+	j.dataPend = map[uint64]int{}
 	for _, r := range j.pending {
 		if r.Op == OpRename {
 			j.renames++
+		}
+		if r.Op == OpData {
+			j.dataPend[r.Ino]++
 		}
 	}
 
@@ -235,6 +242,12 @@ func (j *Journal) Append(r *Record) error {
 	}
 	j.dirtyW = true
 	j.pending = append(j.pending, r)
+	if r.Op == OpData {
+		if j.dataPend == nil {
+			j.dataPend = map[uint64]int{}
+		}
+		j.dataPend[r.Ino]++
+	}
 	if r.Op == OpRename {
 		j.renames++
 	}
@@ -353,7 +366,17 @@ func (j *Journal) Next(window int, eligible func(*Record) bool) *Record {
 	defer j.mu.Unlock()
 	now := time.Now()
 	var blockers []string
+	// Records about one object go in journal order even under
+	// different names (hard links): two uploads of one file must not
+	// overlap.
+	var inos map[uint64]bool
 	block := func(r *Record) {
+		if r.Ino != 0 {
+			if inos == nil {
+				inos = map[uint64]bool{}
+			}
+			inos[r.Ino] = true
+		}
 		blockers = append(blockers, r.P)
 		if r.P2 != "" {
 			blockers = append(blockers, r.P2)
@@ -373,7 +396,7 @@ func (j *Journal) Next(window int, eligible func(*Record) bool) *Record {
 		if !eligible(r) {
 			break
 		}
-		if now.Before(r.notBefore) || relatedAny(r.P, blockers) || r.P2 != "" && relatedAny(r.P2, blockers) {
+		if now.Before(r.notBefore) || r.Ino != 0 && inos[r.Ino] || relatedAny(r.P, blockers) || r.P2 != "" && relatedAny(r.P2, blockers) {
 			block(r)
 			continue
 		}
@@ -441,6 +464,11 @@ func (j *Journal) Done(r *Record, err error, backoff time.Duration) error {
 		j.pending = j.pending[1:]
 		if h.Op == OpRename {
 			j.renames--
+		}
+		if h.Op == OpData {
+			if j.dataPend[h.Ino]--; j.dataPend[h.Ino] <= 0 {
+				delete(j.dataPend, h.Ino)
+			}
 		}
 		j.applied = h.Seq
 		popped = true
@@ -752,4 +780,26 @@ func writeFileAtomic(path string, data []byte) error {
 		return err
 	}
 	return os.Rename(tmp, path)
+}
+
+// Readers lists the backing paths readers hold right now (at most 5).
+func (j *Journal) Readers() []string {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	var out []string
+	for p := range j.readers {
+		out = append(out, strconv.Quote(p))
+	}
+	sort.Strings(out)
+	if len(out) > 5 {
+		out = append(out[:5], "...")
+	}
+	return out
+}
+
+// HasData reports whether a data record for inode ino is not done yet.
+func (j *Journal) HasData(ino uint64) bool {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	return j.dataPend[ino] > 0
 }
