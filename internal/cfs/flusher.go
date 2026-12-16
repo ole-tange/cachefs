@@ -25,7 +25,7 @@ func (fs *FS) flushLoop() {
 			return
 		default:
 		}
-		r := fs.j.Head()
+		r := fs.j.Take()
 		if r == nil {
 			fs.flushSnaps()
 			fs.j.WaitChange(time.Second)
@@ -179,6 +179,24 @@ func (fs *FS) apply(r *Record) error {
 			fs.snapMu.Lock()
 			fs.snapPend[ino] = p
 			fs.snapMu.Unlock()
+		}
+	}
+	if r.Op == OpRename {
+		// Deferred snapshots name paths as they were; follow the move.
+		fs.snapMu.Lock()
+		for ino, q := range fs.snapPend {
+			if n, ok := replacePrefix(q, r.P, r.P2); ok {
+				fs.snapPend[ino] = n
+			} else if r.Flags&renameExchange != 0 {
+				if n, ok := replacePrefix(q, r.P2, r.P); ok {
+					fs.snapPend[ino] = n
+				}
+			}
+		}
+		big := len(fs.snapPend) > 2000
+		fs.snapMu.Unlock()
+		if big {
+			fs.flushSnaps()
 		}
 	}
 	p := r.P

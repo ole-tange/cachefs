@@ -264,7 +264,7 @@ func (n *Node) Open(ctx context.Context, flags uint32) (fs.FileHandle, uint32, s
 		ff = 0
 		n.NotifyContent(0, 0)
 	}
-	return &fileHandle{st: st, writable: acc != syscall.O_RDONLY}, ff, 0
+	return &fileHandle{st: st, writable: acc != syscall.O_RDONLY, appendMode: flags&syscall.O_APPEND != 0}, ff, 0
 }
 
 // regIno returns the inode number for journal records about regular
@@ -668,12 +668,13 @@ func (n *Node) Rename(ctx context.Context, name string, newParent fs.InodeEmbedd
 			hasVictim = false // same file, rename is a no-op
 		}
 	}
-	var srcSt unix.Stat_t
+	var srcSt, dstSt unix.Stat_t
 	unix.Lstat(cfs.cpath(src), &srcSt)
+	dstIsNew := flags&unix.RENAME_EXCHANGE == 0 && errnoOf(unix.Lstat(cfs.cpath(dstRel), &dstSt)) == unix.ENOENT
 	if err := unix.Renameat2(unix.AT_FDCWD, cfs.cpath(src), unix.AT_FDCWD, cfs.cpath(dstRel), uint(flags)); err != nil {
 		return errnoOf(err)
 	}
-	cfs.j.Append(&Record{Op: OpRename, P: src, P2: dstRel, Flags: flags, Ino: regIno(&srcSt), Pd: n.ino(), P2d: np.ino()})
+	cfs.j.Append(&Record{Op: OpRename, P: src, P2: dstRel, Flags: flags, Ino: regIno(&srcSt), Pd: n.ino(), P2d: np.ino(), NW: dstIsNew})
 	if hasVictim {
 		cfs.removed(&victim, vh, vHasMeta)
 	}

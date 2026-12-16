@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
@@ -854,4 +855,124 @@ func TestNoUploadOfDeletedOpenFile(t *testing.T) {
 		t.Fatal("deleted file still in backing")
 	}
 	f.Close()
+}
+
+// TestRenameStorm does random nested renames of new and existing
+// entries while flushing is paused, so the journal is compacted, and
+// checks that backing ends up identical to the mount (also after the
+// journal is compacted again at load).
+func TestRenameStorm(t *testing.T) {
+	seeds := 3
+	if v, err := strconv.Atoi(os.Getenv("CFS_TEST_SEEDS")); err == nil {
+		seeds = v
+	}
+	for seed := int64(1); seed <= int64(seeds); seed++ {
+		for _, restart := range []bool{false, true} {
+			t.Run(fmt.Sprint("seed=", seed, ",restart=", restart), func(t *testing.T) {
+				renameStorm(t, seed, restart)
+			})
+		}
+	}
+}
+
+func renameStorm(t *testing.T, seed int64, restart bool) {
+	e := newEnv(t, Config{FlushDelay: time.Hour})
+	r := rand.New(rand.NewSource(seed))
+	must(t, os.MkdirAll(e.b("tmp/old"), 0755))
+	must(t, os.WriteFile(e.b("tmp/old/f"), []byte("old"), 0644))
+	e.mount()
+	e.ctl("pause")
+	var all []string
+	list := func() {
+		all = all[:0]
+		filepath.Walk(e.m("tmp"), func(p string, fi os.FileInfo, err error) error {
+			if err == nil {
+				all = append(all, p)
+			}
+			return nil
+		})
+	}
+	n := 0
+	for i := 0; i < 600; i++ {
+		list()
+		switch r.Intn(4) {
+		case 0:
+			d := all[r.Intn(len(all))]
+			if fi, err := os.Stat(d); err == nil && fi.IsDir() {
+				n++
+				if r.Intn(2) == 0 {
+					os.Mkdir(filepath.Join(d, fmt.Sprint(n)), 0755)
+				} else {
+					os.WriteFile(filepath.Join(d, fmt.Sprint(n)), []byte(fmt.Sprint(n)), 0644)
+				}
+			}
+		default:
+			src := all[r.Intn(len(all))]
+			if src == e.m("tmp") {
+				continue
+			}
+			d := all[r.Intn(len(all))]
+			if fi, err := os.Stat(d); err != nil || !fi.IsDir() {
+				continue
+			}
+			n++
+			dst := filepath.Join(d, fmt.Sprint(n))
+			if r.Intn(5) == 0 {
+				// Replace an existing entry of the same kind.
+				dst = all[r.Intn(len(all))]
+			}
+			os.Rename(src, dst) // errors (into itself etc.) are fine
+		}
+	}
+	if !strings.Contains(e.ctl("status"), "compacted_ops") {
+		t.Fatal("no compaction stats")
+	}
+	t.Logf("%s", grepLine(e.ctl("status"), "compacted_ops"))
+	if restart {
+		e.unmount()
+		e.mount()
+	}
+	e.ctl("resume")
+	e.sync()
+	compareTrees(t, "backing", e.b("tmp"), e.m("tmp"))
+}
+
+func grepLine(s, k string) string {
+	for _, l := range strings.Split(s, "\n") {
+		if strings.HasPrefix(l, k) {
+			return l
+		}
+	}
+	return ""
+}
+
+// An append that is the first access after remount must land after the
+// new content when the backing file changed meanwhile.
+func TestAppendAfterBackingChange(t *testing.T) {
+	e := newEnv(t, Config{BlockSize: 16 << 10})
+	must(t, os.WriteFile(e.b("f"), bytes.Repeat([]byte("a"), 50000), 0644))
+	e.mount()
+	if b, _ := os.ReadFile(e.m("f")); len(b) != 50000 {
+		t.Fatalf("got %d bytes", len(b))
+	}
+	e.unmount()
+	time.Sleep(10 * time.Millisecond)
+	want := bytes.Repeat([]byte("b"), 70000)
+	must(t, os.WriteFile(e.b("f"), want, 0644))
+	e.mount()
+	f, err := os.OpenFile(e.m("f"), os.O_APPEND|os.O_WRONLY, 0)
+	must(t, err)
+	_, err = f.Write([]byte("tail"))
+	must(t, err)
+	f.Close()
+	want = append(want, "tail"...)
+	b, _ := os.ReadFile(e.m("f"))
+	if !bytes.Equal(b, want) {
+		t.Fatalf("mount: %d bytes, want %d", len(b), len(want))
+	}
+	e.sync()
+	b, _ = os.ReadFile(e.b("f"))
+	if !bytes.Equal(b, want) {
+		t.Fatalf("backing: %d bytes, want %d", len(b), len(want))
+	}
 }

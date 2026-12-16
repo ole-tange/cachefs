@@ -29,6 +29,7 @@ const (
 	OpSetxattr = "setxattr"
 	OpRmxattr  = "rmxattr"
 	OpData     = "data"
+	OpNoop     = "noop" // a record cancelled by compaction
 )
 
 // Record is one journal entry. Paths are relative to the root of the
@@ -56,6 +57,9 @@ type Record struct {
 	Mtime int64  `json:"mt,omitempty"`
 	AOmit bool   `json:"ao,omitempty"`
 	MOmit bool   `json:"mo,omitempty"`
+	// NW: the rename target did not exist (a new name). Only then can
+	// the rename be merged with a later one.
+	NW bool `json:"nw,omitempty"`
 }
 
 // Journal is an append-only log of operations that still have to be
@@ -77,6 +81,10 @@ type Journal struct {
 	renames int
 	dirtyW  bool // buffered data not yet written+fsynced
 	closing bool // WaitChange returns at once
+	// inflight is the seq of the record the flusher took last; it and
+	// older records are never changed by compaction.
+	inflight uint64
+	merged   int64 // records saved by compaction
 }
 
 func OpenJournal(dir string) (*Journal, error) {
@@ -98,6 +106,7 @@ func OpenJournal(dir string) (*Journal, error) {
 
 	// Load records not yet applied. A torn last line (crash in the
 	// middle of an append) is ignored.
+	bySeq := map[uint64]int{}
 	if f, err := os.Open(j.path); err == nil {
 		sc := bufio.NewScanner(f)
 		sc.Buffer(make([]byte, 1<<20), 1<<26)
@@ -111,13 +120,33 @@ func OpenJournal(dir string) (*Journal, error) {
 			}
 			if r.Seq > j.applied {
 				rr := r
-				j.pending = append(j.pending, &rr)
-				if r.Op == OpRename {
-					j.renames++
+				if i, ok := bySeq[r.Seq]; ok {
+					// A compacted record replaces its first version.
+					j.pending[i] = &rr
+					continue
 				}
+				bySeq[r.Seq] = len(j.pending)
+				j.pending = append(j.pending, &rr)
 			}
 		}
 		f.Close()
+	}
+	// Compact what is left from the last run.
+	loaded := j.pending
+	j.pending = nil
+	for _, r := range loaded {
+		if r.Op == OpNoop {
+			continue
+		}
+		if !j.compact(r) {
+			j.pending = append(j.pending, r)
+		}
+	}
+	j.renames = 0
+	for _, r := range j.pending {
+		if r.Op == OpRename {
+			j.renames++
+		}
 	}
 
 	// Rewrite the journal with only the pending records so a torn
@@ -156,9 +185,14 @@ func OpenJournal(dir string) (*Journal, error) {
 func (j *Journal) Append(r *Record) error {
 	j.mu.Lock()
 	defer j.mu.Unlock()
+	r.Time = time.Now().UnixNano()
+	if j.compact(r) {
+		// The merged record was rewritten instead.
+		j.cond.Broadcast()
+		return nil
+	}
 	r.Seq = j.nextSeq
 	j.nextSeq++
-	r.Time = time.Now().UnixNano()
 	b, err := json.Marshal(r)
 	if err != nil {
 		return err
@@ -175,6 +209,126 @@ func (j *Journal) Append(r *Record) error {
 	}
 	j.cond.Broadcast()
 	return nil
+}
+
+// related reports whether paths a and b are the same or one is inside
+// the other.
+func related(a, b string) bool {
+	if a == b {
+		return true
+	}
+	if len(a) < len(b) {
+		a, b = b, a
+	}
+	return b == "" || strings.HasPrefix(a, b) && a[len(b)] == '/'
+}
+
+func touches(r *Record, p string) bool {
+	if related(r.P, p) {
+		return true
+	}
+	return r.P2 != "" && related(r.P2, p)
+}
+
+// compactWindow bounds how far back a merge partner is searched.
+const compactWindow = 20000
+
+// compact tries to fold rename r (B -> C) into the record that put the
+// object at B: a create at B becomes a create at C, a rename A -> B
+// becomes A -> C, and C -> B followed by B -> C cancels out. This is only
+// done when no record in between touches A, B or C (or anything inside
+// or above them), so nobody could have seen the difference, and when B
+// was a new name, so the earlier rename did not replace anything there.
+// It reports whether r was absorbed. Caller holds j.mu.
+func (j *Journal) compact(r *Record) bool {
+	if r.Op != OpRename || r.Flags != 0 || r.P == r.P2 {
+		return false
+	}
+	b, c := r.P, r.P2
+	lo := len(j.pending) - compactWindow
+	if lo < 0 {
+		lo = 0
+	}
+	for i := len(j.pending) - 1; i >= lo; i-- {
+		k := j.pending[i]
+		if k.Seq <= j.inflight {
+			return false
+		}
+		if !touches(k, b) && !touches(k, c) {
+			continue
+		}
+		var a string
+		switch {
+		case k.Op == OpRename && k.Flags == 0 && k.P2 == b && k.NW:
+			a = k.P
+		case (k.Op == OpMknod || k.Op == OpMkdir || k.Op == OpSymlink) && k.P == b && r.NW:
+			// A create cannot replace an existing C.
+		default:
+			return false
+		}
+		if a != "" {
+			for _, x := range j.pending[i+1:] {
+				if touches(x, a) {
+					return false
+				}
+			}
+		}
+		if a == c {
+			// C -> B -> C: back where it was, B never existed.
+			j.pending = append(j.pending[:i], j.pending[i+1:]...)
+			j.renames--
+			j.merged += 2
+			j.rewrite(&Record{Seq: k.Seq, Time: k.Time, Op: OpNoop})
+			return true
+		}
+		if a != "" {
+			k.P2 = c
+			k.P2d = r.P2d
+			k.NW = r.NW
+		} else {
+			k.P = c
+			k.Pd = r.P2d
+		}
+		if r.Ino != 0 {
+			k.Ino = r.Ino
+		}
+		j.merged++
+		j.rewrite(k)
+		return true
+	}
+	return false
+}
+
+// rewrite appends a new version of an already written record; the
+// loader keeps the last version of each seq. Caller holds j.mu.
+func (j *Journal) rewrite(r *Record) {
+	if j.w == nil {
+		return // loading; the journal is rewritten afterwards
+	}
+	b, _ := json.Marshal(r)
+	j.w.Write(b)
+	j.w.WriteByte('\n')
+	j.w.Flush()
+	j.dirtyW = true
+}
+
+// Take returns the oldest pending record and protects it from
+// compaction while the flusher applies it.
+func (j *Journal) Take() *Record {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	if len(j.pending) == 0 {
+		return nil
+	}
+	j.inflight = j.pending[0].Seq
+	return j.pending[0]
+}
+
+// Merged returns how many records compaction has saved.
+func (j *Journal) Merged() int64 {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	return j.merged
 }
 
 // Sync makes all appended records durable.

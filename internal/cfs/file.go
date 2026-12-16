@@ -15,7 +15,11 @@ import (
 type fileHandle struct {
 	st       *fileState
 	writable bool
-	lastEnd  int64 // end of the previous read, for sequential detection
+	// appendMode: opened with O_APPEND. Writes go to our size, not the
+	// offset from the kernel, whose idea of the size can be stale when
+	// the file changed in backing before the open.
+	appendMode bool
+	lastEnd    int64 // end of the previous read, for sequential detection
 }
 
 var _ = (fs.FileReader)((*fileHandle)(nil))
@@ -62,6 +66,11 @@ func (h *fileHandle) Read(ctx context.Context, dest []byte, off int64) (fuse.Rea
 }
 
 func (h *fileHandle) Write(ctx context.Context, data []byte, off int64) (uint32, syscall.Errno) {
+	if h.appendMode {
+		h.st.mu.Lock()
+		off = h.st.sizeLocked()
+		h.st.mu.Unlock()
+	}
 	n, e := h.st.write(data, off)
 	return uint32(n), e
 }
