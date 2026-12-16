@@ -73,9 +73,16 @@ type FS struct {
 	metaDir  string
 	linksDir string
 	isRoot   bool
-	rootIno  uint64 // inode of cache/data
-	log      *log.Logger
-	mcache   metaCache
+	euid     int
+	egid     int
+	umask    uint32
+	// noRename2: the backing directory does not support renameat2 flags.
+	noRename2 atomic.Bool
+	snapMu    sync.Mutex
+	snapPend  map[uint64]string
+	rootIno   uint64 // inode of cache/data
+	log       *log.Logger
+	mcache    metaCache
 
 	j *Journal
 	// bLock: the flusher holds it exclusively while it changes the
@@ -151,6 +158,10 @@ func New(cfg Config) (*FS, error) {
 		metaDir:   filepath.Join(cfg.CacheDir, "meta"),
 		linksDir:  filepath.Join(cfg.CacheDir, "links"),
 		isRoot:    os.Geteuid() == 0,
+		euid:      os.Geteuid(),
+		egid:      os.Getegid(),
+		umask:     getUmask(),
+		snapPend:  map[uint64]string{},
 		log:       cfg.Logger,
 		states:    map[uint64]*fileState{},
 		validated: map[uint64]bool{},

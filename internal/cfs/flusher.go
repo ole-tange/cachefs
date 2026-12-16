@@ -17,6 +17,8 @@ import (
 func (fs *FS) flushLoop() {
 	defer fs.wg.Done()
 	backoff := time.Second
+	lastSnaps := time.Now()
+	defer fs.flushSnaps()
 	for {
 		select {
 		case <-fs.stop:
@@ -25,8 +27,13 @@ func (fs *FS) flushLoop() {
 		}
 		r := fs.j.Head()
 		if r == nil {
+			fs.flushSnaps()
 			fs.j.WaitChange(time.Second)
 			continue
+		}
+		if time.Since(lastSnaps) > 30*time.Second {
+			fs.flushSnaps()
+			lastSnaps = time.Now()
 		}
 		urgent := fs.forceFlush.Load() > 0 || r.Seq <= fs.flushUntil.Load()
 		if !urgent && fs.paused.Load() {
@@ -165,12 +172,13 @@ func (fs *FS) apply(r *Record) error {
 	// The op changed ctime/mtime of the object and of the directories
 	// it lives in: remember their new state, so it is not mistaken for
 	// a change by someone else after the next mount.
+	// Deferred and deduplicated: a busy directory is stat'ed once per
+	// batch, not once per operation (a round trip each over a network).
 	snap := func(ino uint64, p string) {
-		var b unix.Stat_t
-		if ino != 0 && unix.Lstat(fs.bpath(p), &b) == nil {
-			if t := b.Mode & unix.S_IFMT; t == unix.S_IFREG || t == unix.S_IFDIR {
-				fs.refreshSnap(ino, &b)
-			}
+		if ino != 0 {
+			fs.snapMu.Lock()
+			fs.snapPend[ino] = p
+			fs.snapMu.Unlock()
 		}
 	}
 	p := r.P
@@ -183,6 +191,24 @@ func (fs *FS) apply(r *Record) error {
 		snap(r.P2d, parentPath(r.P2))
 	}
 	return nil
+}
+
+// flushSnaps refreshes the deferred snapshots. Paths are the latest
+// ones recorded; an object gone since is skipped.
+func (fs *FS) flushSnaps() {
+	fs.snapMu.Lock()
+	pend := fs.snapPend
+	fs.snapPend = map[uint64]string{}
+	fs.snapMu.Unlock()
+	for ino, p := range pend {
+		var b unix.Stat_t
+		if unix.Lstat(fs.bpath(p), &b) != nil {
+			continue
+		}
+		if t := b.Mode & unix.S_IFMT; t == unix.S_IFREG || t == unix.S_IFDIR {
+			fs.refreshSnap(ino, &b)
+		}
+	}
 }
 
 func parentPath(p string) string {
@@ -219,10 +245,15 @@ func (fs *FS) applyNS(r *Record) error {
 	p := fs.bpath(r.P)
 	switch r.Op {
 	case OpMkdir:
-		if err := ignore(unix.Mkdir(p, r.Mode&07777), unix.EEXIST); err != nil {
+		err := unix.Mkdir(p, r.Mode&07777)
+		if err := ignore(err, unix.EEXIST); err != nil {
 			return err
 		}
-		unix.Chmod(p, r.Mode&07777)
+		// Each call is a round trip on a network file system: only
+		// chmod when the umask took bits away (or the dir existed).
+		if err != nil || r.Mode&07777&fs.umask != 0 {
+			unix.Chmod(p, r.Mode&07777)
+		}
 		fs.applyOwner(p, r)
 	case OpMknod:
 		if r.Mode&unix.S_IFMT == unix.S_IFREG || r.Mode&unix.S_IFMT == 0 {
@@ -303,11 +334,15 @@ func (fs *FS) renameBacking(src, dst string, flags uint32, seq uint64) error {
 	if flags == 0 {
 		return unix.Rename(src, dst)
 	}
-	err := unix.Renameat2(unix.AT_FDCWD, src, unix.AT_FDCWD, dst, uint(flags))
-	switch errnoOf(err) {
-	case unix.EINVAL, unix.ENOSYS, unix.ENOTSUP:
-	default:
-		return err
+	if !fs.noRename2.Load() {
+		err := unix.Renameat2(unix.AT_FDCWD, src, unix.AT_FDCWD, dst, uint(flags))
+		switch errnoOf(err) {
+		case unix.EINVAL, unix.ENOSYS, unix.ENOTSUP:
+			// Remembered: asking again costs a round trip.
+			fs.noRename2.Store(true)
+		default:
+			return err
+		}
 	}
 	if flags&renameExchange == 0 {
 		return unix.Rename(src, dst)
@@ -325,6 +360,10 @@ func (fs *FS) renameBacking(src, dst string, flags uint32, seq uint64) error {
 
 func (fs *FS) applyOwner(p string, r *Record) {
 	if r.Uid == 0 && r.Gid == 0 && !fs.isRoot {
+		return
+	}
+	// A new entry already belongs to us.
+	if int(r.Uid) == fs.euid && int(r.Gid) == fs.egid {
 		return
 	}
 	if err := unix.Lchown(p, r.Uid, r.Gid); err != nil && fs.isRoot {
@@ -490,6 +529,7 @@ func (fs *FS) SyncAll(timeout time.Duration) error {
 	if err := unix.Syncfs(fd); err != nil {
 		return err
 	}
+	fs.flushSnaps()
 	fs.checkpoint(true)
 	return nil
 }

@@ -26,3 +26,10 @@ func futimens(fd int, ts []unix.Timespec) error {
 	}
 	return nil
 }
+
+// getUmask returns the process umask without changing it.
+func getUmask() uint32 {
+	m := unix.Umask(0)
+	unix.Umask(m)
+	return uint32(m)
+}
