@@ -1027,3 +1027,32 @@ func TestOpenPrefetchesParentListings(t *testing.T) {
 		t.Fatalf("placeholder missing: %v", err)
 	}
 }
+
+// Reading a file fetches blocks into the cache file and evicting them
+// punches holes into it. Neither is a change: the file must keep the
+// mtime it has in backing (found by test/stress-race.sh).
+func TestFetchAndEvictKeepMtime(t *testing.T) {
+	e := newEnv(t, Config{BlockSize: 64 << 10, CacheSize: 256 << 10, ExtentBlocks: 2})
+	data := randBytes(rand.New(rand.NewSource(6)), 1<<20)
+	must(t, os.WriteFile(e.b("f"), data, 0644))
+	old := time.Date(2020, 1, 2, 3, 4, 5, 6, time.UTC)
+	must(t, os.Chtimes(e.b("f"), old, old))
+	e.mount()
+	got, err := os.ReadFile(e.m("f"))
+	must(t, err)
+	if !bytes.Equal(got, data) {
+		t.Fatal("content differs")
+	}
+	e.fs.evictIfNeeded()
+	if e.fs.evictions.Load() == 0 {
+		t.Fatal("nothing evicted")
+	}
+	// The kernel caches attributes; a remount shows the cache's.
+	e.unmount()
+	e.mount()
+	fi, err := os.Stat(e.m("f"))
+	must(t, err)
+	if !fi.ModTime().Equal(old) {
+		t.Fatalf("mtime %v after read and eviction, backing has %v", fi.ModTime().UTC(), old)
+	}
+}

@@ -91,6 +91,7 @@ func (fs *FS) evictExtent(k lruKey) bool {
 		}
 		return true
 	}
+	defer st.keepMtimeLocked()()
 	for _, b := range clean {
 		if err := unix.Fallocate(st.fd, unix.FALLOC_FL_PUNCH_HOLE|unix.FALLOC_FL_KEEP_SIZE, b*bs, bs); err != nil {
 			fs.log.Printf("punch hole ino %d block %d: %v", st.ino, b, err)
