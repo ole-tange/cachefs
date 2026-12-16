@@ -60,7 +60,7 @@ func (c *Config) setDefaults() {
 		c.CtlName = ".cachefs"
 	}
 	if c.Logger == nil {
-		c.Logger = log.New(os.Stderr, "cachefs: ", log.LstdFlags)
+		c.Logger = NewLogger(os.Stderr)
 	}
 }
 

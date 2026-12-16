@@ -41,6 +41,8 @@ func parseSize(s string) (int64, error) {
 }
 
 func main() {
+	log.SetFlags(0)
+	log.SetOutput(cfs.NewLogger(os.Stderr).Writer())
 	var (
 		blockSize  = flag.String("block-size", "1M", "cache block size")
 		cacheSize  = flag.String("cache-size", "0", "max cached data (0 = 50% of free space in CACHE)")
