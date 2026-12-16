@@ -125,12 +125,20 @@ func main() {
 	signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM)
 	go func() {
 		<-sig
-		log.Printf("unmounting")
+		log.Printf("unmounting (press Ctrl-C again to quit at once)")
+		// Abandon a long upload now: it stays queued for the next mount.
+		c.Interrupt()
 		if err := server.Unmount(); err != nil {
 			log.Printf("unmount: %v", err)
 		}
+		<-sig
+		// The journal and cache are crash safe, so nothing is lost
+		// except the last checkpoint of read-cache bookkeeping.
+		log.Printf("forced exit; pending operations are kept for the next mount")
+		os.Exit(1)
 	}()
 	server.Wait()
+	log.Printf("unmounted; stopping")
 	c.Stop()
 	log.Printf("stopped; %d operations wait for the next mount", c.PendingOps())
 }

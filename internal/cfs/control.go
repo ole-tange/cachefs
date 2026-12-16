@@ -3,6 +3,7 @@ package cfs
 import (
 	"context"
 	"fmt"
+	"runtime"
 	"strings"
 	"syscall"
 	"time"
@@ -49,7 +50,7 @@ func (cfs *FS) ctlInode(ctx context.Context, parent *Node, out *fuse.EntryOut) *
 	return parent.NewInode(ctx, &ctlDir{cfs: cfs}, fs.StableAttr{Mode: syscall.S_IFDIR, Ino: ctlIno})
 }
 
-var ctlFiles = []string{"sync", "flush", "pause", "resume", "status", "version"}
+var ctlFiles = []string{"sync", "flush", "pause", "resume", "status", "version", "stacks"}
 
 func (d *ctlDir) Getattr(ctx context.Context, f fs.FileHandle, out *fuse.AttrOut) syscall.Errno {
 	out.Mode = syscall.S_IFDIR | 0555
@@ -134,6 +135,8 @@ func (f *ctlFile) Open(ctx context.Context, flags uint32) (fs.FileHandle, uint32
 		content = f.cfs.Status()
 	case "version":
 		content = VersionString() + "\n"
+	case "stacks":
+		content = stacks()
 	}
 	return &ctlHandle{data: []byte(content)}, fuse.FOPEN_DIRECT_IO, 0
 }
@@ -187,7 +190,25 @@ func (cfs *FS) Status() string {
 	p("block_size", cfs.bs)
 	p("flush_delay_s", cfs.cfg.FlushDelay.Seconds())
 	p("flush_error", fmt.Sprintf("%q", ferr))
+	if op, since := cfs.currentOp(); op != "" {
+		p("flush_current", op)
+		p("flush_current_s", fmt.Sprintf("%.1f", time.Since(since).Seconds()))
+	}
+	p("flushed_ops", cfs.flushedOps.Load())
+	p("flush_ops_per_s", fmt.Sprintf("%.1f", cfs.flushRate()))
 	return b.String()
+}
+
+// stacks returns a dump of all goroutines, for bug reports.
+func stacks() string {
+	buf := make([]byte, 1<<20)
+	for {
+		n := runtime.Stack(buf, true)
+		if n < len(buf) {
+			return string(buf[:n])
+		}
+		buf = make([]byte, 2*len(buf))
+	}
 }
 
 // PendingOps returns the number of journal records not yet applied.

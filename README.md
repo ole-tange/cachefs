@@ -48,7 +48,13 @@ cat MOUNTPOINT/.cachefs/pause    # stop skrivning til BACKING
 cat MOUNTPOINT/.cachefs/resume   # genoptag
 cat MOUNTPOINT/.cachefs/version  # version af den kørende cachefs
 cachefs -version                 # version af binæren
+cat MOUNTPOINT/.cachefs/stacks   # goroutine-dump, hvis flush hænger (til fejlrapporter)
 ```
+
+Under flush logges fremgangen hvert 30. sekund. Hænger en enkelt operation mod
+backing i over 30 sekunder, logges det også. `fusermount -u` eller Ctrl-C
+afbryder en igangværende upload, og den fortsætter ved næste mount. Et
+ekstra Ctrl-C afslutter med det samme. Journalen er crash-sikker.
 
 ## Test
 

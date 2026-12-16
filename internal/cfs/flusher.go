@@ -1,6 +1,7 @@
 package cfs
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"strings"
@@ -39,7 +40,16 @@ func (fs *FS) flushLoop() {
 				continue
 			}
 		}
-		if err := fs.apply(r); err != nil {
+		fs.setCurrentOp(r)
+		err := fs.apply(r)
+		fs.setCurrentOp(nil)
+		if err == nil {
+			fs.flushedOps.Add(1)
+		}
+		if err != nil {
+			if err == errStopping {
+				return
+			}
 			msg := fmt.Sprintf("%s %q: %v", r.Op, r.P, err)
 			fs.log.Printf("flush: %s (retrying in %v)", msg, backoff)
 			fs.setFlushErr(msg)
@@ -60,6 +70,72 @@ func (fs *FS) flushLoop() {
 		}
 	}
 }
+
+type curOp struct {
+	desc  string
+	since time.Time
+}
+
+func (fs *FS) setCurrentOp(r *Record) {
+	if r == nil {
+		fs.curOp.Store(nil)
+		return
+	}
+	d := fmt.Sprintf("%s %q", r.Op, r.P)
+	if r.P2 != "" {
+		d += fmt.Sprintf(" -> %q", r.P2)
+	}
+	fs.curOp.Store(&curOp{d, time.Now()})
+}
+
+func (fs *FS) currentOp() (string, time.Time) {
+	if c := fs.curOp.Load(); c != nil {
+		return c.desc, c.since
+	}
+	return "", time.Time{}
+}
+
+// flushRate is flushed operations per second over the last progress
+// interval.
+func (fs *FS) flushRate() float64 {
+	fs.rateMu.Lock()
+	defer fs.rateMu.Unlock()
+	return fs.rate
+}
+
+// progressLoop logs flush progress while there is work, and warns when
+// one backing operation takes very long.
+func (fs *FS) progressLoop() {
+	defer fs.wg.Done()
+	const every = 30 * time.Second
+	t := time.NewTicker(every)
+	defer t.Stop()
+	last := fs.flushedOps.Load()
+	lastUp := fs.uploaded.Load()
+	for {
+		select {
+		case <-fs.stop:
+			return
+		case <-t.C:
+		}
+		done := fs.flushedOps.Load()
+		up := fs.uploaded.Load()
+		fs.rateMu.Lock()
+		fs.rate = float64(done-last) / every.Seconds()
+		fs.rateMu.Unlock()
+		n := fs.j.PendingCount()
+		op, since := fs.currentOp()
+		if done != last || up != lastUp {
+			fs.log.Printf("flush: %d operations done in %v (%.1f MB uploaded), %d left", done-last, every, float64(up-lastUp)/1e6, n)
+		} else if op != "" && time.Since(since) > every {
+			fs.log.Printf("flush: %s has run for %.0fs; backing directory slow or hung? (cat .cachefs/stacks for details)", op, time.Since(since).Seconds())
+		}
+		last, lastUp = done, up
+	}
+}
+
+// errStopping aborts an upload at shutdown; the record stays queued.
+var errStopping = errors.New("stopping")
 
 // ignore returns nil for errors that mean the record was already
 // applied (we may replay records after a crash).
@@ -314,6 +390,9 @@ func (fs *FS) upload(r *Record) error {
 	}
 	buf := make([]byte, bs)
 	for _, d := range dirty {
+		if fs.stopping() {
+			return errStopping
+		}
 		off := d.b * bs
 		n := bs
 		if off+n > size {

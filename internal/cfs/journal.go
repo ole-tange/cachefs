@@ -76,6 +76,7 @@ type Journal struct {
 	// skipped in the common case.
 	renames int
 	dirtyW  bool // buffered data not yet written+fsynced
+	closing bool // WaitChange returns at once
 }
 
 func OpenJournal(dir string) (*Journal, error) {
@@ -266,6 +267,9 @@ func (j *Journal) Pop(r *Record) error {
 func (j *Journal) WaitChange(d time.Duration) {
 	j.mu.Lock()
 	defer j.mu.Unlock()
+	if j.closing {
+		return
+	}
 	t := time.AfterFunc(d, func() {
 		j.mu.Lock()
 		j.cond.Broadcast()
@@ -339,6 +343,14 @@ func (j *Journal) Survives(p string) (string, bool) {
 		}
 	}
 	return p, true
+}
+
+// Shutdown makes current and future WaitChange calls return at once.
+func (j *Journal) Shutdown() {
+	j.mu.Lock()
+	j.closing = true
+	j.cond.Broadcast()
+	j.mu.Unlock()
 }
 
 func (j *Journal) Close() error {

@@ -113,8 +113,14 @@ type FS struct {
 	statfsAt   time.Time
 	statfsLast unix.Statfs_t
 
-	stop chan struct{}
-	wg   sync.WaitGroup
+	stop     chan struct{}
+	stopOnce sync.Once
+
+	curOp      atomic.Pointer[curOp]
+	flushedOps atomic.Int64
+	rateMu     sync.Mutex
+	rate       float64
+	wg         sync.WaitGroup
 }
 
 // New opens (or creates) the cache directory and prepares the file
@@ -340,20 +346,46 @@ func (fs *FS) setFlushErr(s string) {
 
 // Start runs the background workers: flusher, checkpointer, evicter.
 func (fs *FS) Start() {
-	fs.wg.Add(3)
+	fs.wg.Add(4)
 	go fs.flushLoop()
+	go fs.progressLoop()
 	go fs.checkpointLoop()
 	go fs.evictLoop()
 }
 
 // Stop flushes local state (not the backing directory) and stops the
 // workers.
+// Interrupt tells the background workers to stop as soon as possible:
+// an upload in progress is abandoned between blocks and stays queued for
+// the next mount. It may be called before the file system is unmounted.
+func (fs *FS) Interrupt() {
+	fs.stopOnce.Do(func() {
+		close(fs.stop)
+		fs.j.Shutdown()
+	})
+}
+
+func (fs *FS) stopping() bool {
+	select {
+	case <-fs.stop:
+		return true
+	default:
+		return false
+	}
+}
+
 func (fs *FS) Stop() {
-	close(fs.stop)
-	fs.j.mu.Lock()
-	fs.j.cond.Broadcast()
-	fs.j.mu.Unlock()
+	fs.Interrupt()
+	done := make(chan struct{})
+	go func() {
+		select {
+		case <-done:
+		case <-time.After(3 * time.Second):
+			fs.log.Printf("waiting for the flusher to finish its current backing operation")
+		}
+	}()
 	fs.wg.Wait()
+	close(done)
 	fs.checkpoint(true)
 	fs.j.Close()
 }
