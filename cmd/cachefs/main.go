@@ -57,6 +57,7 @@ func main() {
 		offline    = flag.Bool("offline", false, "do not check cached files against BACKING after a mount")
 		paused     = flag.Bool("paused", false, "start with writing to BACKING paused (also: cat MOUNT/.cachefs/pause)")
 		version    = flag.Bool("version", false, "print the version and exit")
+		slowFlush  = flag.Bool("debug-slow-flush", false, "debug: apply at most ~30 operations per second to BACKING")
 		resume     = flag.Bool("resume", false, "clear a pause kept from an earlier mount")
 	)
 	flag.Usage = func() {
@@ -89,6 +90,7 @@ func main() {
 		ReadAhead:    *readAhead,
 		FlushDelay:   *flushDelay,
 		FlushJobs:    *flushJobs,
+		SlowFlush:    *slowFlush,
 		CtlName:      *ctlName,
 		Offline:      *offline,
 		NoCopyXattrs: !*copyXattr,

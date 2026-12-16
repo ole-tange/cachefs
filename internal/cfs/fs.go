@@ -29,6 +29,9 @@ type Config struct {
 	// FlushJobs is how many independent operations are applied to the
 	// backing directory at the same time (default 8).
 	FlushJobs int
+	// SlowFlush (debug) sleeps 1s/30 before each journal operation is
+	// applied, so the flusher lags behind.
+	SlowFlush bool
 	// CacheSize is the maximum number of bytes of file data kept in
 	// the cache. 0 means 50% of the free space of the cache directory.
 	CacheSize int64

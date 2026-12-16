@@ -29,6 +29,7 @@ cachefs [flag] BACKING CACHE MOUNTPOINT
 | `-read-ahead` | `2` | ekstra blokke ved sekventiel læsning |
 | `-flush-delay` | `5s` | hvor længe ændringer venter, før de skrives til BACKING |
 | `-flush-jobs` | `8` | hvor mange uafhængige operationer der skrives til BACKING samtidig |
+| `-debug-slow-flush` | `false` | debug: sov 1/30 s før hver operation, så flusheren halter bagud |
 | `-paused` / `-resume` | | start med pause / fjern en gemt pause |
 | `-offline` | `false` | tjek ikke cachede filer mod BACKING efter mount |
 | `-ttl` | `1h` | kernens cachetid for navne og attributter |
