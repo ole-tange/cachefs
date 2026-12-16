@@ -24,7 +24,7 @@ cachefs [flag] BACKING CACHE MOUNTPOINT
 | Generisk backing | Backing bruges kun via almindelige POSIX-kald |
 | Umount med uskrevne data | Journal og dirty-blokke ligger på disk; næste mount fortsætter |
 | Knapper: flush i baggrunden, blokerende flush, pause | `/.cachefs/flush`, `/.cachefs/sync`, `/.cachefs/pause`, `/.cachefs/resume` |
-| Tjek af cachen efter remount, kun ved filadgang | Første `open` i et mount sammenligner mtime, ctime, størrelse og inode med backing; `-offline` slår det fra |
+| Tjek af cachen efter remount, kun ved adgang | Første `open` af en fil og første `readdir` af en mappe i et mount sammenligner mtime, ctime, størrelse og inode med backing; `-offline` slår det fra |
 
 ## Layout af cache-mappen
 
@@ -73,7 +73,7 @@ gennem renames og deles af hardlinks. Header (256 bytes, little endian):
 | 64–80 | override: mode inkl. type, uid, gid, rdev (når cachen ikke kan bære dem) |
 | 88 | bino: navn i `links/` for en hardlink i backing |
 | 192 | antal navne på backing-hardlinken, der endnu ikke er i cachen |
-| 200–224 | snapshot af backing-filen: mtime, ctime, størrelse, inode |
+| 200–224 | snapshot af backing-filen/-mappen: mtime, ctime, størrelse, inode |
 | 256 | bitmap, 2 bit pr. blok |
 
 Bitmap: `00` ikke cachet, `01` cachet og ren, `11` dirty, `10` reserveret.
@@ -147,8 +147,20 @@ utimes, xattrs), som ændrer backing-filens ctime, opdateres det også.
 Første gang en fil åbnes i et mount, laves én `lstat` på backing-filen. Afviger
 den fra snapshottet, smides de rene cachede blokke væk. Størrelse og tider tages
 fra backing, og kernens cache af filen invalideres. Filer med lokale ændringer,
-der ikke er skrevet ud, røres ikke (lokale ændringer vinder). Mapper og `stat`
-uden `open` tjekkes ikke, så listings forbliver hurtige.
+der ikke er skrevet ud, røres ikke (lokale ændringer vinder).
+
+Mapper får også et snapshot, når de listes. Det opdateres, når flusheren selv
+opretter, sletter eller omdøber noget i dem. Første `readdir` af en listet mappe
+i et mount laver én `lstat` på backing-mappen. Afviger den, flettes mappen med
+backing. Navne der er kommet til i backing, får pladsholdere, medmindre en
+ventende lokal ændring sletter eller flytter dem. Navne der er forsvundet fra
+backing, fjernes fra cachen, medmindre de er oprettet eller flyttet hertil
+lokalt eller indeholder uskrevne ændringer. `stat` og opslag uden `readdir`
+tjekkes ikke, så det koster kun ét kald pr. mappe og fil, der faktisk bruges.
+
+Backings med 1-sekunds tidsstempler (sshfs) kan ikke se en ændring, der sker i
+samme sekund, som cachen sidst så filen eller mappen, hvis størrelsen er den
+samme.
 
 `-offline` slår tjekket fra, så cachen bruges uden at spørge backing.
 

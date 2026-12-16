@@ -95,7 +95,14 @@ func (fs *FS) ensureListed(ino uint64, rel string) syscall.Errno {
 	if terr == nil {
 		restoreTimes(fs.cpath(rel), times)
 	}
-	return errnoOf(fs.setListed(rel))
+	var bst unix.Stat_t
+	berr := unix.Lstat(fs.bpath(brel), &bst)
+	return errnoOf(fs.updateMetaPath(fs.cpath(rel), func(h *metaHdr) {
+		h.flags |= fListed
+		if berr == nil {
+			h.setSnap(&bst)
+		}
+	}))
 }
 
 // lookupEntry makes sure the entry name in directory rel exists in the

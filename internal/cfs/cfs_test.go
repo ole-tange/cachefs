@@ -753,3 +753,86 @@ func TestRenameFlags(t *testing.T) {
 		t.Fatal(e.fs.Status())
 	}
 }
+
+func readdirNames(t *testing.T, p string) string {
+	t.Helper()
+	es, err := os.ReadDir(p)
+	must(t, err)
+	var n []string
+	for _, e := range es {
+		n = append(n, e.Name())
+	}
+	sort.Strings(n)
+	return strings.Join(n, " ")
+}
+
+// After a remount, the first readdir notices names added to and
+// removed from backing by someone else, without losing local changes.
+func TestValidateDirAfterRemount(t *testing.T) {
+	for _, offline := range []bool{false, true} {
+		t.Run(fmt.Sprint("offline=", offline), func(t *testing.T) {
+			e := newEnv(t, Config{Offline: offline})
+			must(t, os.Mkdir(e.b("d"), 0755))
+			must(t, os.WriteFile(e.b("d/a"), []byte("a"), 0644))
+			must(t, os.WriteFile(e.b("d/b"), []byte("b"), 0644))
+			must(t, os.Mkdir(e.b("d/sub"), 0755))
+			must(t, os.WriteFile(e.b("d/sub/x"), []byte("x"), 0644))
+			e.mount()
+			if got := readdirNames(t, e.m("d")); got != "a b sub" {
+				t.Fatalf("first listing %q", got)
+			}
+			readdirNames(t, e.m("d/sub"))
+			must(t, os.WriteFile(e.m("d/local"), []byte("l"), 0644)) // not synced
+			e.unmount()
+			// Some backings (sshfs) have 1 s timestamps.
+			time.Sleep(1100 * time.Millisecond)
+			must(t, os.WriteFile(e.b("d/new"), []byte("n"), 0644))
+			must(t, os.Remove(e.b("d/b")))
+			must(t, os.RemoveAll(e.b("d/sub")))
+			e.mount()
+			want := "a local new"
+			if offline {
+				want = "a b local sub"
+			}
+			if got := readdirNames(t, e.m("d")); got != want {
+				t.Fatalf("listing after remount %q, want %q", got, want)
+			}
+			if offline {
+				return
+			}
+			if b, _ := os.ReadFile(e.m("d/new")); string(b) != "n" {
+				t.Fatalf("new = %q", b)
+			}
+			e.sync()
+			if got := readdirNames(t, e.b("d")); got != "a local new" {
+				t.Fatalf("backing %q", got)
+			}
+		})
+	}
+}
+
+// Our own changes must not make a directory look changed after a
+// remount.
+func TestNoDirMergeAfterOwnChanges(t *testing.T) {
+	e := newEnv(t, Config{})
+	must(t, os.MkdirAll(e.b("d/e"), 0755))
+	must(t, os.WriteFile(e.b("d/a"), []byte("a"), 0644))
+	e.mount()
+	readdirNames(t, e.m("d"))
+	readdirNames(t, e.m("d/e"))
+	must(t, os.WriteFile(e.m("d/b"), []byte("b"), 0644))
+	must(t, os.Rename(e.m("d/a"), e.m("d/e/a")))
+	must(t, os.Mkdir(e.m("d/f"), 0755))
+	must(t, os.Chmod(e.m("d/e"), 0700))
+	readdirNames(t, e.m("d/f"))
+	e.sync()
+	e.unmount()
+	e.mount()
+	readdirNames(t, e.m(""))
+	readdirNames(t, e.m("d"))
+	readdirNames(t, e.m("d/e"))
+	readdirNames(t, e.m("d/f"))
+	if n := e.fs.dirMerges.Load(); n != 0 {
+		t.Fatalf("%d directories re-checked against backing", n)
+	}
+}

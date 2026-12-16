@@ -3,6 +3,7 @@ package cfs
 import (
 	"fmt"
 	"os"
+	"strings"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -80,20 +81,37 @@ func (fs *FS) apply(r *Record) error {
 		return fs.upload(r)
 	}
 	err := fs.applyNS(r)
-	if err == nil && r.Ino != 0 {
-		// The op changed the backing file's ctime (and maybe more):
-		// remember the new state, so it is not mistaken for a change
-		// by someone else after the next mount.
-		p := r.P
-		if r.Op == OpRename && r.Flags&renameExchange == 0 {
-			p = r.P2
-		}
+	if err != nil {
+		return err
+	}
+	// The op changed ctime/mtime of the object and of the directories
+	// it lives in: remember their new state, so it is not mistaken for
+	// a change by someone else after the next mount.
+	snap := func(ino uint64, p string) {
 		var b unix.Stat_t
-		if unix.Lstat(fs.bpath(p), &b) == nil && b.Mode&unix.S_IFMT == unix.S_IFREG {
-			fs.refreshSnap(r.Ino, &b)
+		if ino != 0 && unix.Lstat(fs.bpath(p), &b) == nil {
+			if t := b.Mode & unix.S_IFMT; t == unix.S_IFREG || t == unix.S_IFDIR {
+				fs.refreshSnap(ino, &b)
+			}
 		}
 	}
-	return err
+	p := r.P
+	if r.Op == OpRename && r.Flags&renameExchange == 0 {
+		p = r.P2
+	}
+	snap(r.Ino, p)
+	snap(r.Pd, parentPath(r.P))
+	if r.Op == OpRename {
+		snap(r.P2d, parentPath(r.P2))
+	}
+	return nil
+}
+
+func parentPath(p string) string {
+	if i := strings.LastIndexByte(p, '/'); i >= 0 {
+		return p[:i]
+	}
+	return ""
 }
 
 // refreshSnap updates the backing snapshot of cache inode ino.
@@ -103,15 +121,13 @@ func (fs *FS) refreshSnap(ino uint64, b *unix.Stat_t) {
 	fs.statesMu.Unlock()
 	if st != nil {
 		st.mu.Lock()
-		if st.flags&fSnap != 0 {
-			st.setSnap(b)
-			st.metaDirty = true
-		}
+		st.setSnap(b)
+		st.metaDirty = true
 		st.mu.Unlock()
 		return
 	}
 	h, bm, err := fs.readMetaFile(ino)
-	if err != nil || h.flags&fSnap == 0 {
+	if err != nil {
 		return
 	}
 	h.setSnap(b)

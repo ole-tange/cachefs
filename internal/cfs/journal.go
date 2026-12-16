@@ -46,6 +46,10 @@ type Record struct {
 	Flags uint32 `json:"f,omitempty"`
 	Ino   uint64 `json:"i,omitempty"`
 	Gen   uint64 `json:"gn,omitempty"`
+	// Pd and P2d are the cache inodes of the directories holding P and
+	// P2, so the flusher can update their backing snapshots.
+	Pd    uint64 `json:"pd,omitempty"`
+	P2d   uint64 `json:"p2d,omitempty"`
 	Name  string `json:"n,omitempty"`
 	Val   []byte `json:"v,omitempty"`
 	Atime int64  `json:"at,omitempty"`
@@ -302,6 +306,35 @@ func (j *Journal) ToBacking(p string) (string, bool) {
 		case OpMkdir, OpMknod, OpSymlink:
 			if _, ok := replacePrefix(p, r.P, r.P); ok {
 				return "", false
+			}
+		}
+	}
+	return p, true
+}
+
+// Survives follows a backing path forward through the pending records.
+// It returns the path the object will have once they are applied, or
+// false if a pending record removes it.
+func (j *Journal) Survives(p string) (string, bool) {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	for _, r := range j.pending {
+		switch r.Op {
+		case OpUnlink, OpRmdir:
+			if _, ok := replacePrefix(p, r.P, r.P); ok {
+				return "", false
+			}
+		case OpRename:
+			if r.Flags&renameExchange != 0 {
+				if q, ok := replacePrefix(p, r.P, r.P2); ok {
+					p = q
+				} else if q, ok := replacePrefix(p, r.P2, r.P); ok {
+					p = q
+				}
+			} else if q, ok := replacePrefix(p, r.P, r.P2); ok {
+				p = q
+			} else if _, ok := replacePrefix(p, r.P2, r.P2); ok {
+				return "", false // replaced by the rename
 			}
 		}
 	}

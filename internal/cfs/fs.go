@@ -73,6 +73,7 @@ type FS struct {
 	metaDir  string
 	linksDir string
 	isRoot   bool
+	rootIno  uint64 // inode of cache/data
 	log      *log.Logger
 	mcache   metaCache
 
@@ -101,6 +102,7 @@ type FS struct {
 	flushUntil  atomic.Uint64 // background flush: records up to this seq go now
 	paused      atomic.Bool
 	uploaded    atomic.Int64
+	dirMerges   atomic.Int64
 	evictions   atomic.Int64
 	fetchedByte atomic.Int64
 
@@ -148,6 +150,11 @@ func New(cfg Config) (*FS, error) {
 			return nil, err
 		}
 	}
+	var rst unix.Stat_t
+	if err := unix.Stat(fs.dataDir, &rst); err != nil {
+		return nil, err
+	}
+	fs.rootIno = rst.Ino
 	if err := fs.checkBlockSize(); err != nil {
 		return nil, err
 	}
