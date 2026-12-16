@@ -1,9 +1,12 @@
 package cfs
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"syscall"
+	"time"
 
 	"golang.org/x/sys/unix"
 )
@@ -55,17 +58,21 @@ func (fs *FS) validate(st *fileState, rel string) bool {
 		return false
 	}
 	var changed bool
+	var why string
 	if h.flags&fSnap != 0 {
 		changed = !h.snapMatches(&b, fs.inoStable)
+		why = snapDiff(&h, &b, fs.inoStable)
 	} else {
 		// Older cache entry without a snapshot: compare with the
 		// cache copy, which got size and mtime from backing.
 		changed = b.Size != cst.Size || unix.TimespecToNsec(b.Mtim) != unix.TimespecToNsec(cst.Mtim)
+		why = fmt.Sprintf("no snapshot; size %d/%d, mtime %s/%s (cache/backing)", cst.Size, b.Size,
+			fmtNs(unix.TimespecToNsec(cst.Mtim)), fmtNs(unix.TimespecToNsec(b.Mtim)))
 	}
 	if !changed {
 		return false
 	}
-	fs.log.Printf("%q changed in backing since it was cached: dropping cached data", rel)
+	fs.log.Printf("%q changed in backing since it was cached (%s): dropping cached data", rel, why)
 	st.invalidate(&b)
 	return true
 }
@@ -323,4 +330,24 @@ func (fs *FS) hasDirty(cp string) bool {
 		return nil
 	})
 	return dirty
+}
+
+func fmtNs(ns int64) string { return time.Unix(0, ns).Format("2006-01-02T15:04:05.000000000") }
+
+// snapDiff says which parts of the snapshot differ from b, for the log.
+func snapDiff(h *metaHdr, b *unix.Stat_t, cmpIno bool) string {
+	var d []string
+	if m := unix.TimespecToNsec(b.Mtim); h.snapMtime != m {
+		d = append(d, "mtime "+fmtNs(h.snapMtime)+" -> "+fmtNs(m))
+	}
+	if c := unix.TimespecToNsec(b.Ctim); h.snapCtime != c {
+		d = append(d, "ctime "+fmtNs(h.snapCtime)+" -> "+fmtNs(c))
+	}
+	if h.snapSize != b.Size {
+		d = append(d, fmt.Sprintf("size %d -> %d", h.snapSize, b.Size))
+	}
+	if cmpIno && h.snapIno != b.Ino {
+		d = append(d, fmt.Sprintf("inode %d -> %d", h.snapIno, b.Ino))
+	}
+	return strings.Join(d, ", ")
 }
