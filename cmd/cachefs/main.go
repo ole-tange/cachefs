@@ -53,6 +53,7 @@ func main() {
 		debug      = flag.Bool("debug", false, "print FUSE requests")
 		offline    = flag.Bool("offline", false, "do not check cached files against BACKING after a mount")
 		paused     = flag.Bool("paused", false, "start with writing to BACKING paused (also: cat MOUNT/.cachefs/pause)")
+		version    = flag.Bool("version", false, "print the version and exit")
 		resume     = flag.Bool("resume", false, "clear a pause kept from an earlier mount")
 	)
 	flag.Usage = func() {
@@ -60,6 +61,10 @@ func main() {
 		flag.PrintDefaults()
 	}
 	flag.Parse()
+	if *version {
+		fmt.Println("cachefs", cfs.VersionString())
+		return
+	}
 	if flag.NArg() != 3 {
 		flag.Usage()
 		os.Exit(2)
@@ -114,7 +119,7 @@ func main() {
 		log.Fatalf("mount: %v", err)
 	}
 	c.Start()
-	log.Printf("mounted %s on %s (cache %s)", flag.Arg(0), flag.Arg(2), flag.Arg(1))
+	log.Printf("cachefs %s: mounted %s on %s (cache %s)", cfs.VersionString(), flag.Arg(0), flag.Arg(2), flag.Arg(1))
 
 	sig := make(chan os.Signal, 1)
 	signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM)

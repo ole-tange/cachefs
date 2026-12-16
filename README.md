@@ -46,6 +46,8 @@ cat MOUNTPOINT/.cachefs/sync     # skriv alt til BACKING og vent
 cat MOUNTPOINT/.cachefs/flush    # skriv alt i baggrunden
 cat MOUNTPOINT/.cachefs/pause    # stop skrivning til BACKING
 cat MOUNTPOINT/.cachefs/resume   # genoptag
+cat MOUNTPOINT/.cachefs/version  # version af den kørende cachefs
+cachefs -version                 # version af binæren
 ```
 
 ## Test

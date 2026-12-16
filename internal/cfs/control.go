@@ -23,6 +23,7 @@ import (
 //	        across remounts)
 //	resume  reading it resumes writing
 //	status  counters
+//	version version of the running binary
 const ctlIno = 1<<63 - 2
 
 type ctlDir struct {
@@ -48,7 +49,7 @@ func (cfs *FS) ctlInode(ctx context.Context, parent *Node, out *fuse.EntryOut) *
 	return parent.NewInode(ctx, &ctlDir{cfs: cfs}, fs.StableAttr{Mode: syscall.S_IFDIR, Ino: ctlIno})
 }
 
-var ctlFiles = []string{"sync", "flush", "pause", "resume", "status"}
+var ctlFiles = []string{"sync", "flush", "pause", "resume", "status", "version"}
 
 func (d *ctlDir) Getattr(ctx context.Context, f fs.FileHandle, out *fuse.AttrOut) syscall.Errno {
 	out.Mode = syscall.S_IFDIR | 0555
@@ -97,8 +98,11 @@ func (f *ctlFile) Getattr(ctx context.Context, fh fs.FileHandle, out *fuse.AttrO
 // but some kernels and tools trust the size, so status reports its
 // real length. The action files show 0: stat must not trigger them.
 func (cfs *FS) ctlSize(name string) uint64 {
-	if name == "status" {
+	switch name {
+	case "status":
 		return uint64(len(cfs.Status()))
+	case "version":
+		return uint64(len(VersionString()) + 1)
 	}
 	return 0
 }
@@ -128,6 +132,8 @@ func (f *ctlFile) Open(ctx context.Context, flags uint32) (fs.FileHandle, uint32
 		}
 	case "status":
 		content = f.cfs.Status()
+	case "version":
+		content = VersionString() + "\n"
 	}
 	return &ctlHandle{data: []byte(content)}, fuse.FOPEN_DIRECT_IO, 0
 }
@@ -165,6 +171,7 @@ func (cfs *FS) Status() string {
 		!cfs.paused.Load() && age >= cfs.cfg.FlushDelay.Seconds())
 	var b strings.Builder
 	p := func(k string, v any) { fmt.Fprintf(&b, "%-20s %v\n", k, v) }
+	p("version", VersionString())
 	p("paused", cfs.paused.Load())
 	p("flushing", flushing)
 	p("pending_ops", n)
