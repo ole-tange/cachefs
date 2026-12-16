@@ -252,6 +252,11 @@ func (n *Node) Open(ctx context.Context, flags uint32) (fs.FileHandle, uint32, s
 		return nil, 0, e
 	}
 	if flags&syscall.O_TRUNC != 0 {
+		// The old content is thrown away: no need to check it
+		// against backing (and the check must not undo the truncate).
+		n.cfs.validMu.Lock()
+		n.cfs.validated[st.ino] = true
+		n.cfs.validMu.Unlock()
 		if e := st.truncate(0); e != 0 {
 			n.cfs.putState(st)
 			return nil, 0, e

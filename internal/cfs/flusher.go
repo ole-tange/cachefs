@@ -48,10 +48,20 @@ func (fs *FS) flushLoop() {
 			}
 		}
 		fs.setCurrentOp(r)
+		ns := r.Op != OpData
+		if ns {
+			fs.j.BeginApply(r)
+		}
 		err := fs.apply(r)
 		fs.setCurrentOp(nil)
 		if err == nil {
 			fs.flushedOps.Add(1)
+			if err := fs.j.Pop(r); err != nil {
+				fs.log.Printf("journal pop: %v", err)
+			}
+		}
+		if ns {
+			fs.j.EndApply()
 		}
 		if err != nil {
 			if err == errStopping {
@@ -72,9 +82,6 @@ func (fs *FS) flushLoop() {
 		}
 		backoff = time.Second
 		fs.setFlushErr("")
-		if err := fs.j.Pop(r); err != nil {
-			fs.log.Printf("journal pop: %v", err)
-		}
 	}
 }
 
@@ -224,7 +231,7 @@ func (fs *FS) flushSnaps() {
 			continue
 		}
 		if t := b.Mode & unix.S_IFMT; t == unix.S_IFREG || t == unix.S_IFDIR {
-			fs.refreshSnap(ino, &b)
+			fs.refreshSnap(ino, &b, p)
 		}
 	}
 }
@@ -237,13 +244,14 @@ func parentPath(p string) string {
 }
 
 // refreshSnap updates the backing snapshot of cache inode ino.
-func (fs *FS) refreshSnap(ino uint64, b *unix.Stat_t) {
+func (fs *FS) refreshSnap(ino uint64, b *unix.Stat_t, p string) {
 	fs.statesMu.Lock()
 	st := fs.states[ino]
 	fs.statesMu.Unlock()
 	if st != nil {
 		st.mu.Lock()
-		st.setSnap(b)
+		fs.checkBackingIno(&st.metaHdr, b, p)
+		st.setSnap(b, fs.mountID)
 		st.metaDirty = true
 		st.mu.Unlock()
 		return
@@ -252,14 +260,26 @@ func (fs *FS) refreshSnap(ino uint64, b *unix.Stat_t) {
 	if err != nil {
 		return
 	}
-	h.setSnap(b)
+	fs.checkBackingIno(h, b, p)
+	h.setSnap(b, fs.mountID)
 	fs.mcache.put(ino, h)
 	fs.writeMetaFile(ino, encodeMeta(fs.bs, h, bm), false)
 }
 
+// checkBackingIno logs when an object we flushed to is not the backing
+// object we saw before: something else replaced it in between (or the
+// backing file system does not keep inode numbers stable).
+func (fs *FS) checkBackingIno(h *metaHdr, b *unix.Stat_t, p string) {
+	if !fs.inoStable && h.snapMount != fs.mountID {
+		return // inode number from an earlier mount of an unstable backing
+	}
+	if h.flags&fSnap != 0 && h.snapIno != 0 && h.snapIno != b.Ino {
+		fs.inoChanges.Add(1)
+		fs.log.Printf("flush: backing %q is inode %d, expected %d: replaced behind our back?", p, b.Ino, h.snapIno)
+	}
+}
+
 func (fs *FS) applyNS(r *Record) error {
-	fs.bLock.Lock()
-	defer fs.bLock.Unlock()
 	p := fs.bpath(r.P)
 	switch r.Op {
 	case OpMkdir:
@@ -446,6 +466,15 @@ func (fs *FS) upload(r *Record) error {
 		return err
 	}
 	defer unix.Close(bfd)
+	// Make sure we write into the file we cached. On network file
+	// systems the fstat after open is normally answered from cache.
+	var ost unix.Stat_t
+	if unix.Fstat(bfd, &ost) == nil {
+		st.mu.Lock()
+		h := st.metaHdr
+		st.mu.Unlock()
+		fs.checkBackingIno(&h, &ost, r.P)
+	}
 	// Bytes beyond bsize were cut off locally at some point, so the
 	// backing file must lose them before it grows again. The backing
 	// size is not asked for: network file systems may report it stale.
@@ -521,7 +550,7 @@ func (fs *FS) upload(r *Record) error {
 		st.backingSize = size
 	}
 	if bstErr == nil {
-		st.setSnap(&bst)
+		st.setSnap(&bst, fs.mountID)
 	}
 	st.metaDirty = true
 	// Reopen the backing file for the next fetch: some network file

@@ -233,7 +233,7 @@ func (st *fileState) fetch(b0, b1 int64) syscall.Errno {
 		return errnoOf(err)
 	}
 	if st.flags&fSnap == 0 && bstErr == nil {
-		st.setSnap(&bst)
+		st.setSnap(&bst, fs.mountID)
 	}
 	size := st.sizeLocked()
 	for b := b0; b < b1; b++ {
@@ -274,23 +274,29 @@ func (st *fileState) backingFdLog(logErr bool) (int, syscall.Errno) {
 	}
 	st.mu.Unlock()
 	fs := st.fs
-	fs.bLock.RLock()
-	fs.nsMu.Lock()
-	rel, ok := st.rel()
-	var brel string
-	if ok {
-		brel, ok = fs.j.ToBacking(rel)
+	var rel, brel string
+	var ok bool
+	for {
+		busy := false
+		fs.nsMu.Lock()
+		rel, ok = st.rel()
+		if ok {
+			brel, ok, busy = fs.j.TryAcquire(rel)
+		}
+		fs.nsMu.Unlock()
+		if !busy {
+			break
+		}
+		fs.j.WaitApply()
 	}
-	fs.nsMu.Unlock()
 	if !ok {
-		fs.bLock.RUnlock()
 		if logErr {
 			fs.log.Printf("open backing for %q: not in backing yet", rel)
 		}
 		return -1, syscall.EIO
 	}
 	fd, err := unix.Open(fs.bpath(brel), unix.O_RDONLY|unix.O_CLOEXEC|unix.O_NOFOLLOW, 0)
-	fs.bLock.RUnlock()
+	fs.j.Release(brel)
 	if err != nil {
 		if logErr {
 			st.mu.Lock()

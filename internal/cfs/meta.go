@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"sync"
 
 	"golang.org/x/sys/unix"
@@ -86,10 +88,15 @@ type metaHdr struct {
 	snapCtime   int64
 	snapSize    int64
 	snapIno     uint64
+	// snapMount: the mount the snapshot was taken in. Within one mount
+	// inode numbers can be compared even on backing file systems that
+	// number them anew on each mount.
+	snapMount uint64
 }
 
 // setSnap records what the backing file looks like now.
-func (h *metaHdr) setSnap(b *unix.Stat_t) {
+func (h *metaHdr) setSnap(b *unix.Stat_t, mount uint64) {
+	h.snapMount = mount
 	h.flags |= fSnap
 	h.snapMtime = unix.TimespecToNsec(b.Mtim)
 	h.snapCtime = unix.TimespecToNsec(b.Ctim)
@@ -98,9 +105,9 @@ func (h *metaHdr) setSnap(b *unix.Stat_t) {
 }
 
 // snapMatches tells whether the backing file is unchanged since setSnap.
-func (h *metaHdr) snapMatches(b *unix.Stat_t) bool {
+func (h *metaHdr) snapMatches(b *unix.Stat_t, cmpIno bool) bool {
 	return h.snapMtime == unix.TimespecToNsec(b.Mtim) && h.snapCtime == unix.TimespecToNsec(b.Ctim) &&
-		h.snapSize == b.Size && h.snapIno == b.Ino
+		h.snapSize == b.Size && (!cmpIno || h.snapIno == b.Ino)
 }
 
 func encodeMeta(bs int64, h *metaHdr, bitmap []byte) []byte {
@@ -134,6 +141,7 @@ func encodeMeta(bs int64, h *metaHdr, bitmap []byte) []byte {
 	le.PutUint64(buf[208:], uint64(h.snapCtime))
 	le.PutUint64(buf[216:], uint64(h.snapSize))
 	le.PutUint64(buf[224:], h.snapIno)
+	le.PutUint64(buf[232:], h.snapMount)
 	copy(buf[metaHeaderSize:], bitmap)
 	return buf
 }
@@ -170,6 +178,7 @@ func decodeMeta(buf []byte, bs int64) (*metaHdr, []byte, error) {
 		snapCtime:   int64(le.Uint64(buf[208:])),
 		snapSize:    int64(le.Uint64(buf[216:])),
 		snapIno:     le.Uint64(buf[224:]),
+		snapMount:   le.Uint64(buf[232:]),
 	}
 	var bm []byte
 	if h.flags&fData != 0 {
@@ -179,7 +188,52 @@ func decodeMeta(buf []byte, bs int64) (*metaHdr, []byte, error) {
 }
 
 func (fs *FS) metaPath(ino uint64) string {
-	return filepath.Join(fs.metaDir, fmt.Sprintf("%02x", ino&0xff), fmt.Sprintf("%x", ino))
+	return filepath.Join(fs.metaDir, fmt.Sprintf("%03x", ino&0xfff), fmt.Sprintf("%x", ino))
+}
+
+// migrateMetaDirs moves meta files from the old layout with 256
+// directories (meta/xx) to 4096 directories (meta/xxx).
+func (fs *FS) migrateMetaDirs() error {
+	dirs, err := os.ReadDir(fs.metaDir)
+	if err != nil {
+		return err
+	}
+	moved := 0
+	for _, d := range dirs {
+		if !d.IsDir() || len(d.Name()) != 2 {
+			continue
+		}
+		old := filepath.Join(fs.metaDir, d.Name())
+		ents, err := os.ReadDir(old)
+		if err != nil {
+			return err
+		}
+		for _, e := range ents {
+			name := e.Name()
+			ino, err := strconv.ParseUint(strings.TrimSuffix(name, ".d"), 16, 64)
+			if err != nil {
+				continue
+			}
+			dst := fs.metaPath(ino)
+			if strings.HasSuffix(name, ".d") {
+				dst = fs.linkPath(ino)
+			}
+			if err := os.MkdirAll(filepath.Dir(dst), 0700); err != nil {
+				return err
+			}
+			if err := os.Rename(filepath.Join(old, name), dst); err != nil {
+				return err
+			}
+			moved++
+		}
+		if err := os.Remove(old); err != nil {
+			return err
+		}
+	}
+	if moved > 0 {
+		fs.log.Printf("moved %d meta files to the meta/xxx layout", moved)
+	}
+	return nil
 }
 
 func (fs *FS) linkPath(ino uint64) string { return fs.metaPath(ino) + ".d" }

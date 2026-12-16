@@ -3,15 +3,13 @@
 PREFIX ?= /usr/local
 BINDIR ?= $(PREFIX)/bin
 GO ?= go
-# Releases are numbered YYYYMMDD; if that number is taken, it is
-# incremented until it is free (make release). A build that is not the
-# release commit gets +<commit> appended.
-RELEASE := $(shell cat VERSION 2>/dev/null || echo 0)
-COMMIT := $(shell git describe --always --dirty --exclude '*' 2>/dev/null)
-VERSION ?= $(shell if [ "$$(git describe --tags --exact-match --dirty 2>/dev/null)" = "$(RELEASE)" ]; then echo $(RELEASE); else echo $(RELEASE)+$(COMMIT); fi)
+# The version is the number in VERSION: YYYYMMDD of the day it was set,
+# or the next free number if that is taken (20261300 is fine).
+# "make bump" sets it; do that in every commit that changes the program.
+VERSION ?= $(shell cat VERSION 2>/dev/null || echo 0)
 LDFLAGS = -X github.com/prosole/cachefs/internal/cfs.Version=$(VERSION)
 
-.PHONY: release all build test test-race test-long vet fmt install uninstall clean
+.PHONY: bump all build test test-race test-long vet fmt install uninstall clean
 
 all: build
 
@@ -45,9 +43,8 @@ uninstall:
 clean:
 	rm -f cachefs
 
-# Make a release: write the next free YYYYMMDD to VERSION, commit and tag.
-release:
-	@test -z "$$(git status --porcelain)" || { echo "commit your changes first" >&2; exit 1; }
-	@git fetch -q --tags 2>/dev/null; n=$$(date +%Y%m%d); while git rev-parse -q --verify "refs/tags/$$n" >/dev/null; do n=$$((n+1)); done; \
-	echo $$n > VERSION; git add VERSION; git commit -q -m "Release $$n"; git tag -a $$n -m "cachefs $$n"; \
-	echo "released $$n (push with: git push && git push origin $$n)"
+# Set VERSION to today's YYYYMMDD, or one more than the current number
+# if that is not higher.
+bump:
+	@cur=$$(cat VERSION 2>/dev/null || echo 0); n=$$(date +%Y%m%d); \
+	if [ $$n -le $$cur ]; then n=$$((cur+1)); fi; echo $$n > VERSION; echo "version $$n"

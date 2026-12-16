@@ -85,10 +85,6 @@ type FS struct {
 	mcache    metaCache
 
 	j *Journal
-	// bLock: the flusher holds it exclusively while it changes the
-	// namespace of the backing directory; readers of the backing
-	// directory hold it shared while they translate paths and open.
-	bLock sync.RWMutex
 	// nsMu serializes namespace changes of the cache together with
 	// their journal records, so the journal order is the cache order.
 	nsMu sync.Mutex
@@ -128,10 +124,15 @@ type FS struct {
 	// skippedUploads counts data records not uploaded because the file
 	// was deleted before the flush.
 	skippedUploads atomic.Int64
-	upDone         atomic.Int64 // bytes of the current upload written
-	upTotal        atomic.Int64 // dirty bytes of the current upload
-	rateMu         sync.Mutex
-	rate           float64
+	// inoStable: backing inode numbers survived since the last mount
+	// (sshfs, for one, numbers inodes anew on each mount).
+	inoStable  bool
+	mountID    uint64       // random, identifies this mount in snapshots
+	inoChanges atomic.Int64 // backing objects found replaced
+	upDone     atomic.Int64 // bytes of the current upload written
+	upTotal    atomic.Int64 // dirty bytes of the current upload
+	rateMu     sync.Mutex
+	rate       float64
 
 	stackMu sync.Mutex
 	stack   string
@@ -208,6 +209,11 @@ func New(cfg Config) (*FS, error) {
 		fs.log.Printf("journal: %d pending operations from last run", n)
 		// Data records from before the restart: let the files know
 		// they are queued.
+	}
+	fs.inoStable = fs.checkInoStable()
+	fs.mountID = newGen()
+	if err := fs.migrateMetaDirs(); err != nil {
+		return nil, fmt.Errorf("migrate meta: %w", err)
 	}
 	if err := fs.scanMeta(); err != nil {
 		return nil, err
@@ -604,4 +610,38 @@ func (fs *FS) wakeFlusher() {
 	fs.j.mu.Lock()
 	fs.j.cond.Broadcast()
 	fs.j.mu.Unlock()
+}
+
+// checkInoStable compares the inode number of one backing entry with
+// the one seen at the last mount, and records it for the next mount.
+func (fs *FS) checkInoStable() bool {
+	path := filepath.Join(fs.cfg.CacheDir, "backing-probe")
+	stable, had := false, false
+	if b, err := os.ReadFile(path); err == nil {
+		had = true
+		var name string
+		var ino uint64
+		if _, err := fmt.Sscanf(string(b), "%d %s", &ino, &name); err == nil {
+			var st unix.Stat_t
+			if unix.Lstat(filepath.Join(fs.backing, name), &st) == nil && st.Ino == ino {
+				stable = true
+			}
+		}
+	}
+	d, err := os.Open(fs.backing)
+	if err == nil {
+		names, _ := d.Readdirnames(8)
+		d.Close()
+		for _, n := range names {
+			var st unix.Stat_t
+			if !strings.ContainsAny(n, " \n") && unix.Lstat(filepath.Join(fs.backing, n), &st) == nil {
+				writeFileAtomic(path, []byte(fmt.Sprintf("%d %s\n", st.Ino, n)))
+				break
+			}
+		}
+	}
+	if !stable && had {
+		fs.log.Printf("backing inode numbers may have changed since the last mount (sshfs does that): not comparing them for files cached before")
+	}
+	return stable
 }

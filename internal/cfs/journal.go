@@ -85,6 +85,12 @@ type Journal struct {
 	// older records are never changed by compaction.
 	inflight uint64
 	merged   int64 // records saved by compaction
+	// applying holds the backing paths of the namespace record the
+	// flusher is applying; readers holds the backing paths in use by
+	// readers. A reader and the flusher never work on related paths at
+	// the same time, unrelated ones proceed in parallel.
+	applying []string
+	readers  map[string]int
 }
 
 func OpenJournal(dir string) (*Journal, error) {
@@ -440,6 +446,105 @@ func (j *Journal) WaitChange(d time.Duration) {
 func (j *Journal) ToBacking(p string) (string, bool) {
 	j.mu.Lock()
 	defer j.mu.Unlock()
+	return j.toBackingLocked(p)
+}
+
+func relatedAny(p string, ps []string) bool {
+	for _, q := range ps {
+		if related(p, q) {
+			return true
+		}
+	}
+	return false
+}
+
+// TryAcquire translates rel to its backing path and registers it as in
+// use, unless the flusher is changing a related path (busy; call
+// WaitApply and try again). Release the path with Release(brel).
+func (j *Journal) TryAcquire(rel string) (brel string, ok, busy bool) {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	brel, ok = j.toBackingLocked(rel)
+	if !ok {
+		return "", false, false
+	}
+	if relatedAny(brel, j.applying) {
+		return "", false, true
+	}
+	if j.readers == nil {
+		j.readers = map[string]int{}
+	}
+	j.readers[brel]++
+	return brel, true, false
+}
+
+// Acquire is TryAcquire that waits while the path is busy.
+func (j *Journal) Acquire(rel string) (string, bool) {
+	for {
+		brel, ok, busy := j.TryAcquire(rel)
+		if !busy {
+			return brel, ok
+		}
+		j.WaitApply()
+	}
+}
+
+func (j *Journal) Release(brel string) {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	if j.readers[brel]--; j.readers[brel] <= 0 {
+		delete(j.readers, brel)
+	}
+	j.cond.Broadcast()
+}
+
+// WaitApply waits until the flusher finishes the namespace record it
+// is applying.
+func (j *Journal) WaitApply() {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	for len(j.applying) > 0 && !j.closing {
+		j.cond.Wait()
+	}
+}
+
+// BeginApply marks the paths of r as being changed in backing and waits
+// for readers of related paths to finish.
+func (j *Journal) BeginApply(r *Record) {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	paths := []string{r.P}
+	if r.P2 != "" {
+		paths = append(paths, r.P2)
+	}
+	// The paths are only claimed once no reader uses a related one, so
+	// a reader that acquires more paths while holding one never waits
+	// for us.
+	for {
+		busy := false
+		for p := range j.readers {
+			if relatedAny(p, paths) {
+				busy = true
+				break
+			}
+		}
+		if !busy || j.closing {
+			j.applying = paths
+			return
+		}
+		j.cond.Wait()
+	}
+}
+
+// EndApply ends BeginApply, after the record was popped (or failed).
+func (j *Journal) EndApply() {
+	j.mu.Lock()
+	j.applying = nil
+	j.cond.Broadcast()
+	j.mu.Unlock()
+}
+
+func (j *Journal) toBackingLocked(p string) (string, bool) {
 	if len(j.pending) == 0 {
 		return p, true
 	}

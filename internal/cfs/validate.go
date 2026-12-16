@@ -43,24 +43,20 @@ func (fs *FS) validate(st *fileState, rel string) bool {
 		return false
 	}
 
-	fs.bLock.RLock()
-	fs.nsMu.Lock()
-	brel, ok := fs.j.ToBacking(rel)
-	fs.nsMu.Unlock()
+	brel, ok := fs.j.Acquire(rel)
 	if !ok {
-		fs.bLock.RUnlock()
 		return false // created here, not in backing yet
 	}
 	var b unix.Stat_t
 	err := unix.Lstat(fs.bpath(brel), &b)
-	fs.bLock.RUnlock()
+	fs.j.Release(brel)
 	if err != nil {
 		fs.log.Printf("check %q against backing: %v", rel, err)
 		return false
 	}
 	var changed bool
 	if h.flags&fSnap != 0 {
-		changed = !h.snapMatches(&b)
+		changed = !h.snapMatches(&b, fs.inoStable)
 	} else {
 		// Older cache entry without a snapshot: compare with the
 		// cache copy, which got size and mtime from backing.
@@ -89,7 +85,7 @@ func (st *fileState) invalidate(b *unix.Stat_t) {
 	}
 	st.evictGen++
 	st.backingSize = b.Size
-	st.setSnap(b)
+	st.setSnap(b, fs.mountID)
 	st.flags |= fBlocks
 	st.stBlocks = b.Blocks
 	st.metaDirty = true
@@ -133,18 +129,17 @@ func (fs *FS) validateDir(n *Node, ino uint64, rel string) syscall.Errno {
 		return 0
 	}
 	if h.flags&fSnap != 0 {
-		fs.bLock.RLock()
-		brel, ok := fs.j.ToBacking(rel)
+		brel, ok := fs.j.Acquire(rel)
 		var b unix.Stat_t
 		var err error
 		if ok {
 			err = unix.Lstat(fs.bpath(brel), &b)
+			fs.j.Release(brel)
 		}
-		fs.bLock.RUnlock()
 		if !ok {
 			return 0 // created here
 		}
-		if err == nil && h.snapMatches(&b) {
+		if err == nil && h.snapMatches(&b, fs.inoStable) {
 			return 0
 		}
 	}
@@ -156,12 +151,11 @@ func (fs *FS) mergeDir(n *Node, ino uint64, rel string) syscall.Errno {
 	l := fs.dirLock(ino)
 	l.Lock()
 	defer l.Unlock()
-	fs.bLock.RLock()
-	defer fs.bLock.RUnlock()
-	brel, ok := fs.j.ToBacking(rel)
+	brel, ok := fs.j.Acquire(rel)
 	if !ok {
 		return 0
 	}
+	defer fs.j.Release(brel)
 	d, err := os.Open(fs.bpath(brel))
 	if err != nil {
 		fs.log.Printf("check directory %q against backing: %v", rel, err)
@@ -233,7 +227,7 @@ func (fs *FS) mergeDir(n *Node, ino uint64, rel string) syscall.Errno {
 	fs.updateMetaPath(fs.cpath(rel), func(h *metaHdr) {
 		h.flags |= fListed
 		if berr == nil {
-			h.setSnap(&bst)
+			h.setSnap(&bst, fs.mountID)
 		}
 	})
 	if len(added)+len(removed) > 0 {

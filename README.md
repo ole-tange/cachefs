@@ -47,8 +47,8 @@ cat MOUNTPOINT/.cachefs/flush    # skriv alt i baggrunden
 cat MOUNTPOINT/.cachefs/pause    # stop skrivning til BACKING
 cat MOUNTPOINT/.cachefs/resume   # genoptag
 cat MOUNTPOINT/.cachefs/version  # version af den kørende cachefs
-cachefs -version                 # version af binæren (YYYYMMDD, +commit hvis ikke en release)
-make release                     # ny release: næste ledige YYYYMMDD i VERSION, commit og tag
+cachefs -version                 # version af binæren (YYYYMMDD)
+make bump                        # næste versionsnummer i VERSION (YYYYMMDD, ellers +1)
 cat MOUNTPOINT/.cachefs/stacks   # goroutine-dump, hvis flush hænger (til fejlrapporter)
 kill -USR1 PID                   # samme dump i loggen, uden at stoppe cachefs
 ```

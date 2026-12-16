@@ -976,3 +976,25 @@ func TestAppendAfterBackingChange(t *testing.T) {
 		t.Fatalf("backing: %d bytes, want %d", len(b), len(want))
 	}
 }
+
+// A backing file replaced behind our back (new inode) is logged and
+// counted when we upload to it.
+func TestUploadNoticesReplacedBackingFile(t *testing.T) {
+	e := newEnv(t, Config{FlushDelay: time.Hour})
+	e.mount()
+	f, err := os.Create(e.m("f"))
+	must(t, err)
+	defer f.Close()
+	_, err = f.Write([]byte("one"))
+	must(t, err)
+	e.sync()
+	// Replaced while we have it open (and validated).
+	must(t, os.WriteFile(e.b("f.new"), []byte("one"), 0644))
+	must(t, os.Rename(e.b("f.new"), e.b("f")))
+	_, err = f.WriteAt([]byte("two"), 0)
+	must(t, err)
+	e.sync()
+	if l := grepLine(e.ctl("status"), "backing_ino_changes"); !strings.HasSuffix(l, " 1") {
+		t.Fatalf("status: %s", l)
+	}
+}

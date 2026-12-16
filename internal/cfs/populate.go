@@ -53,9 +53,10 @@ func (fs *FS) ensureListed(ino uint64, rel string) syscall.Errno {
 	if fs.isListed(rel) {
 		return 0
 	}
-	fs.bLock.RLock()
-	defer fs.bLock.RUnlock()
-	brel, ok := fs.j.ToBacking(rel)
+	brel, ok := fs.j.Acquire(rel)
+	if ok {
+		defer fs.j.Release(brel)
+	}
 	if !ok {
 		// Created locally; nothing to fetch.
 		return errnoOf(fs.setListed(rel))
@@ -100,7 +101,7 @@ func (fs *FS) ensureListed(ino uint64, rel string) syscall.Errno {
 	return errnoOf(fs.updateMetaPath(fs.cpath(rel), func(h *metaHdr) {
 		h.flags |= fListed
 		if berr == nil {
-			h.setSnap(&bst)
+			h.setSnap(&bst, fs.mountID)
 		}
 	}))
 }
@@ -127,9 +128,10 @@ func (fs *FS) lookupEntry(dirIno uint64, rel, name string) syscall.Errno {
 	if fs.isListed(rel) {
 		return syscall.ENOENT
 	}
-	fs.bLock.RLock()
-	defer fs.bLock.RUnlock()
-	brel, ok := fs.j.ToBacking(rel)
+	brel, ok := fs.j.Acquire(rel)
+	if ok {
+		defer fs.j.Release(brel)
+	}
 	if !ok {
 		return syscall.ENOENT
 	}
@@ -142,7 +144,7 @@ func (fs *FS) lookupEntry(dirIno uint64, rel, name string) syscall.Errno {
 }
 
 // placeholder creates cache entry rel/name from backing entry
-// brel/name. Caller holds the directory lock and bLock (shared).
+// brel/name. Caller holds the directory lock and has acquired brel (Journal.Acquire).
 func (fs *FS) placeholder(rel, brel, name string) syscall.Errno {
 	bp := fs.bpath(joinPath(brel, name))
 	cp := fs.cpath(joinPath(rel, name))
@@ -236,7 +238,7 @@ func (fs *FS) placeholder(rel, brel, name string) syscall.Errno {
 	if override || bino != "" || blocks >= 0 || typ == unix.S_IFREG {
 		err := fs.updateMetaPath(cp, func(h *metaHdr) {
 			if typ == unix.S_IFREG {
-				h.setSnap(&st)
+				h.setSnap(&st, fs.mountID)
 			}
 			if override {
 				h.flags |= fOverride
