@@ -212,6 +212,9 @@ func (st *fileState) fetch(b0, b1 int64) syscall.Errno {
 	}
 	fs.fetchedByte.Add(int64(n))
 
+	var bst unix.Stat_t
+	bstErr := unix.Fstat(bfd, &bst)
+
 	st.mu.Lock()
 	defer st.mu.Unlock()
 	if st.removed {
@@ -219,6 +222,9 @@ func (st *fileState) fetch(b0, b1 int64) syscall.Errno {
 	}
 	if err := st.materializeLocked(); err != nil {
 		return errnoOf(err)
+	}
+	if st.flags&fSnap == 0 && bstErr == nil {
+		st.setSnap(&bst)
 	}
 	size := st.sizeLocked()
 	for b := b0; b < b1; b++ {
@@ -247,6 +253,10 @@ func (st *fileState) fetch(b0, b1 int64) syscall.Errno {
 
 // backingFd returns an fd of the backing file, opening it if needed.
 func (st *fileState) backingFd() (int, syscall.Errno) {
+	return st.backingFdLog(true)
+}
+
+func (st *fileState) backingFdLog(logErr bool) (int, syscall.Errno) {
 	st.mu.Lock()
 	if st.bfd >= 0 {
 		fd := st.bfd
@@ -265,12 +275,21 @@ func (st *fileState) backingFd() (int, syscall.Errno) {
 	fs.nsMu.Unlock()
 	if !ok {
 		fs.bLock.RUnlock()
+		if logErr {
+			fs.log.Printf("open backing for %q: not in backing yet", rel)
+		}
 		return -1, syscall.EIO
 	}
 	fd, err := unix.Open(fs.bpath(brel), unix.O_RDONLY|unix.O_CLOEXEC|unix.O_NOFOLLOW, 0)
 	fs.bLock.RUnlock()
 	if err != nil {
-		fs.log.Printf("open backing %q: %v", brel, err)
+		if logErr {
+			st.mu.Lock()
+			bsize, data := st.backingSize, st.hasData()
+			st.mu.Unlock()
+			fs.log.Printf("open backing %q (now %q, ino %d, backing size %d, meta %v, %d ops pending): %v",
+				brel, rel, st.ino, bsize, data, fs.j.PendingCount(), err)
+		}
 		return -1, errnoOf(err)
 	}
 	st.mu.Lock()

@@ -9,7 +9,9 @@ Se [DESIGN.md](DESIGN.md) for hvordan det virker.
 ## Byg
 
 ```
-go build -o cachefs ./cmd/cachefs
+make            # bygger ./cachefs
+make test       # kører testsuiten (kræver FUSE)
+sudo make install
 ```
 
 Kræver Linux med FUSE (`/dev/fuse`, og `fusermount3` når det ikke køres som root).
@@ -27,6 +29,7 @@ cachefs [flag] BACKING CACHE MOUNTPOINT
 | `-read-ahead` | `2` | ekstra blokke ved sekventiel læsning |
 | `-flush-delay` | `5s` | hvor længe ændringer venter, før de skrives til BACKING |
 | `-paused` / `-resume` | | start med pause / fjern en gemt pause |
+| `-offline` | `false` | tjek ikke cachede filer mod BACKING efter mount |
 | `-ttl` | `1h` | kernens cachetid for navne og attributter |
 | `-allow-other` | `false` | lad andre brugere tilgå mountet |
 | `-copy-xattrs` | `true` | kopier xattrs fra BACKING |
@@ -48,7 +51,7 @@ cat MOUNTPOINT/.cachefs/resume   # genoptag
 ## Test
 
 ```
-sudo go test ./internal/cfs/                       # backing på samme fs
+sudo make test                                     # backing på samme fs
 sudo CFS_TEST_BACKING=/mnt/sshfs go test ./internal/cfs/
 CFS_TEST_SEEDS=40 sudo go test -run TestRandomOps ./internal/cfs/
 ```

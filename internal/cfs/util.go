@@ -4,6 +4,9 @@ import (
 	"errors"
 	"os"
 	"sort"
+	"unsafe"
+
+	"golang.org/x/sys/unix"
 )
 
 func sortSlice[T any](s []T, less func(a, b T) bool) {
@@ -14,3 +17,12 @@ func asPathErr(err error, pe **os.PathError) bool { return errors.As(err, pe) }
 func asLinkErr(err error, le **os.LinkError) bool { return errors.As(err, le) }
 
 const renameExchange = 2 // RENAME_EXCHANGE
+
+// futimens sets the times of an open file (utimensat with a NULL path).
+func futimens(fd int, ts []unix.Timespec) error {
+	_, _, e := unix.Syscall6(unix.SYS_UTIMENSAT, uintptr(fd), 0, uintptr(unsafe.Pointer(&ts[0])), 0, 0, 0)
+	if e != 0 {
+		return e
+	}
+	return nil
+}

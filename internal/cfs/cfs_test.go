@@ -672,3 +672,84 @@ func waitFor(t *testing.T, f func() bool) {
 		time.Sleep(20 * time.Millisecond)
 	}
 }
+
+// After a remount, a file changed in backing by someone else is
+// re-fetched at its first open; in offline mode the cache is trusted.
+func TestValidateAfterRemount(t *testing.T) {
+	for _, offline := range []bool{false, true} {
+		t.Run(fmt.Sprint("offline=", offline), func(t *testing.T) {
+			e := newEnv(t, Config{Offline: offline})
+			must(t, os.WriteFile(e.b("f"), []byte("version 1"), 0644))
+			e.mount()
+			if b, _ := os.ReadFile(e.m("f")); string(b) != "version 1" {
+				t.Fatalf("got %q", b)
+			}
+			e.unmount()
+			time.Sleep(10 * time.Millisecond)
+			must(t, os.WriteFile(e.b("f"), []byte("version 2, longer"), 0644))
+			e.mount()
+			b, _ := os.ReadFile(e.m("f"))
+			want := "version 2, longer"
+			if offline {
+				want = "version 1"
+			}
+			if string(b) != want {
+				t.Fatalf("got %q, want %q", b, want)
+			}
+		})
+	}
+}
+
+// Our own changes to backing (upload, chmod, rename) must not look like
+// changes by someone else after a remount.
+func TestNoRefetchAfterOwnChanges(t *testing.T) {
+	e := newEnv(t, Config{})
+	data := randBytes(rand.New(rand.NewSource(5)), 200<<10)
+	must(t, os.WriteFile(e.b("a"), data, 0644))
+	e.mount()
+	got, _ := os.ReadFile(e.m("a"))
+	if !bytes.Equal(got, data) {
+		t.Fatal("differs")
+	}
+	must(t, os.WriteFile(e.m("b"), data, 0644))
+	e.sync()
+	must(t, os.Chmod(e.m("a"), 0600))
+	must(t, os.Rename(e.m("b"), e.m("c")))
+	must(t, os.Rename(e.m("a"), e.m("d")))
+	e.sync()
+	e.unmount()
+	e.mount()
+	for _, n := range []string{"c", "d"} {
+		got, _ := os.ReadFile(e.m(n))
+		if !bytes.Equal(got, data) {
+			t.Fatalf("%s differs", n)
+		}
+	}
+	if f := e.fetched(); f != 0 {
+		t.Fatalf("re-fetched %d bytes", f)
+	}
+}
+
+func TestRenameFlags(t *testing.T) {
+	e := newEnv(t, Config{})
+	must(t, os.WriteFile(e.b("x"), []byte("x"), 0644))
+	must(t, os.WriteFile(e.b("y"), []byte("y"), 0644))
+	e.mount()
+	if err := unix.Renameat2(unix.AT_FDCWD, e.m("x"), unix.AT_FDCWD, e.m("y"), unix.RENAME_NOREPLACE); err != unix.EEXIST {
+		t.Fatalf("noreplace over existing: %v", err)
+	}
+	must(t, unix.Renameat2(unix.AT_FDCWD, e.m("x"), unix.AT_FDCWD, e.m("z"), unix.RENAME_NOREPLACE))
+	must(t, unix.Renameat2(unix.AT_FDCWD, e.m("y"), unix.AT_FDCWD, e.m("z"), unix.RENAME_EXCHANGE))
+	e.sync()
+	for n, want := range map[string]string{"y": "x", "z": "y"} {
+		if b, _ := os.ReadFile(e.b(n)); string(b) != want {
+			t.Fatalf("backing %s = %q, want %q", n, b, want)
+		}
+	}
+	if _, err := os.Stat(e.b("x")); err == nil {
+		t.Fatal("x still in backing")
+	}
+	if e.fs.Status() == "" || strings.Contains(e.fs.Status(), "flush_error          \"r") {
+		t.Fatal(e.fs.Status())
+	}
+}

@@ -24,6 +24,7 @@ cachefs [flag] BACKING CACHE MOUNTPOINT
 | Generisk backing | Backing bruges kun via almindelige POSIX-kald |
 | Umount med uskrevne data | Journal og dirty-blokke ligger på disk; næste mount fortsætter |
 | Knapper: flush i baggrunden, blokerende flush, pause | `/.cachefs/flush`, `/.cachefs/sync`, `/.cachefs/pause`, `/.cachefs/resume` |
+| Tjek af cachen efter remount, kun ved filadgang | Første `open` i et mount sammenligner mtime, ctime, størrelse og inode med backing; `-offline` slår det fra |
 
 ## Layout af cache-mappen
 
@@ -72,6 +73,7 @@ gennem renames og deles af hardlinks. Header (256 bytes, little endian):
 | 64–80 | override: mode inkl. type, uid, gid, rdev (når cachen ikke kan bære dem) |
 | 88 | bino: navn i `links/` for en hardlink i backing |
 | 192 | antal navne på backing-hardlinken, der endnu ikke er i cachen |
+| 200–224 | snapshot af backing-filen: mtime, ctime, størrelse, inode |
 | 256 | bitmap, 2 bit pr. blok |
 
 Bitmap: `00` ikke cachet, `01` cachet og ren, `11` dirty, `10` reserveret.
@@ -118,6 +120,11 @@ afspillet igen efter et nedbrud (EEXIST/ENOENT betyder "allerede gjort").
 Fejl i backing (f.eks. netværket er væk) giver nye forsøg med backoff;
 fejlen vises i `status`.
 
+Mange filsystemer (NFS, sshfs og andre FUSE-filsystemer) afviser
+`renameat2`-flag med EINVAL. Cachen har allerede tjekket betingelserne, så
+`RENAME_NOREPLACE` bliver til en almindelig rename, og `RENAME_EXCHANGE` laves
+som tre renames via et midlertidigt navn.
+
 ## Holdbarhed
 
 * `fsync` på en fil: data og meta-fil fsync'es, og journalen fsync'es. Data
@@ -128,6 +135,22 @@ fejlen vises i `status`.
 * Eviction skriver og fsync'er meta-filen (bits `00`), *før* der punches hul.
 * `/.cachefs/sync` skriver alt til backing, fsync'er filerne og kalder
   `syncfs` på backing.
+
+## Tjek efter remount
+
+Mens filsystemet ikke er mountet, kan andre have ændret backing. Meta-filen for
+hver almindelig fil gemmer derfor et snapshot af backing-filen (mtime, ctime,
+størrelse, inode). Snapshottet tages når pladsholderen oprettes, når blokke
+hentes og efter upload. Efter vores egne operationer (rename, chmod, chown,
+utimes, xattrs), som ændrer backing-filens ctime, opdateres det også.
+
+Første gang en fil åbnes i et mount, laves én `lstat` på backing-filen. Afviger
+den fra snapshottet, smides de rene cachede blokke væk. Størrelse og tider tages
+fra backing, og kernens cache af filen invalideres. Filer med lokale ændringer,
+der ikke er skrevet ud, røres ikke (lokale ændringer vinder). Mapper og `stat`
+uden `open` tjekkes ikke, så listings forbliver hurtige.
+
+`-offline` slår tjekket fra, så cachen bruges uden at spørge backing.
 
 ## Eviction
 
@@ -180,6 +203,7 @@ referencemappe – både frontend og backing efter sync.
 |---|---|---|
 | ext4 | grøn (40 tilfældige seeds) | grøn |
 | sshfs | grøn uden hardlinks (se nedenfor) | – |
+| ext4, 40 × 400 tilfældige operationer | grøn | – |
 | cachefs oven på cachefs | grøn | – |
 | NFS | ikke testet: containerens kerne har ingen NFS-klient | – |
 

@@ -79,6 +79,47 @@ func (fs *FS) apply(r *Record) error {
 	if r.Op == OpData {
 		return fs.upload(r)
 	}
+	err := fs.applyNS(r)
+	if err == nil && r.Ino != 0 {
+		// The op changed the backing file's ctime (and maybe more):
+		// remember the new state, so it is not mistaken for a change
+		// by someone else after the next mount.
+		p := r.P
+		if r.Op == OpRename && r.Flags&renameExchange == 0 {
+			p = r.P2
+		}
+		var b unix.Stat_t
+		if unix.Lstat(fs.bpath(p), &b) == nil && b.Mode&unix.S_IFMT == unix.S_IFREG {
+			fs.refreshSnap(r.Ino, &b)
+		}
+	}
+	return err
+}
+
+// refreshSnap updates the backing snapshot of cache inode ino.
+func (fs *FS) refreshSnap(ino uint64, b *unix.Stat_t) {
+	fs.statesMu.Lock()
+	st := fs.states[ino]
+	fs.statesMu.Unlock()
+	if st != nil {
+		st.mu.Lock()
+		if st.flags&fSnap != 0 {
+			st.setSnap(b)
+			st.metaDirty = true
+		}
+		st.mu.Unlock()
+		return
+	}
+	h, bm, err := fs.readMetaFile(ino)
+	if err != nil || h.flags&fSnap == 0 {
+		return
+	}
+	h.setSnap(b)
+	fs.mcache.put(ino, h)
+	fs.writeMetaFile(ino, encodeMeta(fs.bs, h, bm), false)
+}
+
+func (fs *FS) applyNS(r *Record) error {
 	fs.bLock.Lock()
 	defer fs.bLock.Unlock()
 	p := fs.bpath(r.P)
@@ -121,14 +162,18 @@ func (fs *FS) apply(r *Record) error {
 	case OpRmdir:
 		return ignore(unix.Rmdir(p), unix.ENOENT)
 	case OpRename:
-		err := unix.Renameat2(unix.AT_FDCWD, p, unix.AT_FDCWD, fs.bpath(r.P2), uint(r.Flags))
-		if errnoOf(err) == unix.ENOENT {
+		dst := fs.bpath(r.P2)
+		err := fs.renameBacking(p, dst, r.Flags, r.Seq)
+		if errnoOf(err) == unix.ENOENT && r.Flags&renameExchange == 0 {
 			// Already renamed before a crash.
-			if _, err2 := os.Lstat(fs.bpath(r.P2)); err2 == nil {
+			if _, err2 := os.Lstat(dst); err2 == nil {
 				return nil
 			}
 		}
-		return err
+		if err != nil {
+			return fmt.Errorf("to %q: %w", r.P2, err)
+		}
+		return nil
 	case OpChmod:
 		return ignore(unix.Fchmodat(unix.AT_FDCWD, p, r.Mode&07777, 0), unix.ENOENT)
 	case OpChown:
@@ -153,6 +198,35 @@ func (fs *FS) apply(r *Record) error {
 		fs.log.Printf("flush: unknown op %q skipped", r.Op)
 	}
 	return nil
+}
+
+// renameBacking renames in the backing directory. Many file systems
+// (NFS, sshfs, other FUSE file systems) reject renameat2 flags with
+// EINVAL; the cache has already checked the conditions, so
+// RENAME_NOREPLACE becomes a plain rename and RENAME_EXCHANGE three
+// renames through a temporary name.
+func (fs *FS) renameBacking(src, dst string, flags uint32, seq uint64) error {
+	if flags == 0 {
+		return unix.Rename(src, dst)
+	}
+	err := unix.Renameat2(unix.AT_FDCWD, src, unix.AT_FDCWD, dst, uint(flags))
+	switch errnoOf(err) {
+	case unix.EINVAL, unix.ENOSYS, unix.ENOTSUP:
+	default:
+		return err
+	}
+	if flags&renameExchange == 0 {
+		return unix.Rename(src, dst)
+	}
+	tmp := fmt.Sprintf("%s.cachefs-exchange-%d", dst, seq)
+	if err := unix.Rename(dst, tmp); err != nil {
+		return err
+	}
+	if err := unix.Rename(src, dst); err != nil {
+		unix.Rename(tmp, dst)
+		return err
+	}
+	return unix.Rename(tmp, src)
 }
 
 func (fs *FS) applyOwner(p string, r *Record) {
@@ -246,7 +320,9 @@ func (fs *FS) upload(r *Record) error {
 	var cst unix.Stat_t
 	unix.Fstat(st.fd, &cst)
 	ts := []unix.Timespec{cst.Atim, cst.Mtim}
-	unix.UtimesNanoAt(unix.AT_FDCWD, fs.bpath(r.P), ts, unix.AT_SYMLINK_NOFOLLOW)
+	futimens(bfd, ts)
+	var bst unix.Stat_t
+	bstErr := unix.Fstat(bfd, &bst)
 
 	st.mu.Lock()
 	for _, d := range dirty {
@@ -257,6 +333,9 @@ func (fs *FS) upload(r *Record) error {
 	}
 	if st.truncGen == tgen {
 		st.backingSize = size
+	}
+	if bstErr == nil {
+		st.setSnap(&bst)
 	}
 	st.metaDirty = true
 	// Reopen the backing file for the next fetch: some network file

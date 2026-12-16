@@ -35,7 +35,10 @@ type Config struct {
 	// ExtentBlocks is the LRU granularity in blocks.
 	ExtentBlocks int64
 	// CtlName is the name of the hidden control directory in the root.
-	CtlName      string
+	CtlName string
+	// Offline: do not compare cached files with the backing directory
+	// at the first open after a mount.
+	Offline      bool
 	NoCopyXattrs bool
 	Logger       *log.Logger
 }
@@ -101,6 +104,9 @@ type FS struct {
 	evictions   atomic.Int64
 	fetchedByte atomic.Int64
 
+	validMu   sync.Mutex
+	validated map[uint64]bool
+
 	statfsMu   sync.Mutex
 	statfsAt   time.Time
 	statfsLast unix.Statfs_t
@@ -124,17 +130,18 @@ func New(cfg Config) (*FS, error) {
 		return nil, fmt.Errorf("backing %q is not a directory", cfg.Backing)
 	}
 	fs := &FS{
-		cfg:      cfg,
-		bs:       cfg.BlockSize,
-		backing:  cfg.Backing,
-		dataDir:  filepath.Join(cfg.CacheDir, "data"),
-		metaDir:  filepath.Join(cfg.CacheDir, "meta"),
-		linksDir: filepath.Join(cfg.CacheDir, "links"),
-		isRoot:   os.Geteuid() == 0,
-		log:      cfg.Logger,
-		states:   map[uint64]*fileState{},
-		lru:      newLRU(cfg.ExtentBlocks),
-		stop:     make(chan struct{}),
+		cfg:       cfg,
+		bs:        cfg.BlockSize,
+		backing:   cfg.Backing,
+		dataDir:   filepath.Join(cfg.CacheDir, "data"),
+		metaDir:   filepath.Join(cfg.CacheDir, "meta"),
+		linksDir:  filepath.Join(cfg.CacheDir, "links"),
+		isRoot:    os.Geteuid() == 0,
+		log:       cfg.Logger,
+		states:    map[uint64]*fileState{},
+		validated: map[uint64]bool{},
+		lru:       newLRU(cfg.ExtentBlocks),
+		stop:      make(chan struct{}),
 	}
 	for _, d := range []string{fs.dataDir, fs.metaDir, fs.linksDir} {
 		if err := os.MkdirAll(d, 0700); err != nil {

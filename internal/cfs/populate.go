@@ -224,8 +224,13 @@ func (fs *FS) placeholder(rel, brel, name string) syscall.Errno {
 	} else if fs.isRoot {
 		unix.Lchown(cp, int(st.Uid), int(st.Gid))
 	}
-	if override || bino != "" || blocks >= 0 {
+	// Regular files always get a meta file: it records what the backing
+	// file looked like, to detect changes after a remount.
+	if override || bino != "" || blocks >= 0 || typ == unix.S_IFREG {
 		err := fs.updateMetaPath(cp, func(h *metaHdr) {
+			if typ == unix.S_IFREG {
+				h.setSnap(&st)
+			}
 			if override {
 				h.flags |= fOverride
 				h.ovMode, h.ovUid, h.ovGid, h.ovRdev = st.Mode, st.Uid, st.Gid, st.Rdev

@@ -184,7 +184,7 @@ func (n *Node) Setattr(ctx context.Context, f fs.FileHandle, in *fuse.SetAttrIn,
 			} else {
 				cfs.setOwnerMode(cp, typ, mode, cur.Uid, cur.Gid, cur.Rdev)
 			}
-			cfs.j.Append(&Record{Op: OpChmod, P: rel, Mode: mode & 07777})
+			cfs.j.Append(&Record{Op: OpChmod, P: rel, Mode: mode & 07777, Ino: regIno(&cur)})
 		}
 		if uok || gok {
 			if uok {
@@ -201,10 +201,10 @@ func (n *Node) Setattr(ctx context.Context, f fs.FileHandle, in *fuse.SetAttrIn,
 			} else {
 				cfs.setOwnerMode(cp, typ, cur.Mode, cur.Uid, cur.Gid, cur.Rdev)
 			}
-			cfs.j.Append(&Record{Op: OpChown, P: rel, Uid: int(cur.Uid), Gid: int(cur.Gid)})
+			cfs.j.Append(&Record{Op: OpChown, P: rel, Uid: int(cur.Uid), Gid: int(cur.Gid), Ino: regIno(&cur)})
 		}
 		if mtok || atok {
-			r := &Record{Op: OpUtimes, P: rel, AOmit: !atok, MOmit: !mtok}
+			r := &Record{Op: OpUtimes, P: rel, AOmit: !atok, MOmit: !mtok, Ino: regIno(&cur)}
 			if atok {
 				r.Atime = atime.UnixNano()
 			}
@@ -252,7 +252,29 @@ func (n *Node) Open(ctx context.Context, flags uint32) (fs.FileHandle, uint32, s
 		}
 	}
 	acc := flags & syscall.O_ACCMODE
-	return &fileHandle{st: st, writable: acc != syscall.O_RDONLY}, fuse.FOPEN_KEEP_CACHE, 0
+	ff := uint32(fuse.FOPEN_KEEP_CACHE)
+	if n.cfs.validate(st, n.rel()) {
+		// The file changed in backing: drop the kernel's copy too.
+		ff = 0
+		n.NotifyContent(0, 0)
+	}
+	return &fileHandle{st: st, writable: acc != syscall.O_RDONLY}, ff, 0
+}
+
+// regIno returns the inode number for journal records about regular
+// files (so the flusher can update their backing snapshot), else 0.
+func regIno(st *unix.Stat_t) uint64 {
+	if st.Mode&unix.S_IFMT == unix.S_IFREG {
+		return st.Ino
+	}
+	return 0
+}
+
+func (n *Node) regIno() uint64 {
+	if n.StableAttr().Mode&unix.S_IFMT == unix.S_IFREG {
+		return n.ino()
+	}
+	return 0
 }
 
 func (n *Node) Readdir(ctx context.Context) (fs.DirStream, syscall.Errno) {
@@ -448,7 +470,7 @@ func (n *Node) Link(ctx context.Context, target fs.InodeEmbedder, name string, o
 		cfs.nsMu.Unlock()
 		return nil, errnoOf(err)
 	}
-	cfs.j.Append(&Record{Op: OpLink, P: rel, P2: trel})
+	cfs.j.Append(&Record{Op: OpLink, P: rel, P2: trel, Ino: t.ino()})
 	cfs.nsMu.Unlock()
 	return n.entry(ctx, rel, out)
 }
@@ -510,7 +532,8 @@ func (cfs *FS) keepBacking(cp string) {
 	need := st.backingSize > 0 && !st.removed
 	st.mu.Unlock()
 	if need {
-		st.backingFd()
+		// Best effort: if it fails, a later read reports it.
+		st.backingFdLog(false)
 	}
 	cfs.putState(st)
 }
@@ -609,10 +632,12 @@ func (n *Node) Rename(ctx context.Context, name string, newParent fs.InodeEmbedd
 			hasVictim = false // same file, rename is a no-op
 		}
 	}
+	var srcSt unix.Stat_t
+	unix.Lstat(cfs.cpath(src), &srcSt)
 	if err := unix.Renameat2(unix.AT_FDCWD, cfs.cpath(src), unix.AT_FDCWD, cfs.cpath(dstRel), uint(flags)); err != nil {
 		return errnoOf(err)
 	}
-	cfs.j.Append(&Record{Op: OpRename, P: src, P2: dstRel, Flags: flags})
+	cfs.j.Append(&Record{Op: OpRename, P: src, P2: dstRel, Flags: flags, Ino: regIno(&srcSt)})
 	if hasVictim {
 		cfs.removed(&victim, vh, vHasMeta)
 	}
@@ -667,7 +692,7 @@ func (n *Node) Setxattr(ctx context.Context, attr string, data []byte, flags uin
 	if err := unix.Lsetxattr(cfs.cpath(rel), attr, data, int(flags)); err != nil {
 		return errnoOf(err)
 	}
-	cfs.j.Append(&Record{Op: OpSetxattr, P: rel, Name: attr, Val: append([]byte(nil), data...)})
+	cfs.j.Append(&Record{Op: OpSetxattr, P: rel, Name: attr, Val: append([]byte(nil), data...), Ino: n.regIno()})
 	return 0
 }
 
@@ -682,7 +707,7 @@ func (n *Node) Removexattr(ctx context.Context, attr string) syscall.Errno {
 	if err := unix.Lremovexattr(cfs.cpath(rel), attr); err != nil {
 		return errnoOf(err)
 	}
-	cfs.j.Append(&Record{Op: OpRmxattr, P: rel, Name: attr})
+	cfs.j.Append(&Record{Op: OpRmxattr, P: rel, Name: attr, Ino: n.regIno()})
 	return 0
 }
 

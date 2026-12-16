@@ -51,6 +51,7 @@ func main() {
 		copyXattr  = flag.Bool("copy-xattrs", true, "copy extended attributes from BACKING into the cache")
 		ctlName    = flag.String("ctl-name", ".cachefs", "name of the hidden control directory")
 		debug      = flag.Bool("debug", false, "print FUSE requests")
+		offline    = flag.Bool("offline", false, "do not check cached files against BACKING after a mount")
 		paused     = flag.Bool("paused", false, "start with writing to BACKING paused (also: cat MOUNT/.cachefs/pause)")
 		resume     = flag.Bool("resume", false, "clear a pause kept from an earlier mount")
 	)
@@ -80,6 +81,7 @@ func main() {
 		ReadAhead:    *readAhead,
 		FlushDelay:   *flushDelay,
 		CtlName:      *ctlName,
+		Offline:      *offline,
 		NoCopyXattrs: !*copyXattr,
 	})
 	if err != nil {

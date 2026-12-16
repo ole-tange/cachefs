@@ -38,6 +38,10 @@ import (
 //	88  u16  length of bino
 //	90  [96] bino: name in cache/links of a backing hard link
 //	192 u32  names of the backing hard link not yet in the cache
+//	200 i64  backing mtime (ns)  }
+//	208 i64  backing ctime (ns)  } what the backing file looked like when
+//	216 i64  backing size        } the cached data was right (fSnap); checked
+//	224 u64  backing inode       } at the first open after a mount
 //	256      bitmap, 2 bits per block, block b in byte b/4 bits (b%4)*2
 //
 // Regular files with cached data (fData) also have "<ino>.d" next to
@@ -57,6 +61,7 @@ const (
 	fBlocks   = 1 << 1 // stBlocks is valid
 	fOverride = 1 << 2 // ov* fields are the real attributes
 	fData     = 1 << 3 // bitmap and backingSize are valid
+	fSnap     = 1 << 4 // snap* describe the backing file
 )
 
 type btime struct {
@@ -77,6 +82,25 @@ type metaHdr struct {
 	ovRdev      uint64
 	bino        string
 	unseen      uint32
+	snapMtime   int64
+	snapCtime   int64
+	snapSize    int64
+	snapIno     uint64
+}
+
+// setSnap records what the backing file looks like now.
+func (h *metaHdr) setSnap(b *unix.Stat_t) {
+	h.flags |= fSnap
+	h.snapMtime = unix.TimespecToNsec(b.Mtim)
+	h.snapCtime = unix.TimespecToNsec(b.Ctim)
+	h.snapSize = b.Size
+	h.snapIno = b.Ino
+}
+
+// snapMatches tells whether the backing file is unchanged since setSnap.
+func (h *metaHdr) snapMatches(b *unix.Stat_t) bool {
+	return h.snapMtime == unix.TimespecToNsec(b.Mtim) && h.snapCtime == unix.TimespecToNsec(b.Ctim) &&
+		h.snapSize == b.Size && h.snapIno == b.Ino
 }
 
 func encodeMeta(bs int64, h *metaHdr, bitmap []byte) []byte {
@@ -106,6 +130,10 @@ func encodeMeta(bs int64, h *metaHdr, bitmap []byte) []byte {
 	le.PutUint16(buf[88:], uint16(len(b)))
 	copy(buf[90:], b)
 	le.PutUint32(buf[192:], h.unseen)
+	le.PutUint64(buf[200:], uint64(h.snapMtime))
+	le.PutUint64(buf[208:], uint64(h.snapCtime))
+	le.PutUint64(buf[216:], uint64(h.snapSize))
+	le.PutUint64(buf[224:], h.snapIno)
 	copy(buf[metaHeaderSize:], bitmap)
 	return buf
 }
@@ -138,6 +166,10 @@ func decodeMeta(buf []byte, bs int64) (*metaHdr, []byte, error) {
 		ovRdev:      le.Uint64(buf[80:]),
 		bino:        string(buf[90 : 90+bl]),
 		unseen:      le.Uint32(buf[192:]),
+		snapMtime:   int64(le.Uint64(buf[200:])),
+		snapCtime:   int64(le.Uint64(buf[208:])),
+		snapSize:    int64(le.Uint64(buf[216:])),
+		snapIno:     le.Uint64(buf[224:]),
 	}
 	var bm []byte
 	if h.flags&fData != 0 {
