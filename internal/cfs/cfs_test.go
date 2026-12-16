@@ -998,3 +998,32 @@ func TestUploadNoticesReplacedBackingFile(t *testing.T) {
 		t.Fatalf("status: %s", l)
 	}
 }
+
+func TestOpenPrefetchesParentListings(t *testing.T) {
+	e := newEnv(t, Config{BlockSize: 16 << 10})
+	must(t, os.MkdirAll(e.b("foo/sub/sab"), 0755))
+	for _, d := range []string{"foo", "foo/sub", "foo/sub/sab"} {
+		for i := 0; i < 20; i++ {
+			must(t, os.WriteFile(e.b(fmt.Sprintf("%s/x%d", d, i)), []byte("x"), 0644))
+		}
+	}
+	must(t, os.WriteFile(e.b("foo/sub/sab/bar"), []byte("bar"), 0644))
+	e.mount()
+	b, err := os.ReadFile(e.m("foo/sub/sab/bar"))
+	must(t, err)
+	if string(b) != "bar" {
+		t.Fatalf("got %q", b)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for _, d := range []string{"", "foo", "foo/sub", "foo/sub/sab"} {
+		for !e.fs.isListed(d) {
+			if time.Now().After(deadline) {
+				t.Fatalf("%q not listed in the background", d)
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(e.cache, "data/foo/sub/x7")); err != nil {
+		t.Fatalf("placeholder missing: %v", err)
+	}
+}

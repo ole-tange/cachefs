@@ -269,6 +269,7 @@ func (n *Node) Open(ctx context.Context, flags uint32) (fs.FileHandle, uint32, s
 		ff = 0
 		n.NotifyContent(0, 0)
 	}
+	n.cfs.prefetchParents(n)
 	return &fileHandle{st: st, writable: acc != syscall.O_RDONLY, appendMode: flags&syscall.O_APPEND != 0}, ff, 0
 }
 

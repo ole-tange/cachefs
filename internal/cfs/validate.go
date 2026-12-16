@@ -142,6 +142,16 @@ func (st *fileState) invalidate(b *unix.Stat_t) {
 // Otherwise the cache is merged with backing: names that appeared in
 // backing get placeholders, names that disappeared are removed from
 // the cache. Pending local changes are respected in both directions.
+// dirValidated reports whether directory ino was checked in this mount.
+func (fs *FS) dirValidated(ino uint64) bool {
+	if fs.cfg.Offline {
+		return true
+	}
+	fs.validMu.Lock()
+	defer fs.validMu.Unlock()
+	return fs.validated[ino]
+}
+
 func (fs *FS) validateDir(n *Node, ino uint64, rel string) syscall.Errno {
 	if fs.cfg.Offline {
 		return 0

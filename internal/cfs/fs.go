@@ -84,11 +84,14 @@ type FS struct {
 	umask    uint32
 	// noRename2: the backing directory does not support renameat2 flags.
 	noRename2 atomic.Bool
-	snapMu    sync.Mutex
-	snapPend  map[uint64]string
-	rootIno   uint64 // inode of cache/data
-	log       *log.Logger
-	mcache    metaCache
+	// prefetch: directories being listed in the background.
+	prefetch    sync.Map
+	prefetchSem chan struct{}
+	snapMu      sync.Mutex
+	snapPend    map[uint64]string
+	rootIno     uint64 // inode of cache/data
+	log         *log.Logger
+	mcache      metaCache
 
 	j *Journal
 	// nsMu serializes namespace changes of the cache together with
@@ -162,22 +165,23 @@ func New(cfg Config) (*FS, error) {
 		return nil, fmt.Errorf("backing %q is not a directory", cfg.Backing)
 	}
 	fs := &FS{
-		cfg:       cfg,
-		bs:        cfg.BlockSize,
-		backing:   cfg.Backing,
-		dataDir:   filepath.Join(cfg.CacheDir, "data"),
-		metaDir:   filepath.Join(cfg.CacheDir, "meta"),
-		linksDir:  filepath.Join(cfg.CacheDir, "links"),
-		isRoot:    os.Geteuid() == 0,
-		euid:      os.Geteuid(),
-		egid:      os.Getegid(),
-		umask:     getUmask(),
-		snapPend:  map[uint64]string{},
-		log:       cfg.Logger,
-		states:    map[uint64]*fileState{},
-		validated: map[uint64]bool{},
-		lru:       newLRU(cfg.ExtentBlocks),
-		stop:      make(chan struct{}),
+		cfg:         cfg,
+		bs:          cfg.BlockSize,
+		backing:     cfg.Backing,
+		dataDir:     filepath.Join(cfg.CacheDir, "data"),
+		metaDir:     filepath.Join(cfg.CacheDir, "meta"),
+		linksDir:    filepath.Join(cfg.CacheDir, "links"),
+		isRoot:      os.Geteuid() == 0,
+		euid:        os.Geteuid(),
+		egid:        os.Getegid(),
+		umask:       getUmask(),
+		snapPend:    map[uint64]string{},
+		prefetchSem: make(chan struct{}, prefetchJobs),
+		log:         cfg.Logger,
+		states:      map[uint64]*fileState{},
+		validated:   map[uint64]bool{},
+		lru:         newLRU(cfg.ExtentBlocks),
+		stop:        make(chan struct{}),
 	}
 	for _, d := range []string{fs.dataDir, fs.metaDir, fs.linksDir} {
 		if err := os.MkdirAll(d, 0700); err != nil {
