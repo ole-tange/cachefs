@@ -134,6 +134,8 @@ func (fs *FS) progressLoop() {
 	}
 }
 
+const uploadChunk = 64 << 10
+
 // errStopping aborts an upload at shutdown; the record stays queued.
 var errStopping = errors.New("stopping")
 
@@ -389,6 +391,9 @@ func (fs *FS) upload(r *Record) error {
 		return err
 	}
 	buf := make([]byte, bs)
+	fs.upTotal.Store(int64(len(dirty)) * bs)
+	fs.upDone.Store(0)
+	defer fs.upTotal.Store(0)
 	for _, d := range dirty {
 		if fs.stopping() {
 			return errStopping
@@ -402,10 +407,24 @@ func (fs *FS) upload(r *Record) error {
 		if err != nil {
 			return err
 		}
-		if _, err := unix.Pwrite(bfd, buf[:m], off); err != nil {
-			return err
+		// Written in small pieces so status shows progress (and stop
+		// is noticed) even when the backing directory is very slow.
+		for w := 0; w < m; {
+			e := w + uploadChunk
+			if e > m {
+				e = m
+			}
+			k, err := unix.Pwrite(bfd, buf[w:e], off+int64(w))
+			if err != nil {
+				return err
+			}
+			w += k
+			fs.uploaded.Add(int64(k))
+			fs.upDone.Add(int64(k))
+			if w < m && fs.stopping() {
+				return errStopping
+			}
 		}
-		fs.uploaded.Add(int64(m))
 	}
 	if fs.forceFlush.Load() > 0 {
 		if err := unix.Fsync(bfd); err != nil {
