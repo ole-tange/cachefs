@@ -295,6 +295,30 @@ func (n *Node) Readdir(ctx context.Context) (fs.DirStream, syscall.Errno) {
 	return fs.NewLoopbackDirStream(n.cfs.cpath(rel))
 }
 
+var _ = (fs.NodeOpendirHandler)((*Node)(nil))
+
+// OpendirHandle reads the whole listing at open and lets the kernel
+// cache it (FOPEN_CACHE_DIR), so repeated directory walks do not come
+// to user space. The kernel drops the cache itself when it changes the
+// directory; changes it does not see (merges with the backing directory
+// after remount) are invalidated with NotifyContent.
+func (n *Node) OpendirHandle(ctx context.Context, flags uint32) (fs.FileHandle, uint32, syscall.Errno) {
+	ds, e := n.Readdir(ctx)
+	if e != 0 {
+		return nil, 0, e
+	}
+	defer ds.Close()
+	var list []fuse.DirEntry
+	for ds.HasNext() {
+		de, e := ds.Next()
+		if e != 0 {
+			return nil, 0, e
+		}
+		list = append(list, de)
+	}
+	return fs.NewListDirStream(list), fuse.FOPEN_CACHE_DIR | fuse.FOPEN_KEEP_CACHE, 0
+}
+
 func (n *Node) Readlink(ctx context.Context) ([]byte, syscall.Errno) {
 	t, err := os.Readlink(n.cfs.cpath(n.rel()))
 	if err != nil {

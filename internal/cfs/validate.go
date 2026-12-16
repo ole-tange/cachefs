@@ -239,6 +239,11 @@ func (fs *FS) mergeDir(n *Node, ino uint64, rel string) syscall.Errno {
 	if len(added)+len(removed) > 0 {
 		fs.log.Printf("%q changed in backing since it was cached: %d new, %d gone", rel, len(added), len(removed))
 	}
+	if len(added)+len(removed) > 0 && n != nil {
+		// Drop the kernel's cached listing (FOPEN_CACHE_DIR). This
+		// runs at opendir, where the kernel holds no directory lock.
+		n.NotifyContent(0, 0)
+	}
 	if len(removed) > 0 && n != nil {
 		// Not from inside the readdir request: the kernel may hold
 		// the directory lock.
