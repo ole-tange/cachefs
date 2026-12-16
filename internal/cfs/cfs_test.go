@@ -1,0 +1,674 @@
+package cfs
+
+import (
+	"bytes"
+	"fmt"
+	"io"
+	"log"
+	"math/rand"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"syscall"
+	"testing"
+	"time"
+
+	"github.com/hanwen/go-fuse/v2/fs"
+	"github.com/hanwen/go-fuse/v2/fuse"
+	"golang.org/x/sys/unix"
+)
+
+type env struct {
+	t     *testing.T
+	back  string
+	cache string
+	mnt   string
+	fs    *FS
+	srv   *fuse.Server
+	cfg   Config
+}
+
+func newEnv(t *testing.T, cfg Config) *env {
+	if _, err := os.Stat("/dev/fuse"); err != nil {
+		t.Skip("no /dev/fuse")
+	}
+	d := t.TempDir()
+	e := &env{t: t, back: filepath.Join(d, "back"), cache: filepath.Join(d, "cache"), mnt: filepath.Join(d, "mnt"), cfg: cfg}
+	// CFS_TEST_BACKING puts the backing directory on another file
+	// system (sshfs, NFS, another cachefs mount, ...).
+	if root := os.Getenv("CFS_TEST_BACKING"); root != "" {
+		b, err := os.MkdirTemp(root, "back")
+		if err != nil {
+			t.Fatal(err)
+		}
+		e.back = b
+		t.Cleanup(func() { os.RemoveAll(b) })
+	}
+	for _, p := range []string{e.back, e.cache, e.mnt} {
+		os.Mkdir(p, 0755)
+	}
+	t.Cleanup(func() { e.unmount() })
+	return e
+}
+
+func (e *env) mount() {
+	e.t.Helper()
+	cfg := e.cfg
+	cfg.Backing = e.back
+	cfg.CacheDir = e.cache
+	if cfg.BlockSize == 0 {
+		cfg.BlockSize = 64 << 10
+	}
+	if cfg.FlushDelay == 0 {
+		cfg.FlushDelay = time.Hour // only explicit syncs
+	}
+	cfg.Logger = log.New(io.Discard, "", 0)
+	if testing.Verbose() {
+		cfg.Logger = log.New(os.Stderr, "cachefs: ", log.Lmicroseconds)
+	}
+	f, err := New(cfg)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	ttl := time.Hour
+	srv, err := fs.Mount(e.mnt, f.Root(), &fs.Options{
+		EntryTimeout: &ttl, AttrTimeout: &ttl, NegativeTimeout: &ttl,
+		NullPermissions: true,
+		MountOptions: fuse.MountOptions{
+			DirectMount: true, Options: []string{"default_permissions"}, MaxWrite: 1 << 20,
+		},
+	})
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	f.Start()
+	e.fs, e.srv = f, srv
+}
+
+func (e *env) unmount() {
+	if e.srv == nil {
+		return
+	}
+	if err := e.srv.Unmount(); err != nil {
+		// Probably a file left open by a failed test: detach and
+		// leave the server behind.
+		e.t.Errorf("unmount: %v", err)
+		unix.Unmount(e.mnt, unix.MNT_DETACH)
+		e.srv, e.fs = nil, nil
+		return
+	}
+	e.srv.Wait()
+	e.fs.Stop()
+	e.srv, e.fs = nil, nil
+}
+
+func (e *env) m(p string) string { return filepath.Join(e.mnt, p) }
+func (e *env) b(p string) string { return filepath.Join(e.back, p) }
+
+func (e *env) sync() {
+	e.t.Helper()
+	b, err := os.ReadFile(e.m(".cachefs/sync"))
+	if err != nil || !strings.HasPrefix(string(b), "ok") {
+		e.t.Fatalf("sync: %q %v", b, err)
+	}
+}
+
+func (e *env) fetched() int64 { return e.fs.fetchedByte.Load() }
+
+func must(t *testing.T, err error) {
+	t.Helper()
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func randBytes(r *rand.Rand, n int) []byte {
+	b := make([]byte, n)
+	r.Read(b)
+	return b
+}
+
+// Partial caching: tail only fetches the last blocks.
+func TestTailFetchesOnlyTail(t *testing.T) {
+	e := newEnv(t, Config{BlockSize: 64 << 10, ReadAhead: 1})
+	data := randBytes(rand.New(rand.NewSource(1)), 10<<20)
+	must(t, os.WriteFile(e.b("big"), data, 0644))
+	e.mount()
+	f, err := os.Open(e.m("big"))
+	must(t, err)
+	buf := make([]byte, 100)
+	_, err = f.ReadAt(buf, int64(len(data)-100))
+	must(t, err)
+	f.Close()
+	if !bytes.Equal(buf, data[len(data)-100:]) {
+		t.Fatal("tail data differs")
+	}
+	if got := e.fetched(); got > 256<<10 {
+		t.Fatalf("fetched %d bytes for a 100 byte tail", got)
+	}
+	// Whole file reads correctly.
+	got, err := os.ReadFile(e.m("big"))
+	must(t, err)
+	if !bytes.Equal(got, data) {
+		t.Fatal("full read differs")
+	}
+	// Second read is served from the cache.
+	before := e.fetched()
+	e.unmount() // drop the kernel page cache too
+	e.mount()
+	got, err = os.ReadFile(e.m("big"))
+	must(t, err)
+	if !bytes.Equal(got, data) {
+		t.Fatal("cached read differs")
+	}
+	if e.fetched() != 0 {
+		t.Fatalf("re-read fetched %d bytes (before restart %d)", e.fetched(), before)
+	}
+}
+
+// Renaming a directory keeps the cached files cached, and the rename
+// reaches the backing directory on sync.
+func TestRenameDirKeepsCache(t *testing.T) {
+	e := newEnv(t, Config{})
+	must(t, os.MkdirAll(e.b("a/b/c"), 0755))
+	data := randBytes(rand.New(rand.NewSource(2)), 1<<20)
+	must(t, os.WriteFile(e.b("a/b/c/f"), data, 0644))
+	e.mount()
+	got, err := os.ReadFile(e.m("a/b/c/f"))
+	must(t, err)
+	if !bytes.Equal(got, data) {
+		t.Fatal("data differs")
+	}
+	must(t, os.Rename(e.m("a/b"), e.m("a/x")))
+	e.unmount()
+	e.mount()
+	got, err = os.ReadFile(e.m("a/x/c/f"))
+	must(t, err)
+	if !bytes.Equal(got, data) {
+		t.Fatal("data differs after rename")
+	}
+	if e.fetched() != 0 {
+		t.Fatalf("fetched %d bytes after rename", e.fetched())
+	}
+	if _, err := os.Stat(e.b("a/b/c/f")); err != nil {
+		t.Fatal("backing changed before sync")
+	}
+	e.sync()
+	if _, err := os.Stat(e.b("a/x/c/f")); err != nil {
+		t.Fatalf("backing not renamed: %v", err)
+	}
+}
+
+// Uncached files in a renamed (unlisted) directory can still be read
+// before the rename reaches the backing directory.
+func TestReadAfterPendingRename(t *testing.T) {
+	e := newEnv(t, Config{})
+	must(t, os.MkdirAll(e.b("d/sub"), 0755))
+	must(t, os.WriteFile(e.b("d/sub/f"), []byte("hello"), 0644))
+	e.mount()
+	must(t, os.Rename(e.m("d"), e.m("e")))
+	got, err := os.ReadFile(e.m("e/sub/f"))
+	must(t, err)
+	if string(got) != "hello" {
+		t.Fatalf("got %q", got)
+	}
+}
+
+// Write-behind: changes reach backing only on sync (or after the delay)
+// and survive a restart in between.
+func TestWriteBehindAndRestart(t *testing.T) {
+	e := newEnv(t, Config{})
+	must(t, os.WriteFile(e.b("old"), []byte("old content"), 0644))
+	e.mount()
+	must(t, os.WriteFile(e.m("new"), []byte("new content"), 0640))
+	f, err := os.OpenFile(e.m("old"), os.O_WRONLY, 0)
+	must(t, err)
+	_, err = f.WriteAt([]byte("NEW"), 0)
+	must(t, err)
+	must(t, f.Sync())
+	f.Close()
+	if _, err := os.Stat(e.b("new")); err == nil {
+		t.Fatal("new file in backing before sync")
+	}
+	e.unmount()
+	e.mount()
+	e.sync()
+	b, _ := os.ReadFile(e.b("new"))
+	if string(b) != "new content" {
+		t.Fatalf("backing new = %q", b)
+	}
+	b, _ = os.ReadFile(e.b("old"))
+	if string(b) != "NEW content" {
+		t.Fatalf("backing old = %q", b)
+	}
+	fi, _ := os.Stat(e.b("new"))
+	if fi.Mode().Perm() != 0640 {
+		t.Fatalf("mode %v", fi.Mode())
+	}
+}
+
+func TestFlushDelay(t *testing.T) {
+	e := newEnv(t, Config{FlushDelay: 300 * time.Millisecond})
+	e.mount()
+	must(t, os.WriteFile(e.m("f"), []byte("x"), 0644))
+	time.Sleep(100 * time.Millisecond)
+	if _, err := os.Stat(e.b("f")); err == nil {
+		t.Fatal("written too early")
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if b, err := os.ReadFile(e.b("f")); err == nil && string(b) == "x" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("not written after delay")
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+}
+
+func TestLinksXattrsModes(t *testing.T) {
+	e := newEnv(t, Config{})
+	must(t, os.Mkdir(e.b("d"), 0755))
+	must(t, os.WriteFile(e.b("d/f"), []byte("data"), 0600))
+	must(t, os.Link(e.b("d/f"), e.b("d/g")))
+	must(t, os.Symlink("f", e.b("d/s")))
+	xattrs := unix.Setxattr(e.b("d/f"), "user.k", []byte("v"), 0) == nil
+	e.mount()
+	var b1, b2 syscall.Stat_t
+	must(t, syscall.Stat(e.b("d/f"), &b1))
+	must(t, syscall.Stat(e.b("d/g"), &b2))
+	if b1.Ino != b2.Ino {
+		t.Skip("backing does not show hard links as one inode (sshfs)")
+	}
+	var st1, st2 syscall.Stat_t
+	must(t, syscall.Stat(e.m("d/f"), &st1))
+	must(t, syscall.Stat(e.m("d/g"), &st2))
+	if st1.Ino != st2.Ino || st1.Nlink != 2 {
+		t.Fatalf("hard link: ino %d/%d nlink %d", st1.Ino, st2.Ino, st1.Nlink)
+	}
+	if l, _ := os.Readlink(e.m("d/s")); l != "f" {
+		t.Fatalf("symlink %q", l)
+	}
+	buf := make([]byte, 10)
+	if xattrs {
+		n, err := unix.Getxattr(e.m("d/f"), "user.k", buf)
+		must(t, err)
+		if string(buf[:n]) != "v" {
+			t.Fatalf("xattr %q", buf[:n])
+		}
+	}
+	// Writes through one name are visible through the other.
+	must(t, os.WriteFile(e.m("d/g"), []byte("DATA"), 0600))
+	if b, _ := os.ReadFile(e.m("d/f")); string(b) != "DATA" {
+		t.Fatalf("via other name: %q", b)
+	}
+	must(t, os.Chmod(e.m("d/f"), 0640))
+	must(t, os.Link(e.m("d/f"), e.m("d/h")))
+	if xattrs {
+		must(t, unix.Setxattr(e.m("d/f"), "user.k2", []byte("v2"), 0))
+	}
+	must(t, os.Remove(e.m("d/g")))
+	e.sync()
+	if b, _ := os.ReadFile(e.b("d/h")); string(b) != "DATA" {
+		t.Fatalf("backing h %q", b)
+	}
+	var bs1, bs2 syscall.Stat_t
+	must(t, syscall.Stat(e.b("d/f"), &bs1))
+	must(t, syscall.Stat(e.b("d/h"), &bs2))
+	if bs1.Ino != bs2.Ino || bs1.Mode&0777 != 0640 {
+		t.Fatalf("backing link/mode wrong: %d %d %o", bs1.Ino, bs2.Ino, bs1.Mode)
+	}
+	if _, err := os.Stat(e.b("d/g")); err == nil {
+		t.Fatal("g not removed in backing")
+	}
+	if xattrs {
+		n, err := unix.Getxattr(e.b("d/f"), "user.k2", buf)
+		if err != nil || string(buf[:n]) != "v2" {
+			t.Fatalf("backing xattr %q %v", buf[:n], err)
+		}
+	}
+}
+
+func TestUnlinkOpenFile(t *testing.T) {
+	e := newEnv(t, Config{})
+	data := randBytes(rand.New(rand.NewSource(3)), 300<<10)
+	must(t, os.WriteFile(e.b("f"), data, 0644))
+	e.mount()
+	f, err := os.Open(e.m("f"))
+	must(t, err)
+	must(t, os.Remove(e.m("f")))
+	got, err := io.ReadAll(f)
+	must(t, err)
+	f.Close()
+	if !bytes.Equal(got, data) {
+		t.Fatal("read of unlinked open file differs")
+	}
+	e.sync()
+	if _, err := os.Stat(e.b("f")); err == nil {
+		t.Fatal("not removed in backing")
+	}
+}
+
+func TestEviction(t *testing.T) {
+	e := newEnv(t, Config{BlockSize: 64 << 10, CacheSize: 1 << 20, ExtentBlocks: 2})
+	r := rand.New(rand.NewSource(4))
+	var files [][]byte
+	for i := 0; i < 8; i++ {
+		d := randBytes(r, 512<<10)
+		files = append(files, d)
+		must(t, os.WriteFile(e.b(fmt.Sprint("f", i)), d, 0644))
+	}
+	e.mount()
+	for round := 0; round < 2; round++ {
+		for i, d := range files {
+			got, err := os.ReadFile(e.m(fmt.Sprint("f", i)))
+			must(t, err)
+			if !bytes.Equal(got, d) {
+				t.Fatalf("file %d differs", i)
+			}
+			e.fs.evictIfNeeded()
+		}
+	}
+	if c := e.fs.cachedBlocks.Load() * e.fs.bs; c > 1<<20 {
+		t.Fatalf("cache holds %d bytes, capacity 1 MiB", c)
+	}
+	if e.fs.evictions.Load() == 0 {
+		t.Fatal("nothing evicted")
+	}
+	e.unmount()
+	e.mount()
+	for i, d := range files {
+		got, err := os.ReadFile(e.m(fmt.Sprint("f", i)))
+		must(t, err)
+		if !bytes.Equal(got, d) {
+			t.Fatalf("file %d differs after restart", i)
+		}
+	}
+}
+
+// TestRandomOps applies random operations to the mount and to a plain
+// reference directory and compares them, including the backing
+// directory after a sync. Restarts and evictions happen in between.
+func TestRandomOps(t *testing.T) {
+	n := int64(6)
+	if v := os.Getenv("CFS_TEST_SEEDS"); v != "" {
+		fmt.Sscan(v, &n)
+	}
+	for seed := int64(1); seed <= n; seed++ {
+		t.Run(fmt.Sprint("seed", seed), func(t *testing.T) { randomOps(t, seed) })
+	}
+}
+
+func randomOps(t *testing.T, seed int64) {
+	e := newEnv(t, Config{BlockSize: 16 << 10, CacheSize: 256 << 10, ExtentBlocks: 2, ReadAhead: 1})
+	ref := t.TempDir()
+	r := rand.New(rand.NewSource(seed))
+	// Initial content in backing and reference.
+	for i := 0; i < 6; i++ {
+		d := fmt.Sprintf("d%d", i%3)
+		os.MkdirAll(filepath.Join(e.back, d), 0755)
+		os.MkdirAll(filepath.Join(ref, d), 0755)
+		data := randBytes(r, r.Intn(200<<10))
+		name := filepath.Join(d, fmt.Sprint("f", i))
+		must(t, os.WriteFile(e.b(name), data, 0644))
+		must(t, os.WriteFile(filepath.Join(ref, name), data, 0644))
+	}
+	e.mount()
+
+	paths := func(root string, dirs bool) []string {
+		var res []string
+		filepath.Walk(root, func(p string, fi os.FileInfo, err error) error {
+			if err != nil || p == root {
+				return nil
+			}
+			if fi.IsDir() == dirs {
+				rel, _ := filepath.Rel(root, p)
+				res = append(res, rel)
+			}
+			return nil
+		})
+		sort.Strings(res)
+		return res
+	}
+	trace := os.Getenv("CFS_TEST_TRACE") != ""
+	both := func(op string, f func(root string) error) {
+		if trace {
+			t.Logf("step op %s", op)
+		}
+		e1 := f(e.mnt)
+		e2 := f(ref)
+		if (e1 == nil) != (e2 == nil) {
+			t.Fatalf("%s: mount err %v, reference err %v", op, e1, e2)
+		}
+	}
+	for step := 0; step < 400; step++ {
+		files := paths(ref, false)
+		dirs := append([]string{""}, paths(ref, true)...)
+		pickFile := func() string {
+			if len(files) == 0 {
+				return "nofile"
+			}
+			return files[r.Intn(len(files))]
+		}
+		pickDir := func() string { return dirs[r.Intn(len(dirs))] }
+		switch k := r.Intn(100); {
+		case k < 25: // write at random offset
+			p := pickFile()
+			off := int64(r.Intn(300 << 10))
+			data := randBytes(r, r.Intn(70<<10)+1)
+			both("write "+p, func(root string) error {
+				f, err := os.OpenFile(filepath.Join(root, p), os.O_WRONLY, 0)
+				if err != nil {
+					return err
+				}
+				defer f.Close()
+				_, err = f.WriteAt(data, off)
+				return err
+			})
+		case k < 40: // read and compare a range
+			p := pickFile()
+			off := int64(r.Intn(250 << 10))
+			n := r.Intn(100<<10) + 1
+			var a, b []byte
+			both("read "+p, func(root string) error {
+				f, err := os.Open(filepath.Join(root, p))
+				if err != nil {
+					return err
+				}
+				defer f.Close()
+				buf := make([]byte, n)
+				m, err := f.ReadAt(buf, off)
+				if err == io.EOF {
+					err = nil
+				}
+				if root == ref {
+					b = buf[:m]
+				} else {
+					a = buf[:m]
+				}
+				return err
+			})
+			if !bytes.Equal(a, b) {
+				t.Fatalf("step %d: read %s [%d,+%d) differs (%d vs %d bytes)", step, p, off, n, len(a), len(b))
+			}
+		case k < 50: // truncate
+			p := pickFile()
+			sz := int64(r.Intn(250 << 10))
+			both("truncate "+p, func(root string) error { return os.Truncate(filepath.Join(root, p), sz) })
+		case k < 58: // create
+			p := filepath.Join(pickDir(), fmt.Sprint("n", step))
+			data := randBytes(r, r.Intn(100<<10))
+			both("create "+p, func(root string) error { return os.WriteFile(filepath.Join(root, p), data, 0644) })
+		case k < 64: // unlink
+			p := pickFile()
+			both("unlink "+p, func(root string) error { return os.Remove(filepath.Join(root, p)) })
+		case k < 69: // mkdir
+			p := filepath.Join(pickDir(), fmt.Sprint("D", step))
+			both("mkdir "+p, func(root string) error { return os.Mkdir(filepath.Join(root, p), 0755) })
+		case k < 79: // rename file or dir
+			var src string
+			if r.Intn(2) == 0 {
+				src = pickFile()
+			} else {
+				src = pickDir()
+			}
+			if src == "" {
+				continue
+			}
+			dst := filepath.Join(pickDir(), fmt.Sprint("r", step))
+			if strings.HasPrefix(dst+"/", src+"/") {
+				continue
+			}
+			both("rename "+src+" "+dst, func(root string) error {
+				return os.Rename(filepath.Join(root, src), filepath.Join(root, dst))
+			})
+		case k < 82: // rename over existing file
+			a, b := pickFile(), pickFile()
+			if a == b {
+				continue
+			}
+			both("rename-over "+a+" "+b, func(root string) error {
+				return os.Rename(filepath.Join(root, a), filepath.Join(root, b))
+			})
+		case k < 85: // rmdir (may fail if not empty)
+			d := pickDir()
+			if d == "" {
+				continue
+			}
+			both("rmdir "+d, func(root string) error { return os.Remove(filepath.Join(root, d)) })
+		case k < 88: // hard link
+			if os.Getenv("CFS_TEST_NOLINKS") != "" {
+				continue
+			}
+			p := pickFile()
+			dst := filepath.Join(pickDir(), fmt.Sprint("L", step))
+			both("link "+p, func(root string) error { return os.Link(filepath.Join(root, p), filepath.Join(root, dst)) })
+		case k < 91:
+			if trace {
+				t.Logf("sync")
+			}
+			e.sync()
+		case k < 93:
+			if trace {
+				t.Logf("remount")
+			}
+			e.unmount()
+			e.mount()
+		case k < 96:
+			e.fs.evictIfNeeded()
+		default: // append
+			p := pickFile()
+			data := randBytes(r, r.Intn(40<<10)+1)
+			both("append "+p, func(root string) error {
+				f, err := os.OpenFile(filepath.Join(root, p), os.O_WRONLY|os.O_APPEND, 0)
+				if err != nil {
+					return err
+				}
+				defer f.Close()
+				_, err = f.Write(data)
+				return err
+			})
+		}
+	}
+	compareTrees(t, "mount", e.mnt, ref)
+	e.sync()
+	back := e.back
+	// CFS_TEST_BACKING_REAL names the directory behind CFS_TEST_BACKING
+	// on the server side, to compare without the client's caches.
+	if real := os.Getenv("CFS_TEST_BACKING_REAL"); real != "" {
+		back = filepath.Join(real, filepath.Base(e.back))
+	}
+	compareTrees(t, "backing", back, ref)
+	e.unmount()
+	e.mount()
+	compareTrees(t, "mount after restart", e.mnt, ref)
+}
+
+func compareTrees(t *testing.T, what, got, want string) {
+	t.Helper()
+	list := func(root string) map[string]os.FileInfo {
+		m := map[string]os.FileInfo{}
+		filepath.Walk(root, func(p string, fi os.FileInfo, err error) error {
+			if err == nil && p != root {
+				rel, _ := filepath.Rel(root, p)
+				m[rel] = fi
+			}
+			return nil
+		})
+		return m
+	}
+	a, b := list(got), list(want)
+	for p, fb := range b {
+		fa, ok := a[p]
+		if !ok {
+			t.Fatalf("%s: %s missing", what, p)
+		}
+		if fa.IsDir() != fb.IsDir() {
+			t.Fatalf("%s: %s type differs", what, p)
+		}
+		if !fb.IsDir() {
+			da, err := os.ReadFile(filepath.Join(got, p))
+			must(t, err)
+			db, _ := os.ReadFile(filepath.Join(want, p))
+			if !bytes.Equal(da, db) {
+				t.Fatalf("%s: %s content differs (%d vs %d bytes)", what, p, len(da), len(db))
+			}
+		}
+	}
+	for p := range a {
+		if _, ok := b[p]; !ok {
+			t.Fatalf("%s: unexpected %s", what, p)
+		}
+	}
+}
+
+func (e *env) ctl(name string) string {
+	e.t.Helper()
+	b, err := os.ReadFile(e.m(".cachefs/" + name))
+	must(e.t, err)
+	return string(b)
+}
+
+func TestPauseFlushResume(t *testing.T) {
+	e := newEnv(t, Config{FlushDelay: 50 * time.Millisecond})
+	e.mount()
+	e.ctl("pause")
+	must(t, os.WriteFile(e.m("a"), []byte("a"), 0644))
+	time.Sleep(300 * time.Millisecond)
+	if _, err := os.Stat(e.b("a")); err == nil {
+		t.Fatal("written while paused")
+	}
+	if !strings.Contains(e.ctl("status"), "paused               true") {
+		t.Fatalf("status: %s", e.ctl("status"))
+	}
+	// The pause survives a remount.
+	e.unmount()
+	e.mount()
+	time.Sleep(300 * time.Millisecond)
+	if _, err := os.Stat(e.b("a")); err == nil {
+		t.Fatal("written while paused after remount")
+	}
+	// Background flush works while paused and returns at once.
+	e.ctl("flush")
+	waitFor(t, func() bool { _, err := os.Stat(e.b("a")); return err == nil })
+	must(t, os.WriteFile(e.m("b"), []byte("b"), 0644))
+	time.Sleep(300 * time.Millisecond)
+	if _, err := os.Stat(e.b("b")); err == nil {
+		t.Fatal("written while paused after flush")
+	}
+	e.ctl("resume")
+	waitFor(t, func() bool { _, err := os.Stat(e.b("b")); return err == nil })
+}
+
+func waitFor(t *testing.T, f func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for !f() {
+		if time.Now().After(deadline) {
+			t.Fatal("timed out")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}

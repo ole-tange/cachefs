@@ -1,0 +1,528 @@
+package cfs
+
+import (
+	"container/list"
+	"fmt"
+	"log"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"syscall"
+	"time"
+
+	"golang.org/x/sys/unix"
+)
+
+// Config holds the settings of a mounted cache file system.
+type Config struct {
+	Backing   string // slow directory
+	CacheDir  string // local cache directory (data/, meta/, ...)
+	BlockSize int64  // cache block size, default 1 MiB
+	// ReadAhead is the number of extra blocks fetched after a missing
+	// block when reading.
+	ReadAhead int
+	// FlushDelay is how long a change waits in the journal before it
+	// is written to the backing directory.
+	FlushDelay time.Duration
+	// CacheSize is the maximum number of bytes of file data kept in
+	// the cache. 0 means 50% of the free space of the cache directory.
+	CacheSize int64
+	// CheckpointInterval is how often bitmaps are written to the meta
+	// files and the journal is fsynced.
+	CheckpointInterval time.Duration
+	// ExtentBlocks is the LRU granularity in blocks.
+	ExtentBlocks int64
+	// CtlName is the name of the hidden control directory in the root.
+	CtlName      string
+	NoCopyXattrs bool
+	Logger       *log.Logger
+}
+
+func (c *Config) setDefaults() {
+	if c.BlockSize == 0 {
+		c.BlockSize = 1 << 20
+	}
+	if c.ReadAhead < 0 {
+		c.ReadAhead = 0
+	}
+	if c.CheckpointInterval == 0 {
+		c.CheckpointInterval = 2 * time.Second
+	}
+	if c.ExtentBlocks == 0 {
+		c.ExtentBlocks = 16
+	}
+	if c.CtlName == "" {
+		c.CtlName = ".cachefs"
+	}
+	if c.Logger == nil {
+		c.Logger = log.New(os.Stderr, "cachefs: ", log.LstdFlags)
+	}
+}
+
+// FS is the cache file system.
+type FS struct {
+	cfg      Config
+	bs       int64
+	backing  string
+	dataDir  string
+	metaDir  string
+	linksDir string
+	isRoot   bool
+	log      *log.Logger
+	mcache   metaCache
+
+	j *Journal
+	// bLock: the flusher holds it exclusively while it changes the
+	// namespace of the backing directory; readers of the backing
+	// directory hold it shared while they translate paths and open.
+	bLock sync.RWMutex
+	// nsMu serializes namespace changes of the cache together with
+	// their journal records, so the journal order is the cache order.
+	nsMu sync.Mutex
+
+	statesMu sync.Mutex
+	states   map[uint64]*fileState
+
+	cachedBlocks atomic.Int64
+	dirtyBlocks  atomic.Int64
+	capacity     int64
+	lru          *lru
+
+	dirLocks [256]sync.Mutex
+
+	flushMu     sync.Mutex
+	flushErr    string
+	forceFlush  atomic.Int32  // a blocking sync is running
+	flushUntil  atomic.Uint64 // background flush: records up to this seq go now
+	paused      atomic.Bool
+	uploaded    atomic.Int64
+	evictions   atomic.Int64
+	fetchedByte atomic.Int64
+
+	statfsMu   sync.Mutex
+	statfsAt   time.Time
+	statfsLast unix.Statfs_t
+
+	stop chan struct{}
+	wg   sync.WaitGroup
+}
+
+// New opens (or creates) the cache directory and prepares the file
+// system. Call Start to run the background workers.
+func New(cfg Config) (*FS, error) {
+	cfg.setDefaults()
+	var err error
+	if cfg.Backing, err = filepath.Abs(cfg.Backing); err != nil {
+		return nil, err
+	}
+	if cfg.CacheDir, err = filepath.Abs(cfg.CacheDir); err != nil {
+		return nil, err
+	}
+	if fi, err := os.Stat(cfg.Backing); err != nil || !fi.IsDir() {
+		return nil, fmt.Errorf("backing %q is not a directory", cfg.Backing)
+	}
+	fs := &FS{
+		cfg:      cfg,
+		bs:       cfg.BlockSize,
+		backing:  cfg.Backing,
+		dataDir:  filepath.Join(cfg.CacheDir, "data"),
+		metaDir:  filepath.Join(cfg.CacheDir, "meta"),
+		linksDir: filepath.Join(cfg.CacheDir, "links"),
+		isRoot:   os.Geteuid() == 0,
+		log:      cfg.Logger,
+		states:   map[uint64]*fileState{},
+		lru:      newLRU(cfg.ExtentBlocks),
+		stop:     make(chan struct{}),
+	}
+	for _, d := range []string{fs.dataDir, fs.metaDir, fs.linksDir} {
+		if err := os.MkdirAll(d, 0700); err != nil {
+			return nil, err
+		}
+	}
+	if err := fs.checkBlockSize(); err != nil {
+		return nil, err
+	}
+
+	if _, err := os.Stat(fs.pausePath()); err == nil {
+		fs.paused.Store(true)
+	}
+	if !fs.isListed("") {
+		// Fresh cache: the root gets the attributes of the backing root.
+		var st unix.Stat_t
+		if err := unix.Stat(fs.backing, &st); err == nil {
+			if fs.isRoot {
+				unix.Chown(fs.dataDir, int(st.Uid), int(st.Gid))
+				unix.Chmod(fs.dataDir, st.Mode&07777)
+			} else {
+				fs.setOwnerMode(fs.dataDir, unix.S_IFDIR, st.Mode, st.Uid, st.Gid, 0)
+			}
+			unix.UtimesNano(fs.dataDir, []unix.Timespec{st.Atim, st.Mtim})
+		}
+	}
+	if fs.j, err = OpenJournal(cfg.CacheDir); err != nil {
+		return nil, err
+	}
+	if n := fs.j.PendingCount(); n > 0 {
+		fs.log.Printf("journal: %d pending operations from last run", n)
+		// Data records from before the restart: let the files know
+		// they are queued.
+	}
+	if err := fs.scanMeta(); err != nil {
+		return nil, err
+	}
+	fs.capacity = cfg.CacheSize
+	if fs.capacity == 0 {
+		var s unix.Statfs_t
+		if err := unix.Statfs(cfg.CacheDir, &s); err != nil {
+			return nil, err
+		}
+		free := int64(s.Bavail) * int64(s.Bsize)
+		fs.capacity = (free + fs.cachedBlocks.Load()*fs.bs) / 2
+	}
+	fs.log.Printf("cache capacity %d MiB, cached %d MiB, block size %d KiB",
+		fs.capacity>>20, fs.cachedBlocks.Load()*fs.bs>>20, fs.bs>>10)
+	return fs, nil
+}
+
+// checkBlockSize records the block size in the cache directory and
+// refuses to start with another one.
+func (fs *FS) checkBlockSize() error {
+	p := filepath.Join(fs.cfg.CacheDir, "blocksize")
+	want := fmt.Sprintf("%d\n", fs.bs)
+	b, err := os.ReadFile(p)
+	if os.IsNotExist(err) {
+		return writeFileAtomic(p, []byte(want))
+	}
+	if err != nil {
+		return err
+	}
+	if string(b) != want {
+		return fmt.Errorf("cache directory uses block size %s, configured %d", strings.TrimSpace(string(b)), fs.bs)
+	}
+	return nil
+}
+
+// scanMeta walks the meta directory at startup to count cached blocks,
+// fill the LRU and remove leftovers of deleted files.
+func (fs *FS) scanMeta() error {
+	type ent struct {
+		ino   uint64
+		atime int64
+		bm    []byte
+	}
+	var ents []ent
+	dirs, err := os.ReadDir(fs.metaDir)
+	if err != nil {
+		return err
+	}
+	for _, d := range dirs {
+		if !d.IsDir() {
+			continue
+		}
+		sub := filepath.Join(fs.metaDir, d.Name())
+		files, err := os.ReadDir(sub)
+		if err != nil {
+			continue
+		}
+		// ".d" links first: removing a dead one also removes its meta.
+		sortSlice(files, func(a, b os.DirEntry) bool {
+			return strings.HasSuffix(a.Name(), ".d") && !strings.HasSuffix(b.Name(), ".d")
+		})
+		for _, f := range files {
+			name := f.Name()
+			var ino uint64
+			if strings.HasSuffix(name, ".d") {
+				if _, err := fmt.Sscanf(strings.TrimSuffix(name, ".d"), "%x", &ino); err != nil {
+					continue
+				}
+				// A ".d" link whose file has no other name left
+				// belongs to a deleted file.
+				var s unix.Stat_t
+				if unix.Lstat(filepath.Join(sub, name), &s) == nil && s.Nlink <= 1 {
+					fs.log.Printf("removing cache of deleted file ino %d", ino)
+					fs.dropMeta(ino)
+				}
+				continue
+			}
+			if strings.HasSuffix(name, ".tmp") {
+				continue
+			}
+			if _, err := fmt.Sscanf(name, "%x", &ino); err != nil {
+				continue
+			}
+			h, bm, err := fs.readMetaFile(ino)
+			if err != nil {
+				continue
+			}
+			if h.flags&fData == 0 {
+				continue
+			}
+			if fs.linkIno(ino) != ino {
+				continue
+			}
+			ents = append(ents, ent{ino, h.atime, bm})
+		}
+	}
+	// Oldest first, so the newest end up at the front of the LRU.
+	sortSlice(ents, func(a, b ent) bool { return a.atime < b.atime })
+	for _, e := range ents {
+		fs.accountBitmap(e.bm, 1)
+		for i, by := range e.bm {
+			for k := 0; k < 4; k++ {
+				if int(by>>(k*2))&3 != bNone {
+					fs.lru.touch(e.ino, int64(i*4+k))
+				}
+			}
+		}
+	}
+	return nil
+}
+
+// Paths.
+
+func (fs *FS) cpath(rel string) string {
+	if rel == "" {
+		return fs.dataDir
+	}
+	return fs.dataDir + "/" + rel
+}
+
+func (fs *FS) bpath(rel string) string {
+	if rel == "" {
+		return fs.backing
+	}
+	return fs.backing + "/" + rel
+}
+
+// fdRel returns the current path of an open cache data file relative
+// to the data directory, as the kernel sees it right now.
+func (fs *FS) fdRel(fd int) (string, bool) {
+	p, err := os.Readlink(fmt.Sprintf("/proc/self/fd/%d", fd))
+	if err != nil || strings.HasSuffix(p, " (deleted)") {
+		return "", false
+	}
+	if p == fs.dataDir {
+		return "", true
+	}
+	if !strings.HasPrefix(p, fs.dataDir+"/") {
+		return "", false
+	}
+	return p[len(fs.dataDir)+1:], true
+}
+
+func isInternalXattr(name string) bool { return false }
+
+func (fs *FS) dirLock(ino uint64) *sync.Mutex {
+	return &fs.dirLocks[ino%uint64(len(fs.dirLocks))]
+}
+
+func (fs *FS) setFlushErr(s string) {
+	fs.flushMu.Lock()
+	fs.flushErr = s
+	fs.flushMu.Unlock()
+}
+
+// Start runs the background workers: flusher, checkpointer, evicter.
+func (fs *FS) Start() {
+	fs.wg.Add(3)
+	go fs.flushLoop()
+	go fs.checkpointLoop()
+	go fs.evictLoop()
+}
+
+// Stop flushes local state (not the backing directory) and stops the
+// workers.
+func (fs *FS) Stop() {
+	close(fs.stop)
+	fs.j.mu.Lock()
+	fs.j.cond.Broadcast()
+	fs.j.mu.Unlock()
+	fs.wg.Wait()
+	fs.checkpoint(true)
+	fs.j.Close()
+}
+
+func (fs *FS) checkpointLoop() {
+	defer fs.wg.Done()
+	t := time.NewTicker(fs.cfg.CheckpointInterval)
+	defer t.Stop()
+	for {
+		select {
+		case <-fs.stop:
+			return
+		case <-t.C:
+			fs.checkpoint(false)
+		}
+	}
+}
+
+// checkpoint persists all dirty meta files and syncs the journal.
+func (fs *FS) checkpoint(syncAll bool) {
+	fs.statesMu.Lock()
+	var sts []*fileState
+	for _, st := range fs.states {
+		st.refs++
+		sts = append(sts, st)
+	}
+	fs.statesMu.Unlock()
+	for _, st := range sts {
+		st.mu.Lock()
+		if err := st.persistLocked(syncAll); err != nil {
+			fs.log.Printf("persist meta of ino %d: %v", st.ino, err)
+		}
+		st.mu.Unlock()
+		fs.putState(st)
+	}
+	if err := fs.j.Sync(); err != nil {
+		fs.log.Printf("journal sync: %v", err)
+	}
+}
+
+// lru tracks extents (ExtentBlocks consecutive blocks of one file) in
+// least recently used order.
+type lruKey struct {
+	ino uint64
+	ext int64
+}
+
+type lru struct {
+	mu        sync.Mutex
+	extBlocks int64
+	l         *list.List
+	m         map[lruKey]*list.Element
+	byIno     map[uint64]map[int64]*list.Element
+}
+
+func newLRU(extBlocks int64) *lru {
+	return &lru{
+		extBlocks: extBlocks,
+		l:         list.New(),
+		m:         map[lruKey]*list.Element{},
+		byIno:     map[uint64]map[int64]*list.Element{},
+	}
+}
+
+func (l *lru) touch(ino uint64, block int64) {
+	k := lruKey{ino, block / l.extBlocks}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if e := l.m[k]; e != nil {
+		l.l.MoveToFront(e)
+		return
+	}
+	e := l.l.PushFront(k)
+	l.m[k] = e
+	bi := l.byIno[ino]
+	if bi == nil {
+		bi = map[int64]*list.Element{}
+		l.byIno[ino] = bi
+	}
+	bi[k.ext] = e
+}
+
+// blockGone is a hook for when a block leaves the cache. Extents are
+// removed lazily by the evicter.
+func (l *lru) blockGone(ino uint64, block int64) {}
+
+func (l *lru) remove(k lruKey) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.removeLocked(k)
+}
+
+func (l *lru) removeLocked(k lruKey) {
+	if e := l.m[k]; e != nil {
+		l.l.Remove(e)
+		delete(l.m, k)
+		if bi := l.byIno[k.ino]; bi != nil {
+			delete(bi, k.ext)
+			if len(bi) == 0 {
+				delete(l.byIno, k.ino)
+			}
+		}
+	}
+}
+
+func (l *lru) removeIno(ino uint64) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	for ext := range l.byIno[ino] {
+		l.removeLocked(lruKey{ino, ext})
+	}
+}
+
+// oldest returns the least recently used extent.
+func (l *lru) oldest() (lruKey, bool) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	e := l.l.Back()
+	if e == nil {
+		return lruKey{}, false
+	}
+	return e.Value.(lruKey), true
+}
+
+func (l *lru) len() int {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.l.Len()
+}
+
+func errnoOf(err error) syscall.Errno {
+	if err == nil {
+		return 0
+	}
+	if e, ok := err.(syscall.Errno); ok {
+		return e
+	}
+	var pe *os.PathError
+	if ok := asPathErr(err, &pe); ok {
+		if e, ok := pe.Err.(syscall.Errno); ok {
+			return e
+		}
+	}
+	var le *os.LinkError
+	if ok := asLinkErr(err, &le); ok {
+		if e, ok := le.Err.(syscall.Errno); ok {
+			return e
+		}
+	}
+	return syscall.EIO
+}
+
+func (fs *FS) pausePath() string { return filepath.Join(fs.cfg.CacheDir, "paused") }
+
+// SetPaused pauses or resumes writing to the backing directory. The
+// setting is kept in the cache directory and survives remounts.
+func (fs *FS) SetPaused(p bool) error {
+	var err error
+	if p {
+		err = writeFileAtomic(fs.pausePath(), []byte("paused\n"))
+	} else {
+		err = os.Remove(fs.pausePath())
+		if os.IsNotExist(err) {
+			err = nil
+		}
+	}
+	if err != nil {
+		return err
+	}
+	fs.paused.Store(p)
+	fs.wakeFlusher()
+	return nil
+}
+
+// FlushInBackground makes the flusher write everything recorded so far
+// now, ignoring the delay and a pause.
+func (fs *FS) FlushInBackground() {
+	fs.flushUntil.Store(fs.j.LastSeq())
+	fs.wakeFlusher()
+}
+
+func (fs *FS) wakeFlusher() {
+	fs.j.mu.Lock()
+	fs.j.cond.Broadcast()
+	fs.j.mu.Unlock()
+}

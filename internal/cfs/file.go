@@ -1,0 +1,449 @@
+package cfs
+
+import (
+	"context"
+	"io"
+	"syscall"
+	"time"
+
+	"github.com/hanwen/go-fuse/v2/fs"
+	"github.com/hanwen/go-fuse/v2/fuse"
+	"golang.org/x/sys/unix"
+)
+
+// fileHandle is an open regular file.
+type fileHandle struct {
+	st       *fileState
+	writable bool
+	lastEnd  int64 // end of the previous read, for sequential detection
+}
+
+var _ = (fs.FileReader)((*fileHandle)(nil))
+var _ = (fs.FileWriter)((*fileHandle)(nil))
+var _ = (fs.FileReleaser)((*fileHandle)(nil))
+var _ = (fs.FileFsyncer)((*fileHandle)(nil))
+var _ = (fs.FileFlusher)((*fileHandle)(nil))
+var _ = (fs.FileGetattrer)((*fileHandle)(nil))
+
+func (h *fileHandle) Read(ctx context.Context, dest []byte, off int64) (fuse.ReadResult, syscall.Errno) {
+	st := h.st
+	ra := 0
+	if off == h.lastEnd && off > 0 {
+		ra = st.fs.cfg.ReadAhead
+	}
+	for attempt := 0; ; attempt++ {
+		st.mu.Lock()
+		size := st.sizeLocked()
+		gen := st.evictGen
+		st.mu.Unlock()
+		if off >= size {
+			return fuse.ReadResultData(nil), 0
+		}
+		end := off + int64(len(dest))
+		if end > size {
+			end = size
+		}
+		if e := st.ensure(off, end, ra); e != 0 {
+			return nil, e
+		}
+		n, err := unix.Pread(st.fd, dest[:end-off], off)
+		if err != nil {
+			return nil, errnoOf(err)
+		}
+		st.mu.Lock()
+		ok := st.evictGen == gen
+		st.mu.Unlock()
+		if ok || attempt > 10 {
+			h.lastEnd = off + int64(n)
+			st.touch(off, off+int64(n))
+			return fuse.ReadResultData(dest[:n]), 0
+		}
+	}
+}
+
+func (h *fileHandle) Write(ctx context.Context, data []byte, off int64) (uint32, syscall.Errno) {
+	n, e := h.st.write(data, off)
+	return uint32(n), e
+}
+
+func (h *fileHandle) Flush(ctx context.Context) syscall.Errno { return 0 }
+
+func (h *fileHandle) Fsync(ctx context.Context, flags uint32) syscall.Errno {
+	return h.st.fsync()
+}
+
+func (h *fileHandle) Release(ctx context.Context) syscall.Errno {
+	h.st.fs.putState(h.st)
+	return 0
+}
+
+func (h *fileHandle) Getattr(ctx context.Context, out *fuse.AttrOut) syscall.Errno {
+	st := h.st
+	var s unix.Stat_t
+	bt, err := fstatx(st.fd, &s)
+	if err != nil {
+		return errnoOf(err)
+	}
+	st.fs.fixStat(&s, bt)
+	out.FromStat(toSyscallStat(&s))
+	return 0
+}
+
+func (st *fileState) touch(off, end int64) {
+	bs := st.fs.bs
+	for b := off / bs; b*bs < end; b += st.fs.lru.extBlocks {
+		st.fs.lru.touch(st.ino, b)
+	}
+	st.mu.Lock()
+	st.atime = time.Now().UnixNano()
+	st.mu.Unlock()
+}
+
+// ensure makes sure the bytes [off, end) can be read from the cache
+// file: every block that is not cached and lies (partly) below
+// backingSize is fetched from the backing file. ra extra blocks after
+// the range are fetched too, if missing.
+func (st *fileState) ensure(off, end int64, ra int) syscall.Errno {
+	bs := st.fs.bs
+	if end <= off {
+		return 0
+	}
+	first := off / bs
+	last := (end - 1) / bs
+	for {
+		st.mu.Lock()
+		if st.removed {
+			st.mu.Unlock()
+			return 0
+		}
+		var wait chan struct{}
+		runStart, runEnd := int64(-1), int64(-1)
+		for b := first; b <= last; b++ {
+			if b*bs >= st.backingSize || st.bits(b) != bNone {
+				continue
+			}
+			if c := st.fetching[b]; c != nil {
+				if wait == nil {
+					wait = c
+				}
+				continue
+			}
+			if runStart < 0 {
+				runStart = b
+				runEnd = b + 1
+			} else if b == runEnd {
+				runEnd = b + 1
+			} else {
+				break
+			}
+		}
+		if runStart < 0 {
+			st.mu.Unlock()
+			if wait == nil {
+				return 0
+			}
+			<-wait
+			continue
+		}
+		// Extend with read-ahead (and to the end of the requested
+		// range) while the blocks are missing.
+		limit := last + 1 + int64(ra)
+		for runEnd < limit && runEnd*bs < st.backingSize && st.bits(runEnd) == bNone && st.fetching[runEnd] == nil {
+			runEnd++
+		}
+		c := make(chan struct{})
+		for b := runStart; b < runEnd; b++ {
+			st.fetching[b] = c
+		}
+		st.mu.Unlock()
+
+		e := st.fetch(runStart, runEnd)
+
+		st.mu.Lock()
+		for b := runStart; b < runEnd; b++ {
+			delete(st.fetching, b)
+		}
+		close(c)
+		st.mu.Unlock()
+		if e != 0 {
+			return e
+		}
+	}
+}
+
+// fetch copies blocks [b0, b1) from the backing file into the cache.
+// Blocks that changed state while the data was read are left alone.
+func (st *fileState) fetch(b0, b1 int64) syscall.Errno {
+	fs := st.fs
+	bs := fs.bs
+	st.mu.Lock()
+	limit := st.backingSize
+	st.mu.Unlock()
+	start := b0 * bs
+	end := b1 * bs
+	if end > limit {
+		end = limit
+	}
+	if end <= start {
+		return 0
+	}
+	bfd, e := st.backingFd()
+	if e != 0 {
+		return e
+	}
+	buf := make([]byte, end-start)
+	n := 0
+	for n < len(buf) {
+		m, err := unix.Pread(bfd, buf[n:], start+int64(n))
+		if err == unix.EINTR {
+			continue
+		}
+		if err != nil {
+			fs.log.Printf("fetch ino %d [%d,%d): %v", st.ino, start, end, err)
+			return errnoOf(err)
+		}
+		if m == 0 {
+			break // backing file is shorter: rest is zeros
+		}
+		n += m
+	}
+	for i := n; i < len(buf); i++ {
+		buf[i] = 0
+	}
+	fs.fetchedByte.Add(int64(n))
+
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if st.removed {
+		return 0
+	}
+	if err := st.materializeLocked(); err != nil {
+		return errnoOf(err)
+	}
+	size := st.sizeLocked()
+	for b := b0; b < b1; b++ {
+		if st.bits(b) != bNone || b*bs >= st.backingSize {
+			continue
+		}
+		bstart := b * bs
+		bend := bstart + bs
+		if bend > end {
+			bend = end
+		}
+		if bend > size {
+			bend = size
+		}
+		if bend > bstart {
+			if _, err := unix.Pwrite(st.fd, buf[bstart-start:bend-start], bstart); err != nil {
+				return errnoOf(err)
+			}
+		}
+		st.setBits(b, bClean)
+		st.dataDirty = true
+		fs.lru.touch(st.ino, b)
+	}
+	return 0
+}
+
+// backingFd returns an fd of the backing file, opening it if needed.
+func (st *fileState) backingFd() (int, syscall.Errno) {
+	st.mu.Lock()
+	if st.bfd >= 0 {
+		fd := st.bfd
+		st.mu.Unlock()
+		return fd, 0
+	}
+	st.mu.Unlock()
+	fs := st.fs
+	fs.bLock.RLock()
+	fs.nsMu.Lock()
+	rel, ok := st.rel()
+	var brel string
+	if ok {
+		brel, ok = fs.j.ToBacking(rel)
+	}
+	fs.nsMu.Unlock()
+	if !ok {
+		fs.bLock.RUnlock()
+		return -1, syscall.EIO
+	}
+	fd, err := unix.Open(fs.bpath(brel), unix.O_RDONLY|unix.O_CLOEXEC|unix.O_NOFOLLOW, 0)
+	fs.bLock.RUnlock()
+	if err != nil {
+		fs.log.Printf("open backing %q: %v", brel, err)
+		return -1, errnoOf(err)
+	}
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if st.bfd >= 0 {
+		unix.Close(fd)
+		return st.bfd, 0
+	}
+	st.bfd = fd
+	return fd, 0
+}
+
+// write writes data at off into the cache and marks the blocks dirty.
+func (st *fileState) write(data []byte, off int64) (int, syscall.Errno) {
+	bs := st.fs.bs
+	end := off + int64(len(data))
+	if len(data) == 0 {
+		return 0, 0
+	}
+	first := off / bs
+	last := (end - 1) / bs
+	for {
+		// Blocks only partly overwritten must hold their old content.
+		if off%bs != 0 {
+			if e := st.ensure(first*bs, first*bs+1, 0); e != 0 {
+				return 0, e
+			}
+		}
+		if end%bs != 0 {
+			if e := st.ensure(last*bs, last*bs+1, 0); e != 0 {
+				return 0, e
+			}
+		}
+		st.mu.Lock()
+		if (off%bs != 0 && st.needsFetch(first)) || (end%bs != 0 && st.needsFetch(last)) {
+			st.mu.Unlock()
+			continue // evicted in between
+		}
+		if err := st.materializeLocked(); err != nil {
+			st.mu.Unlock()
+			return 0, errnoOf(err)
+		}
+		n, err := unix.Pwrite(st.fd, data, off)
+		if err != nil {
+			st.mu.Unlock()
+			return 0, errnoOf(err)
+		}
+		end = off + int64(n)
+		for b := first; b*bs < end; b++ {
+			st.setBits(b, bDirty)
+			st.blockVer[b]++
+		}
+		st.dataDirty = true
+		st.atime = time.Now().UnixNano()
+		queue := st.markQueuedLocked()
+		st.mu.Unlock()
+		if queue {
+			st.queueData()
+		}
+		for b := first; b*bs < end; b += st.fs.lru.extBlocks {
+			st.fs.lru.touch(st.ino, b)
+		}
+		return n, 0
+	}
+}
+
+func (st *fileState) needsFetch(b int64) bool {
+	if st.fetching[b] != nil {
+		return true
+	}
+	return st.bits(b) == bNone && b*st.fs.bs < st.backingSize
+}
+
+// markQueuedLocked returns true if a data record has to be appended.
+func (st *fileState) markQueuedLocked() bool {
+	if st.queued {
+		return false
+	}
+	st.queued = true
+	// The backing block count no longer describes the file.
+	if st.flags&fBlocks != 0 {
+		st.flags &^= fBlocks
+		st.metaDirty = true
+	}
+	return true
+}
+
+// queueData appends a data record for the file at its current path.
+func (st *fileState) queueData() {
+	fs := st.fs
+	fs.nsMu.Lock()
+	defer fs.nsMu.Unlock()
+	rel, ok := st.rel()
+	if !ok {
+		// Unlinked while open; nothing to upload.
+		return
+	}
+	st.mu.Lock()
+	gen := st.gen
+	st.mu.Unlock()
+	if err := fs.j.Append(&Record{Op: OpData, P: rel, Ino: st.ino, Gen: gen}); err != nil {
+		fs.log.Printf("journal append: %v", err)
+	}
+}
+
+// truncate changes the size of the file.
+func (st *fileState) truncate(size int64) syscall.Errno {
+	bs := st.fs.bs
+	st.mu.Lock()
+	if err := st.materializeLocked(); err != nil {
+		st.mu.Unlock()
+		return errnoOf(err)
+	}
+	old := st.sizeLocked()
+	if size < st.backingSize {
+		st.backingSize = size
+		st.truncGen++
+	}
+	if err := unix.Ftruncate(st.fd, size); err != nil {
+		st.mu.Unlock()
+		return errnoOf(err)
+	}
+	if size < old {
+		// Blocks entirely beyond the new end are gone.
+		for b := (size + bs - 1) / bs; b*bs < old; b++ {
+			st.setBits(b, bNone)
+			delete(st.blockVer, b)
+		}
+		nb := (st.fs.numBlocks(size) + 3) / 4
+		if int64(len(st.bitmap)) > nb {
+			st.bitmap = st.bitmap[:nb]
+		}
+		// A partial last block now has a zero tail that the backing
+		// file does not have yet: it is dirty.
+		if size%bs != 0 && st.bits(size/bs) != bNone {
+			st.setBits(size/bs, bDirty)
+			st.blockVer[size/bs]++
+		}
+	}
+	st.metaDirty = true
+	queue := st.markQueuedLocked()
+	// The new backingSize must reach the meta file before anything
+	// else, or a crash could make us fetch stale data beyond it.
+	err := st.persistLocked(true)
+	st.mu.Unlock()
+	if queue {
+		st.queueData()
+	}
+	return errnoOf(err)
+}
+
+func (st *fileState) fsync() syscall.Errno {
+	st.mu.Lock()
+	err := unix.Fdatasync(st.fd)
+	if err == nil {
+		st.dataDirty = false
+		err = st.persistLocked(true)
+	}
+	st.mu.Unlock()
+	if err != nil {
+		return errnoOf(err)
+	}
+	return errnoOf(st.fs.j.Sync())
+}
+
+func toSyscallStat(s *unix.Stat_t) *syscall.Stat_t {
+	return &syscall.Stat_t{
+		Dev: s.Dev, Ino: s.Ino, Nlink: s.Nlink, Mode: s.Mode, Uid: s.Uid, Gid: s.Gid,
+		Rdev: s.Rdev, Size: s.Size, Blksize: s.Blksize, Blocks: s.Blocks,
+		Atim: syscall.Timespec{Sec: s.Atim.Sec, Nsec: s.Atim.Nsec},
+		Mtim: syscall.Timespec{Sec: s.Mtim.Sec, Nsec: s.Mtim.Nsec},
+		Ctim: syscall.Timespec{Sec: s.Ctim.Sec, Nsec: s.Ctim.Nsec},
+	}
+}
+
+var _ = io.EOF

@@ -1,0 +1,358 @@
+package cfs
+
+import (
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"strings"
+	"syscall"
+
+	"golang.org/x/sys/unix"
+)
+
+// A directory in cache/data is "listed" when all its entries exist in
+// the cache. Then the cache is authoritative for it: a missing name
+// means ENOENT. An unlisted directory only holds the entries that have
+// been looked up; other names are looked up in the backing directory.
+//
+// Every entry in cache/data that came from the backing directory is a
+// "placeholder" with the right type, size, mode, owner and times.
+// Regular files are sparse; their data is fetched block by block.
+
+func (fs *FS) isListed(rel string) bool {
+	var st unix.Stat_t
+	bt, err := lstatx(fs.cpath(rel), &st)
+	if err != nil {
+		return false
+	}
+	h, ok := fs.metaFor(st.Ino, bt)
+	return ok && h.flags&fListed != 0
+}
+
+func (fs *FS) setListed(rel string) error {
+	return fs.updateMetaPath(fs.cpath(rel), func(h *metaHdr) { h.flags |= fListed })
+}
+
+// defaultBlocks is st_blocks for a file of this size without holes.
+func defaultBlocks(size int64) int64 {
+	return (size + 4095) / 4096 * 8
+}
+
+// ensureListed makes sure all entries of directory rel (inode ino) are
+// in the cache. Namespace changes inside a directory require this, so
+// the backing directory never needs to be consulted for a directory
+// that has pending changes.
+func (fs *FS) ensureListed(ino uint64, rel string) syscall.Errno {
+	if fs.isListed(rel) {
+		return 0
+	}
+	l := fs.dirLock(ino)
+	l.Lock()
+	defer l.Unlock()
+	if fs.isListed(rel) {
+		return 0
+	}
+	fs.bLock.RLock()
+	defer fs.bLock.RUnlock()
+	brel, ok := fs.j.ToBacking(rel)
+	if !ok {
+		// Created locally; nothing to fetch.
+		return errnoOf(fs.setListed(rel))
+	}
+	times, terr := saveTimes(fs.cpath(rel))
+	d, err := os.Open(fs.bpath(brel))
+	if err != nil {
+		if os.IsNotExist(err) {
+			// Gone from backing (should not happen as we are the
+			// only user): treat as empty.
+			return errnoOf(fs.setListed(rel))
+		}
+		return errnoOf(err)
+	}
+	defer d.Close()
+	for {
+		names, err := d.Readdirnames(4096)
+		for _, name := range names {
+			if rel == "" && name == fs.cfg.CtlName {
+				continue
+			}
+			var st unix.Stat_t
+			if unix.Lstat(fs.cpath(joinPath(rel, name)), &st) == nil {
+				continue
+			}
+			if e := fs.placeholder(rel, brel, name); e != 0 && e != syscall.ENOENT {
+				return e
+			}
+		}
+		if err == io.EOF || len(names) == 0 {
+			break
+		}
+		if err != nil {
+			return errnoOf(err)
+		}
+	}
+	if terr == nil {
+		restoreTimes(fs.cpath(rel), times)
+	}
+	return errnoOf(fs.setListed(rel))
+}
+
+// lookupEntry makes sure the entry name in directory rel exists in the
+// cache if it exists at all. Returns ENOENT if it does not.
+func (fs *FS) lookupEntry(dirIno uint64, rel, name string) syscall.Errno {
+	cp := fs.cpath(joinPath(rel, name))
+	var st unix.Stat_t
+	if err := unix.Lstat(cp, &st); err == nil {
+		return 0
+	} else if err != unix.ENOENT {
+		return errnoOf(err)
+	}
+	if fs.isListed(rel) {
+		return syscall.ENOENT
+	}
+	l := fs.dirLock(dirIno)
+	l.Lock()
+	defer l.Unlock()
+	if err := unix.Lstat(cp, &st); err == nil {
+		return 0
+	}
+	if fs.isListed(rel) {
+		return syscall.ENOENT
+	}
+	fs.bLock.RLock()
+	defer fs.bLock.RUnlock()
+	brel, ok := fs.j.ToBacking(rel)
+	if !ok {
+		return syscall.ENOENT
+	}
+	times, terr := saveTimes(fs.cpath(rel))
+	e := fs.placeholder(rel, brel, name)
+	if terr == nil {
+		restoreTimes(fs.cpath(rel), times)
+	}
+	return e
+}
+
+// placeholder creates cache entry rel/name from backing entry
+// brel/name. Caller holds the directory lock and bLock (shared).
+func (fs *FS) placeholder(rel, brel, name string) syscall.Errno {
+	bp := fs.bpath(joinPath(brel, name))
+	cp := fs.cpath(joinPath(rel, name))
+	var st unix.Stat_t
+	if err := unix.Lstat(bp, &st); err != nil {
+		return errnoOf(err)
+	}
+	mode := st.Mode & 07777
+	typ := st.Mode & unix.S_IFMT
+	override := false
+	var bino string
+	var blocks int64 = -1
+	switch typ {
+	case unix.S_IFDIR:
+		if err := unix.Mkdir(cp, 0700); err != nil {
+			return errnoOf(err)
+		}
+	case unix.S_IFREG:
+		var e syscall.Errno
+		var linked bool
+		if bino, linked, e = fs.placeholderFile(cp, &st); e != 0 {
+			return e
+		}
+		if linked {
+			// Another name of an already cached file: one name less
+			// to come.
+			fs.updateMetaPath(cp, func(h *metaHdr) {
+				if h.unseen > 0 {
+					h.unseen--
+				}
+			})
+			return 0
+		}
+		if st.Blocks != defaultBlocks(st.Size) {
+			blocks = st.Blocks
+		}
+	case unix.S_IFLNK:
+		target, err := os.Readlink(bp)
+		if err != nil {
+			return errnoOf(err)
+		}
+		if err := unix.Symlink(target, cp); err != nil {
+			return errnoOf(err)
+		}
+	default: // fifo, socket, char/block device
+		err := unix.Mknod(cp, typ|0600, int(st.Rdev))
+		if err == unix.EPERM {
+			// Not root: an empty regular file stands in, the real
+			// type and rdev live in the stat override xattr.
+			f, err2 := os.OpenFile(cp, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+			if err2 != nil {
+				return errnoOf(err2)
+			}
+			f.Close()
+			override = true
+		} else if err != nil {
+			return errnoOf(err)
+		}
+	}
+	if !fs.cfg.NoCopyXattrs && typ != unix.S_IFLNK {
+		fs.copyXattrs(bp, cp)
+	}
+	if typ != unix.S_IFLNK {
+		if fs.isRoot {
+			if err := unix.Lchown(cp, int(st.Uid), int(st.Gid)); err != nil {
+				override = true
+			}
+			unix.Chmod(cp, mode)
+		} else {
+			// Not root: we must always be able to read and write the
+			// cache copy ourselves. The real mode and owner are kept
+			// in the override xattr.
+			need := uint32(0600)
+			if typ == unix.S_IFDIR {
+				need = 0700
+			}
+			if int(st.Uid) != os.Geteuid() || int(st.Gid) != os.Getegid() || mode&need != need {
+				override = true
+			}
+			if typ == unix.S_IFDIR {
+				unix.Chmod(cp, mode|0700)
+			} else {
+				unix.Chmod(cp, mode|0600)
+			}
+		}
+	} else if fs.isRoot {
+		unix.Lchown(cp, int(st.Uid), int(st.Gid))
+	}
+	if override || bino != "" || blocks >= 0 {
+		err := fs.updateMetaPath(cp, func(h *metaHdr) {
+			if override {
+				h.flags |= fOverride
+				h.ovMode, h.ovUid, h.ovGid, h.ovRdev = st.Mode, st.Uid, st.Gid, st.Rdev
+			}
+			if blocks >= 0 {
+				h.flags |= fBlocks
+				h.stBlocks = blocks
+			}
+			h.bino = bino
+			if bino != "" {
+				h.unseen = uint32(st.Nlink - 1)
+			}
+		})
+		if err != nil {
+			unix.Unlink(cp)
+			unix.Rmdir(cp)
+			return errnoOf(err)
+		}
+	}
+	ts := []unix.Timespec{st.Atim, st.Mtim}
+	unix.UtimesNanoAt(unix.AT_FDCWD, cp, ts, unix.AT_SYMLINK_NOFOLLOW)
+	return 0
+}
+
+// placeholderFile creates a sparse file of the right size. For files
+// with several names in backing, all names share one cache file via
+// the index in cache/links; linked reports that an existing cache file
+// got a new name.
+func (fs *FS) placeholderFile(cp string, st *unix.Stat_t) (bino string, linked bool, errno syscall.Errno) {
+	if st.Nlink > 1 {
+		bino = fmt.Sprintf("%x-%x", st.Dev, st.Ino)
+		if err := unix.Link(filepath.Join(fs.linksDir, bino), cp); err == nil {
+			return bino, true, 0
+		}
+	}
+	f, err := os.OpenFile(cp, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	if err != nil {
+		return "", false, errnoOf(err)
+	}
+	defer f.Close()
+	if err := f.Truncate(st.Size); err != nil {
+		os.Remove(cp)
+		return "", false, errnoOf(err)
+	}
+	if bino != "" {
+		if err := unix.Link(cp, filepath.Join(fs.linksDir, bino)); err != nil {
+			bino = ""
+		}
+	}
+	return bino, false, 0
+}
+
+func (fs *FS) copyXattrs(from, to string) {
+	sz, err := unix.Llistxattr(from, nil)
+	if err != nil || sz == 0 {
+		return
+	}
+	buf := make([]byte, sz)
+	sz, err = unix.Llistxattr(from, buf)
+	if err != nil {
+		return
+	}
+	for _, name := range strings.Split(string(buf[:sz]), "\x00") {
+		if name == "" || isInternalXattr(name) {
+			continue
+		}
+		vs, err := unix.Lgetxattr(from, name, nil)
+		if err != nil {
+			continue
+		}
+		v := make([]byte, vs)
+		vs, err = unix.Lgetxattr(from, name, v)
+		if err != nil {
+			continue
+		}
+		unix.Lsetxattr(to, name, v[:vs], 0)
+	}
+}
+
+// fixStat adjusts a stat of a cache entry so it describes the real
+// file: override xattr, hidden links, and the backing block count.
+func (fs *FS) fixStat(st *unix.Stat_t, bt btime) {
+	typ := st.Mode & unix.S_IFMT
+	if typ == unix.S_IFLNK {
+		return
+	}
+	h, ok := fs.metaFor(st.Ino, bt)
+	if ok && h.flags&fOverride != 0 {
+		st.Mode = h.ovMode
+		st.Uid = h.ovUid
+		st.Gid = h.ovGid
+		st.Rdev = h.ovRdev
+	}
+	if typ != unix.S_IFREG {
+		return
+	}
+	if ok {
+		st.Nlink += uint64(h.unseen)
+	}
+	if st.Nlink > 1 {
+		if fs.linkIno(st.Ino) == st.Ino {
+			st.Nlink--
+		}
+		if ok && h.bino != "" {
+			var s unix.Stat_t
+			if unix.Lstat(filepath.Join(fs.linksDir, h.bino), &s) == nil && s.Ino == st.Ino {
+				st.Nlink--
+			}
+		}
+	}
+	if ok && h.flags&fBlocks != 0 {
+		st.Blocks = h.stBlocks
+	} else {
+		st.Blocks = defaultBlocks(st.Size)
+	}
+}
+
+type savedTimes [2]unix.Timespec
+
+func saveTimes(p string) (savedTimes, error) {
+	var st unix.Stat_t
+	if err := unix.Lstat(p, &st); err != nil {
+		return savedTimes{}, err
+	}
+	return savedTimes{st.Atim, st.Mtim}, nil
+}
+
+func restoreTimes(p string, t savedTimes) {
+	unix.UtimesNanoAt(unix.AT_FDCWD, p, t[:], unix.AT_SYMLINK_NOFOLLOW)
+}

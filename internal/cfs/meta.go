@@ -1,0 +1,352 @@
+package cfs
+
+import (
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"sync"
+
+	"golang.org/x/sys/unix"
+)
+
+// Every entry of cache/data can have a meta file in cache/meta, named
+// after its inode number. The header holds everything we know about
+// the entry beyond what cache/data itself can hold; regular files with
+// cached data also have a block bitmap after the header.
+//
+// Meta file layout (little endian):
+//
+//	0   [4]  magic "CFSM"
+//	4   u32  version
+//	8   u32  block size
+//	12  u32  flags (fListed, fBlocks, fOverride, fData)
+//	16  i64  backing size: bytes [0, backingSize) of blocks in state 00
+//	         can be fetched from the backing file. Bytes beyond it are
+//	         zero (the file was extended or created locally).
+//	24  i64  last access time (unix ns), for LRU after restart
+//	32  u64  generation: random id of the cached data
+//	40  i64  birth time (sec) of the cache entry  } together with the
+//	48  u32  birth time (nsec)                     } inode number the
+//	                                                 identity of the entry
+//	56  i64  st_blocks of the backing file (fBlocks)
+//	64  u32  mode incl. type  }
+//	68  u32  uid              } real attributes when cache/data cannot
+//	72  u32  gid              } carry them (fOverride)
+//	80  u64  rdev             }
+//	88  u16  length of bino
+//	90  [96] bino: name in cache/links of a backing hard link
+//	192 u32  names of the backing hard link not yet in the cache
+//	256      bitmap, 2 bits per block, block b in byte b/4 bits (b%4)*2
+//
+// Regular files with cached data (fData) also have "<ino>.d" next to
+// the meta file: a hard link to the data file, so the flusher and the
+// evicter can open the file without knowing its current path. It also
+// keeps the inode number from being reused while the data is cached.
+
+const (
+	metaMagic      = "CFSM"
+	metaVersion    = 2
+	metaHeaderSize = 256
+	maxBino        = 96
+)
+
+const (
+	fListed   = 1 << 0 // directory: all entries are in the cache
+	fBlocks   = 1 << 1 // stBlocks is valid
+	fOverride = 1 << 2 // ov* fields are the real attributes
+	fData     = 1 << 3 // bitmap and backingSize are valid
+)
+
+type btime struct {
+	sec  int64
+	nsec uint32
+}
+
+type metaHdr struct {
+	flags       uint32
+	backingSize int64
+	atime       int64
+	gen         uint64
+	bt          btime
+	stBlocks    int64
+	ovMode      uint32
+	ovUid       uint32
+	ovGid       uint32
+	ovRdev      uint64
+	bino        string
+	unseen      uint32
+}
+
+func encodeMeta(bs int64, h *metaHdr, bitmap []byte) []byte {
+	if h.flags&fData == 0 {
+		bitmap = nil
+	}
+	buf := make([]byte, metaHeaderSize+len(bitmap))
+	le := binary.LittleEndian
+	copy(buf[0:4], metaMagic)
+	le.PutUint32(buf[4:], metaVersion)
+	le.PutUint32(buf[8:], uint32(bs))
+	le.PutUint32(buf[12:], h.flags)
+	le.PutUint64(buf[16:], uint64(h.backingSize))
+	le.PutUint64(buf[24:], uint64(h.atime))
+	le.PutUint64(buf[32:], h.gen)
+	le.PutUint64(buf[40:], uint64(h.bt.sec))
+	le.PutUint32(buf[48:], h.bt.nsec)
+	le.PutUint64(buf[56:], uint64(h.stBlocks))
+	le.PutUint32(buf[64:], h.ovMode)
+	le.PutUint32(buf[68:], h.ovUid)
+	le.PutUint32(buf[72:], h.ovGid)
+	le.PutUint64(buf[80:], h.ovRdev)
+	b := h.bino
+	if len(b) > maxBino {
+		b = ""
+	}
+	le.PutUint16(buf[88:], uint16(len(b)))
+	copy(buf[90:], b)
+	le.PutUint32(buf[192:], h.unseen)
+	copy(buf[metaHeaderSize:], bitmap)
+	return buf
+}
+
+func decodeMeta(buf []byte, bs int64) (*metaHdr, []byte, error) {
+	le := binary.LittleEndian
+	if len(buf) < metaHeaderSize || string(buf[0:4]) != metaMagic {
+		return nil, nil, errors.New("bad meta magic")
+	}
+	if v := le.Uint32(buf[4:]); v != metaVersion {
+		return nil, nil, fmt.Errorf("unsupported meta version %d", v)
+	}
+	if b := le.Uint32(buf[8:]); int64(b) != bs {
+		return nil, nil, fmt.Errorf("meta block size %d differs from configured %d", b, bs)
+	}
+	bl := int(le.Uint16(buf[88:]))
+	if bl > maxBino {
+		return nil, nil, errors.New("bad bino length")
+	}
+	h := &metaHdr{
+		flags:       le.Uint32(buf[12:]),
+		backingSize: int64(le.Uint64(buf[16:])),
+		atime:       int64(le.Uint64(buf[24:])),
+		gen:         le.Uint64(buf[32:]),
+		bt:          btime{int64(le.Uint64(buf[40:])), le.Uint32(buf[48:])},
+		stBlocks:    int64(le.Uint64(buf[56:])),
+		ovMode:      le.Uint32(buf[64:]),
+		ovUid:       le.Uint32(buf[68:]),
+		ovGid:       le.Uint32(buf[72:]),
+		ovRdev:      le.Uint64(buf[80:]),
+		bino:        string(buf[90 : 90+bl]),
+		unseen:      le.Uint32(buf[192:]),
+	}
+	var bm []byte
+	if h.flags&fData != 0 {
+		bm = append([]byte(nil), buf[metaHeaderSize:]...)
+	}
+	return h, bm, nil
+}
+
+func (fs *FS) metaPath(ino uint64) string {
+	return filepath.Join(fs.metaDir, fmt.Sprintf("%02x", ino&0xff), fmt.Sprintf("%x", ino))
+}
+
+func (fs *FS) linkPath(ino uint64) string { return fs.metaPath(ino) + ".d" }
+
+// linkIno returns the inode number the "<ino>.d" link points to, or 0.
+func (fs *FS) linkIno(ino uint64) uint64 {
+	var s unix.Stat_t
+	if err := unix.Lstat(fs.linkPath(ino), &s); err != nil {
+		return 0
+	}
+	return s.Ino
+}
+
+func (fs *FS) readMetaFile(ino uint64) (*metaHdr, []byte, error) {
+	buf, err := os.ReadFile(fs.metaPath(ino))
+	if err != nil {
+		return nil, nil, err
+	}
+	return decodeMeta(buf, fs.bs)
+}
+
+func (fs *FS) writeMetaFile(ino uint64, buf []byte, sync bool) error {
+	p := fs.metaPath(ino)
+	f, err := os.OpenFile(p, os.O_CREATE|os.O_WRONLY, 0600)
+	if os.IsNotExist(err) {
+		os.MkdirAll(filepath.Dir(p), 0700)
+		f, err = os.OpenFile(p, os.O_CREATE|os.O_WRONLY, 0600)
+	}
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	if _, err := f.WriteAt(buf, 0); err != nil {
+		return err
+	}
+	if err := f.Truncate(int64(len(buf))); err != nil {
+		return err
+	}
+	if sync {
+		return f.Sync()
+	}
+	return nil
+}
+
+// lstatx stats a cache entry and returns its birth time too.
+func lstatx(path string, st *unix.Stat_t) (btime, error) {
+	return statxAt(unix.AT_FDCWD, path, unix.AT_SYMLINK_NOFOLLOW, st)
+}
+
+func fstatx(fd int, st *unix.Stat_t) (btime, error) {
+	return statxAt(fd, "", unix.AT_EMPTY_PATH, st)
+}
+
+func statxAt(dirfd int, path string, flags int, st *unix.Stat_t) (btime, error) {
+	var x unix.Statx_t
+	if err := unix.Statx(dirfd, path, flags, unix.STATX_BASIC_STATS|unix.STATX_BTIME, &x); err != nil {
+		return btime{}, err
+	}
+	*st = unix.Stat_t{
+		Dev:     unix.Mkdev(x.Dev_major, x.Dev_minor),
+		Ino:     x.Ino,
+		Nlink:   uint64(x.Nlink),
+		Mode:    uint32(x.Mode),
+		Uid:     x.Uid,
+		Gid:     x.Gid,
+		Rdev:    unix.Mkdev(x.Rdev_major, x.Rdev_minor),
+		Size:    int64(x.Size),
+		Blksize: int64(x.Blksize),
+		Blocks:  int64(x.Blocks),
+		Atim:    unix.Timespec{Sec: x.Atime.Sec, Nsec: int64(x.Atime.Nsec)},
+		Mtim:    unix.Timespec{Sec: x.Mtime.Sec, Nsec: int64(x.Mtime.Nsec)},
+		Ctim:    unix.Timespec{Sec: x.Ctime.Sec, Nsec: int64(x.Ctime.Nsec)},
+	}
+	if x.Mask&unix.STATX_BTIME == 0 {
+		return btime{}, nil
+	}
+	return btime{x.Btime.Sec, x.Btime.Nsec}, nil
+}
+
+// metaCache keeps recently used meta headers in memory, so stat and
+// lookup do not read meta files over and over.
+type metaCache struct {
+	mu sync.Mutex
+	m  map[uint64]metaHdr
+	// neg records entries known to have no (valid) meta file.
+	neg map[uint64]btime
+}
+
+const metaCacheMax = 1 << 20
+
+func (c *metaCache) get(ino uint64, bt btime) (metaHdr, bool, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if h, ok := c.m[ino]; ok && h.bt == bt {
+		return h, true, true
+	}
+	if b, ok := c.neg[ino]; ok && b == bt {
+		return metaHdr{}, false, true
+	}
+	return metaHdr{}, false, false
+}
+
+func (c *metaCache) put(ino uint64, h *metaHdr) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if len(c.m) >= metaCacheMax {
+		c.m = map[uint64]metaHdr{}
+	}
+	if c.m == nil {
+		c.m = map[uint64]metaHdr{}
+	}
+	delete(c.neg, ino)
+	c.m[ino] = *h
+}
+
+func (c *metaCache) putNeg(ino uint64, bt btime) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if len(c.neg) >= metaCacheMax || c.neg == nil {
+		c.neg = map[uint64]btime{}
+	}
+	delete(c.m, ino)
+	c.neg[ino] = bt
+}
+
+func (c *metaCache) drop(ino uint64) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	delete(c.m, ino)
+	delete(c.neg, ino)
+}
+
+// metaFor returns the meta header of the cache entry (ino, bt), if it
+// has a valid one.
+func (fs *FS) metaFor(ino uint64, bt btime) (metaHdr, bool) {
+	if h, ok, known := fs.mcache.get(ino, bt); known {
+		return h, ok
+	}
+	fs.statesMu.Lock()
+	st := fs.states[ino]
+	fs.statesMu.Unlock()
+	if st != nil {
+		st.mu.Lock()
+		h := st.metaHdr
+		st.mu.Unlock()
+		if h.bt == bt {
+			return h, true
+		}
+	}
+	h, _, err := fs.readMetaFile(ino)
+	if err != nil || h.bt != bt {
+		fs.mcache.putNeg(ino, bt)
+		return metaHdr{}, false
+	}
+	fs.mcache.put(ino, h)
+	return *h, true
+}
+
+// updateMeta changes the meta header of the cache entry (ino, bt).
+// If the entry is a loaded file state, the change goes through it.
+func (fs *FS) updateMeta(ino uint64, bt btime, fn func(h *metaHdr)) error {
+	fs.statesMu.Lock()
+	defer fs.statesMu.Unlock()
+	if st := fs.states[ino]; st != nil && !st.removed {
+		st.mu.Lock()
+		defer st.mu.Unlock()
+		if st.bt == bt {
+			fn(&st.metaHdr)
+			st.metaDirty = true
+			return st.persistLocked(false)
+		}
+	}
+	h, bm, err := fs.readMetaFile(ino)
+	if err != nil || h.bt != bt {
+		h = &metaHdr{bt: bt}
+		bm = nil
+		if err == nil {
+			// Stale meta of an older entry with this inode number.
+			os.Remove(fs.linkPath(ino))
+		}
+	}
+	fn(h)
+	fs.mcache.put(ino, h)
+	return fs.writeMetaFile(ino, encodeMeta(fs.bs, h, bm), false)
+}
+
+// updateMetaPath is updateMeta for a cache path.
+func (fs *FS) updateMetaPath(cp string, fn func(h *metaHdr)) error {
+	var st unix.Stat_t
+	bt, err := lstatx(cp, &st)
+	if err != nil {
+		return err
+	}
+	return fs.updateMeta(st.Ino, bt, fn)
+}
+
+// dropMeta removes the meta file (and data link) of an inode.
+func (fs *FS) dropMeta(ino uint64) {
+	os.Remove(fs.metaPath(ino))
+	os.Remove(fs.linkPath(ino))
+	fs.mcache.drop(ino)
+}

@@ -1,0 +1,54 @@
+# cachefs
+
+Et FUSE-filsystem der cacher en langsom mappe (NFS, sshfs, USB-disk, ...) i en
+hurtig lokal mappe. Det henter kun de blokke der læses, skriver tilbage i
+baggrunden (write-behind), og kan sættes på pause, f.eks. på en dyr forbindelse.
+
+Se [DESIGN.md](DESIGN.md) for hvordan det virker.
+
+## Byg
+
+```
+go build -o cachefs ./cmd/cachefs
+```
+
+Kræver Linux med FUSE (`/dev/fuse`, og `fusermount3` når det ikke køres som root).
+
+## Brug
+
+```
+cachefs [flag] BACKING CACHE MOUNTPOINT
+```
+
+| Flag | Standard | Betydning |
+|---|---|---|
+| `-block-size` | `1M` | blokstørrelse (kan ikke ændres for en eksisterende cache) |
+| `-cache-size` | `0` | max cachede data; 0 = 50 % af fri plads i CACHE |
+| `-read-ahead` | `2` | ekstra blokke ved sekventiel læsning |
+| `-flush-delay` | `5s` | hvor længe ændringer venter, før de skrives til BACKING |
+| `-paused` / `-resume` | | start med pause / fjern en gemt pause |
+| `-ttl` | `1h` | kernens cachetid for navne og attributter |
+| `-allow-other` | `false` | lad andre brugere tilgå mountet |
+| `-copy-xattrs` | `true` | kopier xattrs fra BACKING |
+| `-ctl-name` | `.cachefs` | navn på kontrolmappen |
+
+Stop med `fusermount3 -u MOUNTPOINT` (eller Ctrl-C). Uskrevne ændringer bliver
+liggende i CACHE og skrives ud ved næste mount.
+
+## Kontrol
+
+```
+cat MOUNTPOINT/.cachefs/status   # status
+cat MOUNTPOINT/.cachefs/sync     # skriv alt til BACKING og vent
+cat MOUNTPOINT/.cachefs/flush    # skriv alt i baggrunden
+cat MOUNTPOINT/.cachefs/pause    # stop skrivning til BACKING
+cat MOUNTPOINT/.cachefs/resume   # genoptag
+```
+
+## Test
+
+```
+sudo go test ./internal/cfs/                       # backing på samme fs
+sudo CFS_TEST_BACKING=/mnt/sshfs go test ./internal/cfs/
+CFS_TEST_SEEDS=40 sudo go test -run TestRandomOps ./internal/cfs/
+```

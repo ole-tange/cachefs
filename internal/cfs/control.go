@@ -1,0 +1,169 @@
+package cfs
+
+import (
+	"context"
+	"fmt"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/hanwen/go-fuse/v2/fs"
+	"github.com/hanwen/go-fuse/v2/fuse"
+)
+
+// The control directory (default "/.cachefs") is hidden from listings.
+// It holds:
+//
+//	sync    reading it writes everything to the backing directory and
+//	        returns "ok" when done (the "magic button"); works while
+//	        paused too
+//	flush   reading it starts writing everything in the background and
+//	        returns at once
+//	pause   reading it pauses writing to the backing directory (kept
+//	        across remounts)
+//	resume  reading it resumes writing
+//	status  counters
+const ctlIno = 1<<63 - 2
+
+type ctlDir struct {
+	fs.Inode
+	cfs *FS
+}
+
+type ctlFile struct {
+	fs.Inode
+	cfs  *FS
+	name string
+}
+
+var _ = (fs.NodeLookuper)((*ctlDir)(nil))
+var _ = (fs.NodeReaddirer)((*ctlDir)(nil))
+var _ = (fs.NodeGetattrer)((*ctlDir)(nil))
+var _ = (fs.NodeOpener)((*ctlFile)(nil))
+var _ = (fs.NodeGetattrer)((*ctlFile)(nil))
+
+func (cfs *FS) ctlInode(ctx context.Context, parent *Node, out *fuse.EntryOut) *fs.Inode {
+	out.Attr.Mode = syscall.S_IFDIR | 0555
+	out.Attr.Ino = ctlIno
+	return parent.NewInode(ctx, &ctlDir{cfs: cfs}, fs.StableAttr{Mode: syscall.S_IFDIR, Ino: ctlIno})
+}
+
+var ctlFiles = []string{"sync", "flush", "pause", "resume", "status"}
+
+func (d *ctlDir) Getattr(ctx context.Context, f fs.FileHandle, out *fuse.AttrOut) syscall.Errno {
+	out.Mode = syscall.S_IFDIR | 0555
+	out.Ino = ctlIno
+	return 0
+}
+
+func (d *ctlDir) Lookup(ctx context.Context, name string, out *fuse.EntryOut) (*fs.Inode, syscall.Errno) {
+	for i, n := range ctlFiles {
+		if n == name {
+			ino := uint64(ctlIno + 1 + i)
+			out.Attr.Mode = syscall.S_IFREG | 0444
+			out.Attr.Ino = ino
+			out.SetEntryTimeout(0)
+			out.SetAttrTimeout(0)
+			return d.NewInode(ctx, &ctlFile{cfs: d.cfs, name: name}, fs.StableAttr{Mode: syscall.S_IFREG, Ino: ino}), 0
+		}
+	}
+	return nil, syscall.ENOENT
+}
+
+func (d *ctlDir) Readdir(ctx context.Context) (fs.DirStream, syscall.Errno) {
+	var es []fuse.DirEntry
+	for i, n := range ctlFiles {
+		es = append(es, fuse.DirEntry{Name: n, Mode: syscall.S_IFREG, Ino: uint64(ctlIno + 1 + i)})
+	}
+	return fs.NewListDirStream(es), 0
+}
+
+func (f *ctlFile) Getattr(ctx context.Context, fh fs.FileHandle, out *fuse.AttrOut) syscall.Errno {
+	out.Mode = syscall.S_IFREG | 0444
+	out.Size = 0
+	out.SetTimeout(0)
+	return 0
+}
+
+// The content is produced at open; reads are direct I/O so size 0 in
+// stat does not matter.
+func (f *ctlFile) Open(ctx context.Context, flags uint32) (fs.FileHandle, uint32, syscall.Errno) {
+	var content string
+	switch f.name {
+	case "sync":
+		start := time.Now()
+		if err := f.cfs.SyncAll(24 * time.Hour); err != nil {
+			content = fmt.Sprintf("error: %v\n", err)
+		} else {
+			content = fmt.Sprintf("ok %.3fs\n", time.Since(start).Seconds())
+		}
+	case "flush":
+		f.cfs.FlushInBackground()
+		content = "flushing in background\n"
+	case "pause", "resume":
+		if err := f.cfs.SetPaused(f.name == "pause"); err != nil {
+			content = fmt.Sprintf("error: %v\n", err)
+		} else if f.name == "pause" {
+			content = "paused\n"
+		} else {
+			content = "resumed\n"
+		}
+	case "status":
+		content = f.cfs.Status()
+	}
+	return &ctlHandle{data: []byte(content)}, fuse.FOPEN_DIRECT_IO, 0
+}
+
+type ctlHandle struct{ data []byte }
+
+var _ = (fs.FileReader)((*ctlHandle)(nil))
+
+func (h *ctlHandle) Read(ctx context.Context, dest []byte, off int64) (fuse.ReadResult, syscall.Errno) {
+	if off >= int64(len(h.data)) {
+		return fuse.ReadResultData(nil), 0
+	}
+	end := off + int64(len(dest))
+	if end > int64(len(h.data)) {
+		end = int64(len(h.data))
+	}
+	return fuse.ReadResultData(h.data[off:end]), 0
+}
+
+// Status returns the counters shown in the status file.
+func (cfs *FS) Status() string {
+	cfs.flushMu.Lock()
+	ferr := cfs.flushErr
+	cfs.flushMu.Unlock()
+	cfs.statesMu.Lock()
+	nstates := len(cfs.states)
+	cfs.statesMu.Unlock()
+	n, data, oldest := cfs.j.Stats()
+	age := 0.0
+	if n > 0 {
+		age = time.Since(oldest).Seconds()
+	}
+	head := cfs.j.Head()
+	flushing := n > 0 && (cfs.forceFlush.Load() > 0 || head != nil && head.Seq <= cfs.flushUntil.Load() ||
+		!cfs.paused.Load() && age >= cfs.cfg.FlushDelay.Seconds())
+	var b strings.Builder
+	p := func(k string, v any) { fmt.Fprintf(&b, "%-20s %v\n", k, v) }
+	p("paused", cfs.paused.Load())
+	p("flushing", flushing)
+	p("pending_ops", n)
+	p("pending_files", data)
+	p("oldest_pending_s", fmt.Sprintf("%.1f", age))
+	p("dirty_bytes", cfs.dirtyBlocks.Load()*cfs.bs)
+	p("cached_bytes", cfs.cachedBlocks.Load()*cfs.bs)
+	p("capacity_bytes", cfs.capacity)
+	p("fetched_bytes", cfs.fetchedByte.Load())
+	p("uploaded_bytes", cfs.uploaded.Load())
+	p("evicted_blocks", cfs.evictions.Load())
+	p("loaded_files", nstates)
+	p("block_size", cfs.bs)
+	p("flush_delay_s", cfs.cfg.FlushDelay.Seconds())
+	p("flush_error", fmt.Sprintf("%q", ferr))
+	return b.String()
+}
+
+// PendingOps returns the number of journal records not yet applied.
+func (cfs *FS) PendingOps() int { return cfs.j.PendingCount() }

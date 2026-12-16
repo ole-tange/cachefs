@@ -1,0 +1,129 @@
+// Command cachefs mounts a FUSE file system that caches a slow
+// directory in a fast local one.
+//
+//	cachefs [flags] BACKING CACHE MOUNTPOINT
+package main
+
+import (
+	"flag"
+	"fmt"
+	"log"
+	"os"
+	"os/signal"
+	"strconv"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/hanwen/go-fuse/v2/fs"
+	"github.com/hanwen/go-fuse/v2/fuse"
+	"github.com/prosole/cachefs/internal/cfs"
+)
+
+func parseSize(s string) (int64, error) {
+	s = strings.TrimSpace(strings.ToUpper(s))
+	mult := int64(1)
+	for _, u := range []struct {
+		suf string
+		m   int64
+	}{{"T", 1 << 40}, {"G", 1 << 30}, {"M", 1 << 20}, {"K", 1 << 10}} {
+		if strings.HasSuffix(s, u.suf) || strings.HasSuffix(s, u.suf+"B") || strings.HasSuffix(s, u.suf+"IB") {
+			s = strings.TrimSuffix(strings.TrimSuffix(strings.TrimSuffix(s, "B"), "I"), u.suf)
+			mult = u.m
+			break
+		}
+	}
+	v, err := strconv.ParseFloat(s, 64)
+	if err != nil {
+		return 0, err
+	}
+	return int64(v * float64(mult)), nil
+}
+
+func main() {
+	var (
+		blockSize  = flag.String("block-size", "1M", "cache block size")
+		cacheSize  = flag.String("cache-size", "0", "max cached data (0 = 50% of free space in CACHE)")
+		readAhead  = flag.Int("read-ahead", 2, "extra blocks fetched after a missing block on sequential reads")
+		flushDelay = flag.Duration("flush-delay", 5*time.Second, "how long changes wait before they are written to BACKING")
+		ttl        = flag.Duration("ttl", time.Hour, "kernel cache time for names and attributes")
+		allowOther = flag.Bool("allow-other", false, "allow other users to access the mount")
+		copyXattr  = flag.Bool("copy-xattrs", true, "copy extended attributes from BACKING into the cache")
+		ctlName    = flag.String("ctl-name", ".cachefs", "name of the hidden control directory")
+		debug      = flag.Bool("debug", false, "print FUSE requests")
+		paused     = flag.Bool("paused", false, "start with writing to BACKING paused (also: cat MOUNT/.cachefs/pause)")
+		resume     = flag.Bool("resume", false, "clear a pause kept from an earlier mount")
+	)
+	flag.Usage = func() {
+		fmt.Fprintf(os.Stderr, "usage: %s [flags] BACKING CACHE MOUNTPOINT\n", os.Args[0])
+		flag.PrintDefaults()
+	}
+	flag.Parse()
+	if flag.NArg() != 3 {
+		flag.Usage()
+		os.Exit(2)
+	}
+	bs, err := parseSize(*blockSize)
+	if err != nil || bs < 4096 || bs%4096 != 0 {
+		log.Fatalf("bad -block-size %q", *blockSize)
+	}
+	cs, err := parseSize(*cacheSize)
+	if err != nil {
+		log.Fatalf("bad -cache-size %q", *cacheSize)
+	}
+
+	c, err := cfs.New(cfs.Config{
+		Backing:      flag.Arg(0),
+		CacheDir:     flag.Arg(1),
+		BlockSize:    bs,
+		CacheSize:    cs,
+		ReadAhead:    *readAhead,
+		FlushDelay:   *flushDelay,
+		CtlName:      *ctlName,
+		NoCopyXattrs: !*copyXattr,
+	})
+	if err != nil {
+		log.Fatal(err)
+	}
+
+	if *paused || *resume {
+		if err := c.SetPaused(*paused); err != nil {
+			log.Fatal(err)
+		}
+	}
+
+	opts := &fs.Options{
+		EntryTimeout:    ttl,
+		AttrTimeout:     ttl,
+		NegativeTimeout: ttl,
+		MountOptions: fuse.MountOptions{
+			FsName:      flag.Arg(0),
+			Name:        "cachefs",
+			AllowOther:  *allowOther,
+			Options:     []string{"default_permissions"},
+			Debug:       *debug,
+			DirectMount: os.Geteuid() == 0,
+			MaxWrite:    1 << 20,
+		},
+		NullPermissions: true,
+	}
+	server, err := fs.Mount(flag.Arg(2), c.Root(), opts)
+	if err != nil {
+		log.Fatalf("mount: %v", err)
+	}
+	c.Start()
+	log.Printf("mounted %s on %s (cache %s)", flag.Arg(0), flag.Arg(2), flag.Arg(1))
+
+	sig := make(chan os.Signal, 1)
+	signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM)
+	go func() {
+		<-sig
+		log.Printf("unmounting")
+		if err := server.Unmount(); err != nil {
+			log.Printf("unmount: %v", err)
+		}
+	}()
+	server.Wait()
+	c.Stop()
+	log.Printf("stopped; %d operations wait for the next mount", c.PendingOps())
+}
