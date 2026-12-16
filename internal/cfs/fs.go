@@ -107,6 +107,8 @@ type FS struct {
 	lru          *lru
 
 	dirLocks [256]sync.Mutex
+	listMu   sync.Mutex
+	listJobs map[uint64]*listJob
 
 	flushMu     sync.Mutex
 	flushErr    string
@@ -177,6 +179,7 @@ func New(cfg Config) (*FS, error) {
 		umask:       getUmask(),
 		snapPend:    map[uint64]string{},
 		prefetchSem: make(chan struct{}, prefetchJobs),
+		listJobs:    map[uint64]*listJob{},
 		log:         cfg.Logger,
 		states:      map[uint64]*fileState{},
 		validated:   map[uint64]bool{},

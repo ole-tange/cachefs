@@ -11,6 +11,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -1025,5 +1026,37 @@ func TestOpenPrefetchesParentListings(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(e.cache, "data/foo/sub/x7")); err != nil {
 		t.Fatalf("placeholder missing: %v", err)
+	}
+}
+
+func TestListingWithConcurrentLookups(t *testing.T) {
+	e := newEnv(t, Config{BlockSize: 16 << 10})
+	must(t, os.MkdirAll(e.b("big"), 0755))
+	for i := 0; i < 500; i++ {
+		must(t, os.WriteFile(e.b(fmt.Sprintf("big/f%03d", i)), []byte(fmt.Sprint(i)), 0644))
+	}
+	e.mount()
+	var wg sync.WaitGroup
+	for k := 0; k < 4; k++ {
+		wg.Add(1)
+		go func(k int) {
+			defer wg.Done()
+			for i := k; i < 500; i += 7 {
+				b, err := os.ReadFile(e.m(fmt.Sprintf("big/f%03d", i)))
+				if err != nil || string(b) != fmt.Sprint(i) {
+					t.Errorf("f%03d: %q %v", i, b, err)
+				}
+			}
+		}(k)
+	}
+	ents, err := os.ReadDir(e.m("big"))
+	must(t, err)
+	wg.Wait()
+	if len(ents) != 500 {
+		t.Fatalf("listed %d entries, want 500", len(ents))
+	}
+	ents, _ = os.ReadDir(e.m("big"))
+	if len(ents) != 500 {
+		t.Fatalf("second listing %d entries, want 500", len(ents))
 	}
 }

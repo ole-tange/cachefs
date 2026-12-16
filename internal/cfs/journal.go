@@ -93,9 +93,9 @@ type Journal struct {
 	renames int
 	// dataPend counts the data records per inode not popped yet.
 	dataPend map[uint64]int
-	dirtyW  bool  // buffered data not yet written+fsynced
-	closing bool  // WaitChange returns at once
-	merged  int64 // records saved by compaction
+	dirtyW   bool  // buffered data not yet written+fsynced
+	closing  bool  // WaitChange returns at once
+	merged   int64 // records saved by compaction
 	// applying holds the backing paths of the namespace record the
 	// flusher is applying; readers holds the backing paths in use by
 	// readers. A reader and the flusher never work on related paths at

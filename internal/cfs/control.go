@@ -192,6 +192,9 @@ func (cfs *FS) Status() string {
 	p("block_size", cfs.bs)
 	p("flush_delay_s", cfs.cfg.FlushDelay.Seconds())
 	p("flush_error", fmt.Sprintf("%q", ferr))
+	for _, l := range cfs.listings() {
+		p("listing", l)
+	}
 	if op, since := cfs.currentOp(); op != "" {
 		p("flush_current", op)
 		p("flush_current_s", fmt.Sprintf("%.1f", time.Since(since).Seconds()))

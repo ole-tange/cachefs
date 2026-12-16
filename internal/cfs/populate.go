@@ -1,13 +1,17 @@
 package cfs
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
+	"time"
 
 	"golang.org/x/sys/unix"
 )
@@ -45,12 +49,83 @@ func defaultBlocks(size int64) int64 {
 // the backing directory never needs to be consulted for a directory
 // that has pending changes.
 func (fs *FS) ensureListed(ino uint64, rel string) syscall.Errno {
+	return fs.ensureListedCtx(context.Background(), ino, rel)
+}
+
+// listJob is a listing of one backing directory. It runs on its own:
+// a caller that is interrupted (Ctrl-C) returns EINTR, and the listing
+// goes on for the next one.
+type listJob struct {
+	rel         string
+	since       time.Time
+	done        chan struct{}
+	err         syscall.Errno
+	seen, total atomic.Int64
+}
+
+// ensureListedCtx is ensureListed that gives up with EINTR when ctx
+// is canceled (the kernel sends an interrupt when the caller gets a
+// signal).
+func (fs *FS) ensureListedCtx(ctx context.Context, ino uint64, rel string) syscall.Errno {
 	if fs.isListed(rel) {
 		return 0
 	}
-	l := fs.dirLock(ino)
-	l.Lock()
-	defer l.Unlock()
+	fs.listMu.Lock()
+	j := fs.listJobs[ino]
+	if j == nil {
+		j = &listJob{rel: rel, since: time.Now(), done: make(chan struct{})}
+		fs.listJobs[ino] = j
+		go func() {
+			j.err = fs.listDir(j, ino, rel)
+			fs.listMu.Lock()
+			delete(fs.listJobs, ino)
+			fs.listMu.Unlock()
+			close(j.done)
+		}()
+	}
+	fs.listMu.Unlock()
+	select {
+	case <-j.done:
+		return j.err
+	case <-ctx.Done():
+		return syscall.EINTR
+	}
+}
+
+// waitListing waits for a listing of directory ino that is running.
+func (fs *FS) waitListing(ctx context.Context, ino uint64) syscall.Errno {
+	fs.listMu.Lock()
+	j := fs.listJobs[ino]
+	fs.listMu.Unlock()
+	if j == nil {
+		return 0
+	}
+	select {
+	case <-j.done:
+		return 0
+	case <-ctx.Done():
+		return syscall.EINTR
+	}
+}
+
+// listings describes the listings running now, for the status file.
+func (fs *FS) listings() []string {
+	fs.listMu.Lock()
+	defer fs.listMu.Unlock()
+	var out []string
+	for _, j := range fs.listJobs {
+		out = append(out, fmt.Sprintf("%q %d/%d %.0fs", j.rel, j.seen.Load(), j.total.Load(), time.Since(j.since).Seconds()))
+	}
+	sort.Strings(out)
+	return out
+}
+
+// listBatch is how many backing entries are stat'ed before their
+// placeholders are made. The directory lock is only held for the
+// latter, so lookups in the directory are not held up by a listing.
+const listBatch = 64
+
+func (fs *FS) listDir(j *listJob, ino uint64, rel string) syscall.Errno {
 	if fs.isListed(rel) {
 		return 0
 	}
@@ -58,8 +133,11 @@ func (fs *FS) ensureListed(ino uint64, rel string) syscall.Errno {
 	if ok {
 		defer fs.j.Release(brel)
 	}
+	l := fs.dirLock(ino)
 	if !ok {
 		// Created locally; nothing to fetch.
+		l.Lock()
+		defer l.Unlock()
 		return errnoOf(fs.setListed(rel))
 	}
 	times, terr := saveTimes(fs.cpath(rel))
@@ -68,37 +146,60 @@ func (fs *FS) ensureListed(ino uint64, rel string) syscall.Errno {
 		if os.IsNotExist(err) {
 			// Gone from backing (should not happen as we are the
 			// only user): treat as empty.
+			l.Lock()
+			defer l.Unlock()
 			return errnoOf(fs.setListed(rel))
 		}
 		return errnoOf(err)
 	}
 	defer d.Close()
+	missing := func(name string) bool {
+		var st unix.Stat_t
+		return unix.Lstat(fs.cpath(joinPath(rel, name)), &st) != nil
+	}
 	for {
 		names, err := d.Readdirnames(4096)
+		j.total.Add(int64(len(names)))
 		var todo []string
 		for _, name := range names {
 			if rel == "" && name == fs.cfg.CtlName {
+				j.seen.Add(1)
 				continue
 			}
-			var st unix.Stat_t
-			if unix.Lstat(fs.cpath(joinPath(rel, name)), &st) == nil {
+			if !missing(name) {
+				j.seen.Add(1)
 				continue
 			}
 			todo = append(todo, name)
 		}
-		// The backing stats are the slow part over a network: ask
-		// for many at once. Placeholders are then made in order.
-		sts, errs := fs.lstatMany(brel, todo)
-		for i, name := range todo {
-			if errs[i] != nil {
-				if e := errnoOf(errs[i]); e != syscall.ENOENT {
+		for len(todo) > 0 {
+			if fs.stopping() {
+				return syscall.EINTR
+			}
+			batch := todo[:min(listBatch, len(todo))]
+			todo = todo[len(batch):]
+			// The backing stats are the slow part over a network:
+			// ask for many at once, without holding the lock.
+			sts, errs := fs.lstatMany(brel, batch)
+			l.Lock()
+			for i, name := range batch {
+				j.seen.Add(1)
+				if errs[i] != nil {
+					if e := errnoOf(errs[i]); e != syscall.ENOENT {
+						l.Unlock()
+						return e
+					}
+					continue
+				}
+				if !missing(name) {
+					continue // looked up in the meantime
+				}
+				if e := fs.placeholderStat(rel, brel, name, &sts[i]); e != 0 && e != syscall.ENOENT && e != syscall.EEXIST {
+					l.Unlock()
 					return e
 				}
-				continue
 			}
-			if e := fs.placeholderStat(rel, brel, name, &sts[i]); e != 0 && e != syscall.ENOENT {
-				return e
-			}
+			l.Unlock()
 		}
 		if err == io.EOF || len(names) == 0 {
 			break
@@ -107,6 +208,8 @@ func (fs *FS) ensureListed(ino uint64, rel string) syscall.Errno {
 			return errnoOf(err)
 		}
 	}
+	l.Lock()
+	defer l.Unlock()
 	if terr == nil {
 		restoreTimes(fs.cpath(rel), times)
 	}

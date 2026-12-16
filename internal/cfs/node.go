@@ -295,7 +295,7 @@ func (n *Node) Readdir(ctx context.Context) (fs.DirStream, syscall.Errno) {
 	if e := n.cfs.validateDir(n, n.ino(), rel); e != 0 {
 		return nil, e
 	}
-	if e := n.cfs.ensureListed(n.ino(), rel); e != 0 {
+	if e := n.cfs.ensureListedCtx(ctx, n.ino(), rel); e != 0 {
 		return nil, e
 	}
 	return fs.NewLoopbackDirStream(n.cfs.cpath(rel))
@@ -640,11 +640,18 @@ func (n *Node) Rename(ctx context.Context, name string, newParent fs.InodeEmbedd
 	if (n.IsRoot() && name == cfs.cfg.CtlName) || (np.IsRoot() && newName == cfs.cfg.CtlName) {
 		return syscall.EPERM
 	}
-	if e := cfs.ensureListed(n.ino(), n.rel()); e != 0 {
+	if e := cfs.ensureListedCtx(ctx, n.ino(), n.rel()); e != 0 {
 		return e
 	}
-	if e := cfs.ensureListed(np.ino(), np.rel()); e != 0 {
+	if e := cfs.ensureListedCtx(ctx, np.ino(), np.rel()); e != 0 {
 		return e
+	}
+	// A directory being listed in the background must not move away
+	// under the listing.
+	if ch := n.GetChild(name); ch != nil && ch.IsDir() {
+		if e := cfs.waitListing(ctx, ch.StableAttr().Ino); e != 0 {
+			return e
+		}
 	}
 	// A directory that is replaced must be empty, which we can only
 	// tell when it is listed.
