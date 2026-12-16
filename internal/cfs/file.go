@@ -3,6 +3,7 @@ package cfs
 import (
 	"context"
 	"io"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -19,7 +20,7 @@ type fileHandle struct {
 	// offset from the kernel, whose idea of the size can be stale when
 	// the file changed in backing before the open.
 	appendMode bool
-	lastEnd    int64 // end of the previous read, for sequential detection
+	lastEnd    atomic.Int64 // end of the previous read, for sequential detection
 }
 
 var _ = (fs.FileReader)((*fileHandle)(nil))
@@ -32,7 +33,7 @@ var _ = (fs.FileGetattrer)((*fileHandle)(nil))
 func (h *fileHandle) Read(ctx context.Context, dest []byte, off int64) (fuse.ReadResult, syscall.Errno) {
 	st := h.st
 	ra := 0
-	if off == h.lastEnd && off > 0 {
+	if off == h.lastEnd.Load() && off > 0 {
 		ra = st.fs.cfg.ReadAhead
 	}
 	for attempt := 0; ; attempt++ {
@@ -58,7 +59,7 @@ func (h *fileHandle) Read(ctx context.Context, dest []byte, off int64) (fuse.Rea
 		ok := st.evictGen == gen
 		st.mu.Unlock()
 		if ok || attempt > 10 {
-			h.lastEnd = off + int64(n)
+			h.lastEnd.Store(off + int64(n))
 			st.touch(off, off+int64(n))
 			return fuse.ReadResultData(dest[:n]), 0
 		}

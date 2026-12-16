@@ -48,6 +48,7 @@ func main() {
 		cacheSize  = flag.String("cache-size", "0", "max cached data (0 = 50% of free space in CACHE)")
 		readAhead  = flag.Int("read-ahead", 2, "extra blocks fetched after a missing block on sequential reads")
 		flushDelay = flag.Duration("flush-delay", 5*time.Second, "how long changes wait before they are written to BACKING")
+		flushJobs  = flag.Int("flush-jobs", 8, "independent operations written to BACKING at the same time")
 		ttl        = flag.Duration("ttl", time.Hour, "kernel cache time for names and attributes")
 		allowOther = flag.Bool("allow-other", false, "allow other users to access the mount")
 		copyXattr  = flag.Bool("copy-xattrs", true, "copy extended attributes from BACKING into the cache")
@@ -87,6 +88,7 @@ func main() {
 		CacheSize:    cs,
 		ReadAhead:    *readAhead,
 		FlushDelay:   *flushDelay,
+		FlushJobs:    *flushJobs,
 		CtlName:      *ctlName,
 		Offline:      *offline,
 		NoCopyXattrs: !*copyXattr,

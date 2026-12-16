@@ -26,6 +26,9 @@ type Config struct {
 	// FlushDelay is how long a change waits in the journal before it
 	// is written to the backing directory.
 	FlushDelay time.Duration
+	// FlushJobs is how many independent operations are applied to the
+	// backing directory at the same time (default 8).
+	FlushJobs int
 	// CacheSize is the maximum number of bytes of file data kept in
 	// the cache. 0 means 50% of the free space of the cache directory.
 	CacheSize int64
@@ -55,6 +58,9 @@ func (c *Config) setDefaults() {
 	}
 	if c.ExtentBlocks == 0 {
 		c.ExtentBlocks = 16
+	}
+	if c.FlushJobs == 0 {
+		c.FlushJobs = 8
 	}
 	if c.CtlName == "" {
 		c.CtlName = ".cachefs"

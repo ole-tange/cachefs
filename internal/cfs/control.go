@@ -202,6 +202,7 @@ func (cfs *FS) Status() string {
 		}
 	}
 	p("flushed_ops", cfs.flushedOps.Load())
+	p("flush_running", cfs.j.Running())
 	p("compacted_ops", cfs.j.Merged())
 	p("skipped_uploads", cfs.skippedUploads.Load())
 	p("backing_ino_changes", cfs.inoChanges.Load())

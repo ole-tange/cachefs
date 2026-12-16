@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"sync"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -14,74 +15,92 @@ import (
 // order, each record once it is older than FlushDelay (or at once while
 // a sync is requested).
 
+// flushLoop hands pending records to up to FlushJobs workers. Records
+// that touch related paths are applied in journal order; independent
+// ones in parallel, which over a network with high latency is what
+// makes flushing fast.
 func (fs *FS) flushLoop() {
 	defer fs.wg.Done()
-	backoff := time.Second
-	lastSnaps := time.Now()
+	var workers sync.WaitGroup
+	defer workers.Wait()
 	defer fs.flushSnaps()
+	jobs := fs.cfg.FlushJobs
+	if jobs < 1 {
+		jobs = 1
+	}
+	sem := make(chan struct{}, jobs)
+	lastSnaps := time.Now()
+	var backoffMu sync.Mutex
+	backoff := time.Second
+	eligible := func(r *Record) bool {
+		if fs.forceFlush.Load() > 0 || r.Seq <= fs.flushUntil.Load() {
+			return true
+		}
+		if fs.paused.Load() {
+			return false
+		}
+		return time.Since(time.Unix(0, r.Time)) >= fs.cfg.FlushDelay
+	}
 	for {
 		select {
 		case <-fs.stop:
 			return
-		default:
+		case sem <- struct{}{}:
 		}
-		r := fs.j.Take()
-		if r == nil {
-			fs.flushSnaps()
-			fs.j.WaitChange(time.Second)
-			continue
+		var r *Record
+		for {
+			select {
+			case <-fs.stop:
+				return
+			default:
+			}
+			r = fs.j.Next(jobs*64, eligible)
+			if r != nil {
+				break
+			}
+			if fs.j.PendingCount() == 0 {
+				fs.flushSnaps()
+			}
+			// Woken by appends, finished records and released
+			// readers; the timeout covers delays and retries.
+			fs.j.WaitChange(500 * time.Millisecond)
 		}
 		if time.Since(lastSnaps) > 30*time.Second {
 			fs.flushSnaps()
 			lastSnaps = time.Now()
 		}
-		urgent := fs.forceFlush.Load() > 0 || r.Seq <= fs.flushUntil.Load()
-		if !urgent && fs.paused.Load() {
-			fs.j.WaitChange(time.Minute)
-			continue
-		}
-		if !urgent {
-			age := time.Since(time.Unix(0, r.Time))
-			if age < fs.cfg.FlushDelay {
-				fs.j.WaitChange(fs.cfg.FlushDelay - age)
-				continue
-			}
-		}
-		fs.setCurrentOp(r)
-		ns := r.Op != OpData
-		if ns {
-			fs.j.BeginApply(r)
-		}
-		err := fs.apply(r)
-		fs.setCurrentOp(nil)
-		if err == nil {
-			fs.flushedOps.Add(1)
-			if err := fs.j.Pop(r); err != nil {
-				fs.log.Printf("journal pop: %v", err)
-			}
-		}
-		if ns {
-			fs.j.EndApply()
-		}
-		if err != nil {
+		workers.Add(1)
+		go func(r *Record) {
+			defer workers.Done()
+			defer func() { <-sem }()
+			fs.setCurrentOp(r)
+			err := fs.apply(r)
 			if err == errStopping {
+				fs.j.Done(r, err, 0)
 				return
 			}
-			msg := fmt.Sprintf("%s %q: %v", r.Op, r.P, err)
-			fs.log.Printf("flush: %s (retrying in %v)", msg, backoff)
-			fs.setFlushErr(msg)
-			select {
-			case <-fs.stop:
+			backoffMu.Lock()
+			b := backoff
+			if err != nil {
+				if backoff < time.Minute {
+					backoff *= 2
+				}
+			} else {
+				backoff = time.Second
+			}
+			backoffMu.Unlock()
+			if derr := fs.j.Done(r, err, b); derr != nil {
+				fs.log.Printf("journal: %v", derr)
+			}
+			if err != nil {
+				msg := fmt.Sprintf("%s %q: %v", r.Op, r.P, err)
+				fs.log.Printf("flush: %s (retrying in %v)", msg, b)
+				fs.setFlushErr(msg)
 				return
-			case <-time.After(backoff):
 			}
-			if backoff < time.Minute {
-				backoff *= 2
-			}
-			continue
-		}
-		backoff = time.Second
-		fs.setFlushErr("")
+			fs.flushedOps.Add(1)
+			fs.setFlushErr("")
+		}(r)
 	}
 }
 

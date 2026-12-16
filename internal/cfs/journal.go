@@ -60,7 +60,18 @@ type Record struct {
 	// NW: the rename target did not exist (a new name). Only then can
 	// the rename be merged with a later one.
 	NW bool `json:"nw,omitempty"`
+
+	// In memory only, for the parallel flusher.
+	state     int       // recIdle, recRunning or recApplied
+	notBefore time.Time // retry after an error
+	retries   int
 }
+
+const (
+	recIdle = iota
+	recRunning
+	recApplied // applied, waiting for older records before it is popped
+)
 
 // Journal is an append-only log of operations that still have to be
 // applied to the backing directory. Records with Seq <= applied have
@@ -79,18 +90,19 @@ type Journal struct {
 	// renames counts pending rename records, so translation can be
 	// skipped in the common case.
 	renames int
-	dirtyW  bool // buffered data not yet written+fsynced
-	closing bool // WaitChange returns at once
-	// inflight is the seq of the record the flusher took last; it and
-	// older records are never changed by compaction.
-	inflight uint64
-	merged   int64 // records saved by compaction
+	dirtyW  bool  // buffered data not yet written+fsynced
+	closing bool  // WaitChange returns at once
+	merged  int64 // records saved by compaction
 	// applying holds the backing paths of the namespace record the
 	// flusher is applying; readers holds the backing paths in use by
 	// readers. A reader and the flusher never work on related paths at
 	// the same time, unrelated ones proceed in parallel.
-	applying []string
+	applying map[uint64][]string
 	readers  map[string]int
+	// done holds seqs applied out of order (journal.done), so they are
+	// not applied again after a restart.
+	doneF    *os.File
+	donePath string
 }
 
 func OpenJournal(dir string) (*Journal, error) {
@@ -109,6 +121,15 @@ func OpenJournal(dir string) (*Journal, error) {
 		return nil, err
 	}
 	j.nextSeq = j.applied + 1
+	j.donePath = filepath.Join(dir, "journal.done")
+	doneSet := map[uint64]bool{}
+	if b, err := os.ReadFile(j.donePath); err == nil {
+		for _, l := range strings.Fields(string(b)) {
+			if v, err := strconv.ParseUint(l, 10, 64); err == nil {
+				doneSet[v] = true
+			}
+		}
+	}
 
 	// Load records not yet applied. A torn last line (crash in the
 	// middle of an append) is ignored.
@@ -141,7 +162,7 @@ func OpenJournal(dir string) (*Journal, error) {
 	loaded := j.pending
 	j.pending = nil
 	for _, r := range loaded {
-		if r.Op == OpNoop {
+		if r.Op == OpNoop || doneSet[r.Seq] {
 			continue
 		}
 		if !j.compact(r) {
@@ -176,6 +197,10 @@ func OpenJournal(dir string) (*Journal, error) {
 	}
 	f.Close()
 	if err := os.Rename(tmp, j.path); err != nil {
+		return nil, err
+	}
+	// The records it listed are gone from the rewritten journal.
+	if err := os.Truncate(j.donePath, 0); err != nil && !os.IsNotExist(err) {
 		return nil, err
 	}
 	j.f, err = os.OpenFile(j.path, os.O_WRONLY|os.O_APPEND, 0600)
@@ -257,7 +282,7 @@ func (j *Journal) compact(r *Record) bool {
 	}
 	for i := len(j.pending) - 1; i >= lo; i-- {
 		k := j.pending[i]
-		if k.Seq <= j.inflight {
+		if k.state != recIdle {
 			return false
 		}
 		if !touches(k, b) && !touches(k, c) {
@@ -318,16 +343,139 @@ func (j *Journal) rewrite(r *Record) {
 	j.dirtyW = true
 }
 
-// Take returns the oldest pending record and protects it from
-// compaction while the flusher applies it.
-func (j *Journal) Take() *Record {
+// Next picks the oldest record that can be applied now: it is idle,
+// not waiting for a retry, eligible (flush delay, pause), and touches
+// no path that an older record not yet applied touches, nor one a
+// reader uses. It is marked running. Only the first window records are
+// considered. nil if there is none.
+func (j *Journal) Next(window int, eligible func(*Record) bool) *Record {
 	j.mu.Lock()
 	defer j.mu.Unlock()
-	if len(j.pending) == 0 {
+	now := time.Now()
+	var blockers []string
+	block := func(r *Record) {
+		blockers = append(blockers, r.P)
+		if r.P2 != "" {
+			blockers = append(blockers, r.P2)
+		}
+	}
+	for i, r := range j.pending {
+		if i >= window {
+			break
+		}
+		switch r.state {
+		case recApplied:
+			continue
+		case recRunning:
+			block(r)
+			continue
+		}
+		if !eligible(r) {
+			break
+		}
+		if now.Before(r.notBefore) || relatedAny(r.P, blockers) || r.P2 != "" && relatedAny(r.P2, blockers) {
+			block(r)
+			continue
+		}
+		paths := []string{r.P}
+		if r.P2 != "" {
+			paths = append(paths, r.P2)
+		}
+		busy := false
+		if r.Op != OpData {
+			for p := range j.readers {
+				if relatedAny(p, paths) {
+					busy = true
+					break
+				}
+			}
+		}
+		if busy {
+			block(r)
+			continue
+		}
+		r.state = recRunning
+		if r.Op != OpData {
+			if j.applying == nil {
+				j.applying = map[uint64][]string{}
+			}
+			j.applying[r.Seq] = paths
+		}
+		return r
+	}
+	return nil
+}
+
+// Done ends a Next. On success the record counts as applied; records
+// are popped from the head as soon as all older ones are applied. On
+// failure it becomes idle again and is retried after backoff.
+func (j *Journal) Done(r *Record, err error, backoff time.Duration) error {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	defer j.cond.Broadcast()
+	delete(j.applying, r.Seq)
+	if err != nil {
+		r.state = recIdle
+		r.notBefore = time.Now().Add(backoff)
 		return nil
 	}
-	j.inflight = j.pending[0].Seq
-	return j.pending[0]
+	r.state = recApplied
+	if len(j.pending) == 0 || j.pending[0] != r {
+		// Out of order: remember it in case we restart before the
+		// older records are done.
+		if j.doneF == nil {
+			f, err := os.OpenFile(j.donePath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
+			if err != nil {
+				return err
+			}
+			j.doneF = f
+		}
+		if _, err := fmt.Fprintf(j.doneF, "%d\n", r.Seq); err != nil {
+			return err
+		}
+	}
+	popped := false
+	for len(j.pending) > 0 && j.pending[0].state == recApplied {
+		h := j.pending[0]
+		j.pending[0] = nil
+		j.pending = j.pending[1:]
+		if h.Op == OpRename {
+			j.renames--
+		}
+		j.applied = h.Seq
+		popped = true
+	}
+	if !popped {
+		return nil
+	}
+	if err := writeFileAtomic(j.posPath, []byte(strconv.FormatUint(j.applied, 10)+"\n")); err != nil {
+		return err
+	}
+	if len(j.pending) == 0 {
+		// Everything is applied; start over with empty files.
+		j.w.Flush()
+		if err := j.f.Truncate(0); err != nil {
+			return err
+		}
+		if j.doneF != nil {
+			j.doneF.Truncate(0)
+		}
+		j.pending = nil
+	}
+	return nil
+}
+
+// Running returns the number of records being applied.
+func (j *Journal) Running() int {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	n := 0
+	for _, r := range j.pending {
+		if r.state == recRunning {
+			n++
+		}
+	}
+	return n
 }
 
 // Merged returns how many records compaction has saved.
@@ -394,35 +542,6 @@ func (j *Journal) PendingCount() int {
 	return len(j.pending)
 }
 
-// Pop marks the head record as applied. When the journal becomes
-// empty it is truncated.
-func (j *Journal) Pop(r *Record) error {
-	j.mu.Lock()
-	defer j.mu.Unlock()
-	if len(j.pending) == 0 || j.pending[0] != r {
-		return fmt.Errorf("journal: pop of non-head record %d", r.Seq)
-	}
-	j.pending[0] = nil
-	j.pending = j.pending[1:]
-	if r.Op == OpRename {
-		j.renames--
-	}
-	j.applied = r.Seq
-	if err := writeFileAtomic(j.posPath, []byte(strconv.FormatUint(j.applied, 10)+"\n")); err != nil {
-		return err
-	}
-	if len(j.pending) == 0 {
-		// Everything is applied; start over with an empty file.
-		j.w.Flush()
-		if err := j.f.Truncate(0); err != nil {
-			return err
-		}
-		j.pending = nil
-	}
-	j.cond.Broadcast()
-	return nil
-}
-
 // WaitChange blocks until the journal changes or the timeout passes.
 func (j *Journal) WaitChange(d time.Duration) {
 	j.mu.Lock()
@@ -468,8 +587,10 @@ func (j *Journal) TryAcquire(rel string) (brel string, ok, busy bool) {
 	if !ok {
 		return "", false, false
 	}
-	if relatedAny(brel, j.applying) {
-		return "", false, true
+	for _, ps := range j.applying {
+		if relatedAny(brel, ps) {
+			return "", false, true
+		}
 	}
 	if j.readers == nil {
 		j.readers = map[string]int{}
@@ -498,50 +619,13 @@ func (j *Journal) Release(brel string) {
 	j.cond.Broadcast()
 }
 
-// WaitApply waits until the flusher finishes the namespace record it
-// is applying.
+// WaitApply waits until a namespace record being applied finishes.
 func (j *Journal) WaitApply() {
 	j.mu.Lock()
 	defer j.mu.Unlock()
-	for len(j.applying) > 0 && !j.closing {
+	if len(j.applying) > 0 && !j.closing {
 		j.cond.Wait()
 	}
-}
-
-// BeginApply marks the paths of r as being changed in backing and waits
-// for readers of related paths to finish.
-func (j *Journal) BeginApply(r *Record) {
-	j.mu.Lock()
-	defer j.mu.Unlock()
-	paths := []string{r.P}
-	if r.P2 != "" {
-		paths = append(paths, r.P2)
-	}
-	// The paths are only claimed once no reader uses a related one, so
-	// a reader that acquires more paths while holding one never waits
-	// for us.
-	for {
-		busy := false
-		for p := range j.readers {
-			if relatedAny(p, paths) {
-				busy = true
-				break
-			}
-		}
-		if !busy || j.closing {
-			j.applying = paths
-			return
-		}
-		j.cond.Wait()
-	}
-}
-
-// EndApply ends BeginApply, after the record was popped (or failed).
-func (j *Journal) EndApply() {
-	j.mu.Lock()
-	j.applying = nil
-	j.cond.Broadcast()
-	j.mu.Unlock()
 }
 
 func (j *Journal) toBackingLocked(p string) (string, bool) {
@@ -550,6 +634,9 @@ func (j *Journal) toBackingLocked(p string) (string, bool) {
 	}
 	for i := len(j.pending) - 1; i >= 0; i-- {
 		r := j.pending[i]
+		if r.state == recApplied {
+			continue // already in backing
+		}
 		switch r.Op {
 		case OpRename:
 			if r.Flags&renameExchange != 0 {
@@ -582,6 +669,9 @@ func (j *Journal) Survives(p string) (string, bool) {
 	j.mu.Lock()
 	defer j.mu.Unlock()
 	for _, r := range j.pending {
+		if r.state == recApplied {
+			continue
+		}
 		switch r.Op {
 		case OpUnlink, OpRmdir:
 			if _, ok := replacePrefix(p, r.P, r.P); ok {
@@ -617,6 +707,9 @@ func (j *Journal) Close() error {
 	defer j.mu.Unlock()
 	j.w.Flush()
 	j.f.Sync()
+	if j.doneF != nil {
+		j.doneF.Close()
+	}
 	return j.f.Close()
 }
 
