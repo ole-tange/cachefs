@@ -388,7 +388,20 @@ func (fs *FS) Stop() {
 			fs.log.Printf("waiting for the flusher to finish its current backing operation")
 		}
 	}()
-	fs.wg.Wait()
+	waited := make(chan struct{})
+	go func() {
+		fs.wg.Wait()
+		close(waited)
+	}()
+	select {
+	case <-waited:
+	case <-time.After(15 * time.Second):
+		// A backing system call that never returns (hung network
+		// or disk) must not keep us from exiting. The operation
+		// stays in the journal and is redone at the next mount.
+		op, _ := fs.currentOp()
+		fs.log.Printf("giving up waiting for the flusher (%s); it is redone at the next mount", op)
+	}
 	close(done)
 	fs.checkpoint(true)
 	fs.j.Close()
