@@ -387,9 +387,11 @@ func (fs *FS) upload(r *Record) error {
 			return err
 		}
 	}
-	if err := unix.Ftruncate(bfd, size); err != nil {
-		return err
-	}
+	// The file is not grown to its full size before the blocks are
+	// written: growing first turns appends into overwrites, which
+	// encrypting file systems with block MACs (encfs) serve with a
+	// read-modify-write per block, very slow over a network. Blocks
+	// are written in ascending order and the size is set afterwards.
 	buf := make([]byte, bs)
 	fs.upTotal.Store(int64(len(dirty)) * bs)
 	fs.upDone.Store(0)
@@ -425,6 +427,9 @@ func (fs *FS) upload(r *Record) error {
 				return errStopping
 			}
 		}
+	}
+	if err := unix.Ftruncate(bfd, size); err != nil {
+		return err
 	}
 	if fs.forceFlush.Load() > 0 {
 		if err := unix.Fsync(bfd); err != nil {
