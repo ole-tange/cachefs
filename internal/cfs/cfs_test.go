@@ -849,7 +849,9 @@ func TestNoUploadOfDeletedOpenFile(t *testing.T) {
 	must(t, os.Remove(e.m("tmp")))
 	e.ctl("sync")
 	st := e.ctl("status")
-	if !strings.Contains(st, "uploaded_bytes       0\n") || !strings.Contains(st, "skipped_uploads      1\n") {
+	// The data record is either skipped at flush or, as the create is
+	// still queued, removed with it by compaction.
+	if !strings.Contains(st, "uploaded_bytes       0\n") {
 		t.Fatalf("status: %s", st)
 	}
 	if _, err := os.Stat(e.b("tmp")); err == nil {
@@ -1119,5 +1121,49 @@ func TestFetchAndEvictKeepMtime(t *testing.T) {
 	must(t, err)
 	if !fi.ModTime().Equal(old) {
 		t.Fatalf("mtime %v after read and eviction, backing has %v", fi.ModTime().UTC(), old)
+	}
+}
+
+// "seq 153 > tmp/153; rm tmp/153" before a flush must leave nothing to
+// flush: the create, its data and changes, and the unlink cancel out.
+// Same for mkdir + rmdir. Also after a restart (compaction at load).
+func TestCreateThenRemoveIsNotFlushed(t *testing.T) {
+	for _, mode := range []string{"append", "restart", "oldjournal"} {
+		restart := mode != "append"
+		t.Run(mode, func(t *testing.T) {
+			noCompactOnAppend = mode == "oldjournal"
+			defer func() { noCompactOnAppend = false }()
+			e := newEnv(t, Config{BlockSize: 16 << 10})
+			must(t, os.MkdirAll(e.b("tmp"), 0755))
+			e.mount()
+			must(t, os.WriteFile(e.m("keep"), []byte("k"), 0644))
+			base := e.fs.j.PendingCount()
+			for i := 0; i < 20; i++ {
+				p := e.m(fmt.Sprintf("tmp/%d", i))
+				must(t, os.WriteFile(p, []byte(strings.Repeat("x", i*1000)), 0644))
+				must(t, os.Chmod(p, 0600))
+				must(t, os.Chtimes(p, time.Unix(1e9, 0), time.Unix(1e9, 0)))
+				must(t, os.Symlink("target", p+".l"))
+				must(t, os.Mkdir(p+".d", 0755))
+				must(t, os.Remove(p))
+				must(t, os.Remove(p+".l"))
+				must(t, os.Remove(p+".d"))
+			}
+			if restart {
+				e.unmount()
+				e.mount()
+			}
+			if n := e.fs.j.PendingCount(); n > base && !(mode == "oldjournal" && n <= 2) {
+				t.Fatalf("%d records pending, want %d (only those for keep)", n, base)
+			}
+			e.sync()
+			ents, _ := os.ReadDir(e.b("tmp"))
+			if len(ents) != 0 {
+				t.Fatalf("backing tmp has %d entries", len(ents))
+			}
+			if b, _ := os.ReadFile(e.b("keep")); string(b) != "k" {
+				t.Fatalf("keep: %q", b)
+			}
+		})
 	}
 }

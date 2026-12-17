@@ -224,7 +224,7 @@ func (j *Journal) Append(r *Record) error {
 	j.mu.Lock()
 	defer j.mu.Unlock()
 	r.Time = time.Now().UnixNano()
-	if j.compact(r) {
+	if !noCompactOnAppend && j.compact(r) {
 		// The merged record was rewritten instead.
 		j.cond.Broadcast()
 		return nil
@@ -274,6 +274,10 @@ func touches(r *Record, p string) bool {
 	return r.P2 != "" && related(r.P2, p)
 }
 
+// noCompactOnAppend is for tests: journals of older versions were not
+// compacted when written, only when loaded.
+var noCompactOnAppend bool
+
 // compactWindow bounds how far back a merge partner is searched.
 const compactWindow = 20000
 
@@ -285,6 +289,9 @@ const compactWindow = 20000
 // was a new name, so the earlier rename did not replace anything there.
 // It reports whether r was absorbed. Caller holds j.mu.
 func (j *Journal) compact(r *Record) bool {
+	if r.Op == OpUnlink || r.Op == OpRmdir {
+		return j.compactRemove(r)
+	}
 	if r.Op != OpRename || r.Flags != 0 || r.P == r.P2 {
 		return false
 	}
@@ -339,6 +346,67 @@ func (j *Journal) compact(r *Record) bool {
 		j.merged++
 		j.rewrite(k)
 		return true
+	}
+	return false
+}
+
+// compactRemove handles unlink/rmdir r of P: if P was created by a
+// record still waiting in the queue, and nothing but changes of P itself
+// (data, chmod, chown, utimes, xattrs) came in between, the object never
+// needs to exist in backing: the create, those changes and r all go.
+// "seq 153 > tmp/153; rm tmp/153" then costs nothing to flush.
+func (j *Journal) compactRemove(r *Record) bool {
+	p := r.P
+	create := OpMknod
+	if r.Op == OpRmdir {
+		create = OpMkdir
+	}
+	lo := len(j.pending) - compactWindow
+	if lo < 0 {
+		lo = 0
+	}
+	var drop []int
+	for i := len(j.pending) - 1; i >= lo; i-- {
+		k := j.pending[i]
+		if !touches(k, p) {
+			continue
+		}
+		if k.state != recIdle {
+			return false
+		}
+		if k.P != p || k.P2 != "" {
+			return false
+		}
+		switch k.Op {
+		case OpData, OpChmod, OpChown, OpUtimes, OpSetxattr, OpRmxattr:
+			drop = append(drop, i)
+			continue
+		case create, OpSymlink:
+			if k.Op == OpSymlink && r.Op != OpUnlink {
+				return false
+			}
+			drop = append(drop, i) // descending order
+			// The create is cancelled first: if we crash halfway, the
+			// changes left over meet a missing file, which they
+			// tolerate, rather than a file nobody removes.
+			for n := len(drop) - 1; n >= 0; n-- {
+				x := j.pending[drop[n]]
+				j.rewrite(&Record{Seq: x.Seq, Time: x.Time, Op: OpNoop})
+			}
+			for _, d := range drop {
+				x := j.pending[d]
+				if x.Op == OpData && j.dataPend != nil {
+					if j.dataPend[x.Ino]--; j.dataPend[x.Ino] <= 0 {
+						delete(j.dataPend, x.Ino)
+					}
+				}
+				j.pending = append(j.pending[:d], j.pending[d+1:]...)
+			}
+			j.merged += int64(len(drop) + 1)
+			return true
+		default:
+			return false
+		}
 	}
 	return false
 }
