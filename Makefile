@@ -26,7 +26,7 @@ build:
 test:
 	$(GO) test -count=1 ./...
 
-# Stresstest af flusheren (test/stress-race.sh); også en del af "test".
+# Stress test of the flusher (test/stress-race.sh); also part of "test".
 test-stress:
 	$(GO) test -count=1 -v ./test/
 

@@ -6,429 +6,447 @@ SPDX-License-Identifier: GPL-3.0-or-later
 
 # cachefs – design
 
-cachefs er et FUSE-filsystem, der viser en langsom mappe (*backing*) gennem en
-hurtig lokal mappe (*cache*). Resultatet er en *frontend*-mappe (mountpunktet),
-hvor læsning kun henter de blokke der faktisk bruges, og hvor skrivning går til
-cachen og først senere skrives til backing (write-behind).
+cachefs is a FUSE file system that shows a slow directory (*backing*) through a
+fast local directory (*cache*). The result is a *frontend* directory (the mount
+point), where reading fetches only the blocks that are actually used, and where
+writing goes to the cache and is only later written to backing (write-behind).
 
 ```
-cachefs [flag] BACKING CACHE MOUNTPOINT
+cachefs [flags] BACKING CACHE MOUNTPOINT
 ```
 
-## Krav (fra Ole)
+## Requirements
 
-| Krav | Løsning |
+| Requirement | Solution |
 |---|---|
-| Cache dele af filer (`tail -n 10` henter kun halen) | Blokbitmap pr. fil, 1 MiB blokke, sparse cachefiler |
-| Omdøbning af mapper bevarer cachen | Cachen spejler navnetræet i `cache/data`; rename er en lokal rename. Meta er nøglet på inode, ikke sti |
-| Write-behind | Journal med operationer, der afspilles efter `-flush-delay`. Operationer på relaterede stier udføres i rækkefølge, uafhængige parallelt (`-flush-jobs`) |
-| Eneste bruger af backing (v1) | Cachen er autoritativ, mens den er mountet; ingen invalidering undervejs. Ændringer udefra opdages kun ved første adgang efter et remount (se *Tjek efter remount*) |
-| Hurtige listings og stat | `readdir` og `stat` svares fra `cache/data` + meta-header; kernen cacher listings (`FOPEN_CACHE_DIR`), navne og attributter (`-ttl`) |
-| Må læse lidt for meget | Hele blokke hentes, plus `-read-ahead` blokke ved sekventiel læsning. Åbnes en fil, listes mapperne over den i baggrunden |
-| Ikke root | Alt virker uden root; ting der kræver root (chown, mknod) gemmes i meta og vises korrekt |
-| Ingen xattrs på cache-filsystemet | Al intern information ligger i `cache/meta` |
-| Generisk backing | Backing bruges kun via almindelige POSIX-kald |
-| Umount med uskrevne data | Journal og dirty-blokke ligger på disk; næste mount fortsætter |
-| Knapper: flush i baggrunden, blokerende flush, pause | `/.cachefs/flush`, `/.cachefs/sync`, `/.cachefs/pause`, `/.cachefs/resume` |
-| Tjek af cachen efter remount, kun ved adgang | Første `open` af en fil og første `readdir` af en mappe i et mount sammenligner mtime, ctime, størrelse og inode med backing; `-offline` slår det fra |
+| Cache parts of files (`tail -n 10` fetches only the tail) | Block bitmap per file, 1 MiB blocks, sparse cache files |
+| Renaming directories keeps the cache | The cache mirrors the name tree in `cache/data`; rename is a local rename. Meta is keyed on inode, not path |
+| Write-behind | Journal of operations, replayed after `-flush-delay`. Operations on related paths run in order, independent ones in parallel (`-flush-jobs`) |
+| Only user of backing (v1) | The cache is authoritative while mounted; no invalidation along the way. Outside changes are only detected on first access after a remount (see *Check after remount*) |
+| Fast listings and stat | `readdir` and `stat` are answered from `cache/data` + meta header; the kernel caches listings (`FOPEN_CACHE_DIR`), names and attributes (`-ttl`) |
+| May read a bit too much | Whole blocks are fetched, plus `-read-ahead` blocks on sequential reads. When a file is opened, the directories above it are listed in the background |
+| Not root | Everything works without root; things that need root (chown, mknod) are stored in meta and shown correctly |
+| No xattrs on the cache file system | All internal information lives in `cache/meta` |
+| Generic backing | Backing is only used via ordinary POSIX calls |
+| Unmount with unwritten data | Journal and dirty blocks are on disk; the next mount continues |
+| Buttons: background flush, blocking flush, pause | `/.cachefs/flush`, `/.cachefs/sync`, `/.cachefs/pause`, `/.cachefs/resume` |
+| Check the cache after remount, only on access | The first `open` of a file and the first `readdir` of a directory in a mount compare mtime, ctime, size and inode with backing; `-offline` turns it off |
 
-## Layout af cache-mappen
+## Layout of the cache directory
 
 ```
 CACHE/
-  data/              spejl af frontend-træet: mapper, sparse filer, symlinks, ...
-  meta/xxx/<ino>     meta-fil for data-indgangen med inode <ino> (hex; xxx = ino & 0xfff)
-  meta/xxx/<ino>.d   hardlink til datafilen (kun filer med cachede data)
-  links/<dev>-<ino>  indeks over hardlinks i backing (hex)
-  journal            ventende operationer (JSON-linjer)
-  journal.pos        sekvensnummer: denne og alle ældre operationer er udført
-  journal.done       operationer udført uden for rækkefølge (se *Parallel flush*)
-  blocksize          blokstørrelsen cachen er lavet med
-  paused             findes når flushing er sat på pause
+  data/              mirror of the frontend tree: directories, sparse files, symlinks, ...
+  meta/xxx/<ino>     meta file for the data entry with inode <ino> (hex; xxx = ino & 0xfff)
+  meta/xxx/<ino>.d   hard link to the data file (only files with cached data)
+  links/<dev>-<ino>  index of hard links in backing (hex)
+  journal            pending operations (JSON lines)
+  journal.pos        sequence number: this and all older operations are done
+  journal.done       operations done out of order (see *Parallel flush*)
+  blocksize          the block size the cache was created with
+  paused             exists when flushing is paused
 ```
 
-Ældre caches med 256 meta-mapper (`meta/xx`) flyttes automatisk til det nye
-layout med 4096 mapper ved mount.
+Older caches with 256 meta directories (`meta/xx`) are moved automatically to
+the new layout with 4096 directories at mount.
 
 ### cache/data
 
-Hver indgang i frontend findes som en rigtig indgang i `cache/data` med
-korrekt type, størrelse, mode, ejer (som root) og tider. Indgange hentet fra
-backing kaldes *pladsholdere*: almindelige filer oprettes som sparse filer med
-den rigtige størrelse, og indholdet hentes blokvis efter behov.
+Each entry in the frontend exists as a real entry in `cache/data` with the
+correct type, size, mode, owner (as root) and times. Entries fetched from
+backing are called *placeholders*: regular files are created as sparse files
+with the right size, and the contents are fetched block by block as needed.
 
-En mappe er *listet*, når alle dens indgange findes i cachen. Så er cachen
-autoritativ for den, og et navn der mangler betyder `ENOENT` uden at spørge
-backing. En ulistet mappe indeholder kun de navne, der er slået op; andre navne
-slås op i backing, og der oprettes en pladsholder. `readdir` lister mappen
-først. Ved listning laves op til 32 `lstat` mod backing ad gangen, fordi det er
-den langsomme del over et netværk; pladsholderne oprettes derefter i
-rækkefølge. Ændringer i en mappe (create, unlink, rename, ...) kræver at mappen
-er listet, så backing aldrig skal spørges om en mappe med ventende ændringer.
-`rmdir` og rename over en mappe kræver desuden, at målmappen er listet, så det
-kan afgøres, om den er tom.
+A directory is *listed* when all its entries exist in the cache. Then the cache
+is authoritative for it, and a missing name means `ENOENT` without asking
+backing. An unlisted directory contains only the names that have been looked
+up; other names are looked up in backing, and a placeholder is created.
+`readdir` lists the directory first. When listing, up to 32 `lstat` calls run
+against backing at a time, because that is the slow part over a network; the
+placeholders are then created in order. Changes in a directory (create,
+unlink, rename, ...) require the directory to be listed, so backing never has
+to be asked about a directory with pending changes. `rmdir` and rename over a
+directory also require the target directory to be listed, so it can be decided
+whether it is empty.
 
-### Meta-filer
+### Meta files
 
-Meta-filen er nøglet på inode-nummeret i `cache/data` og følger derfor filen
-gennem renames og deles af hardlinks. Header (256 bytes, little endian,
-version 2):
+The meta file is keyed on the inode number in `cache/data` and therefore
+follows the file through renames and is shared by hard links. Header (256
+bytes, little endian, version 2):
 
-| Offset | Felt |
+| Offset | Field |
 |---|---|
 | 0 | magic `CFSM` |
 | 4 | version |
-| 8 | blokstørrelse |
-| 12 | flag: listet mappe, st_blocks gyldig, override, har data, snapshot gyldig |
-| 16 | backing size: blokke i tilstand 00 kan hentes fra backing for bytes `[0, backingSize)`; resten er nuller |
-| 24 | sidste adgang (LRU efter genstart) |
-| 32 | generation (tilfældigt id for de cachede data) |
-| 40 | fødselstid (btime) for indgangen; sammen med inode-nummeret dens identitet |
-| 56 | st_blocks fra backing |
-| 64–80 | override: mode inkl. type, uid, gid, rdev (når cachen ikke kan bære dem) |
-| 88 | bino: navn i `links/` for en hardlink i backing |
-| 192 | antal navne på backing-hardlinken, der endnu ikke er i cachen |
-| 200–224 | snapshot af backing-filen/-mappen: mtime, ctime, størrelse, inode |
-| 232 | mount-id for snapshottet (tilfældigt id for det mount, det blev taget i) |
-| 256 | bitmap, 2 bit pr. blok |
+| 8 | block size |
+| 12 | flags: listed directory, st_blocks valid, override, has data, snapshot valid |
+| 16 | backing size: blocks in state 00 can be fetched from backing for bytes `[0, backingSize)`; the rest are zeros |
+| 24 | last access (LRU after restart) |
+| 32 | generation (random id for the cached data) |
+| 40 | birth time (btime) of the entry; together with the inode number its identity |
+| 56 | st_blocks from backing |
+| 64–80 | override: mode incl. type, uid, gid, rdev (when the cache cannot hold them) |
+| 88 | bino: name in `links/` for a hard link in backing |
+| 192 | number of names of the backing hard link not yet in the cache |
+| 200–224 | snapshot of the backing file/directory: mtime, ctime, size, inode |
+| 232 | mount id for the snapshot (random id for the mount it was taken in) |
+| 256 | bitmap, 2 bits per block |
 
-Bitmap: `00` ikke cachet, `01` cachet og ren, `11` dirty, `10` reserveret.
+Bitmap: `00` not cached, `01` cached and clean, `11` dirty, `10` reserved.
 
-Fødselstiden beskytter mod genbrug af inode-numre: en meta-fil med forkert
-btime ignoreres. Filer med cachede data har desuden `<ino>.d`, et hardlink til
-datafilen. Det lader flusher og eviction åbne filen uden at kende dens sti (og
-uden `open_by_handle_at`, som kræver root), og det holder inode-nummeret optaget
-så længe data er cachet. Det ekstra link trækkes fra i `st_nlink`.
+The birth time protects against reuse of inode numbers: a meta file with the
+wrong btime is ignored. Files with cached data also have `<ino>.d`, a hard link
+to the data file. It lets the flusher and eviction open the file without
+knowing its path (and without `open_by_handle_at`, which needs root), and it
+keeps the inode number taken as long as data is cached. The extra link is
+subtracted from `st_nlink`.
 
-Meta-headeren caches i hukommelsen (også "har ingen meta-fil"), så `stat` og
-opslag ikke læser filer. Ved start gennemløbes `meta/`: cachede blokke tælles,
-LRU-listen genopbygges ud fra sidste adgang, og `.d`-links til filer, der ikke
-har andre navne tilbage, fjernes sammen med deres meta-fil.
+The meta header is cached in memory (also "has no meta file"), so `stat` and
+lookups do not read files. At start, `meta/` is scanned: cached blocks are
+counted, the LRU list is rebuilt from the last access, and `.d` links to files
+that have no other names left are removed together with their meta file.
 
-## Læsning
+## Reading
 
-1. Find blokkene i det ønskede interval.
-2. Blokke i tilstand `00` under `backingSize` hentes fra backing i ét sammenhængende
-   kald, udvidet med `-read-ahead` blokke ved sekventiel læsning. Er
-   backing-filen kortere, fyldes resten med nuller.
-3. Data skrives i cachefilen, og bitmap sættes til `01` – kun for blokke, der
-   stadig er `00` (en samtidig skrivning vinder).
-4. Læs fra cachefilen. Blev blokke evicted imens, prøves igen.
+1. Find the blocks in the requested range.
+2. Blocks in state `00` below `backingSize` are fetched from backing in one
+   contiguous call, extended by `-read-ahead` blocks on sequential reads. If
+   the backing file is shorter, the rest is filled with zeros.
+3. The data is written to the cache file, and the bitmap is set to `01` – only
+   for blocks that are still `00` (a concurrent write wins).
+4. Read from the cache file. If blocks were evicted meanwhile, try again.
 
-Backing-stien findes ved at tage filens nuværende sti og rulle ventende renames
-i journalen baglæns. Derfor kan en fil i en omdøbt mappe læses, før omdøbningen
-er nået ud til backing. Backing-filen åbnes én gang pr. indlæst fil og
-genbruges; efter en upload lukkes den, så næste hentning åbner den igen (nogle
-netværksfilsystemer revaliderer kun deres cache ved `open`). Mister en åben fil
-sit sidste navn (unlink eller rename over den), åbnes backing-filen først, så
-blokke der ikke er cachet, stadig kan læses.
+The backing path is found by taking the file's current path and rolling
+pending renames in the journal backwards. So a file in a renamed directory can
+be read before the rename has reached backing. The backing file is opened once
+per loaded file and reused; after an upload it is closed, so the next fetch
+opens it again (some network file systems only revalidate their cache on
+`open`). If an open file loses its last name (unlink or rename over it), the
+backing file is opened first, so blocks that are not cached can still be read.
 
-Kernen må beholde filindhold mellem åbninger (`FOPEN_KEEP_CACHE`), undtagen
-når tjekket efter remount har smidt cachede data væk. Listings læses helt ved
-`opendir` og caches af kernen (`FOPEN_CACHE_DIR`).
+The kernel may keep file contents between opens (`FOPEN_KEEP_CACHE`), except
+when the check after remount has thrown cached data away. Listings are read in
+full at `opendir` and cached by the kernel (`FOPEN_CACHE_DIR`).
 
-### Baggrundslistning af mapperne over en åbnet fil
+### Background listing of the directories above an opened file
 
-Den, der åbner `foo/sub/sab/bar`, vil sandsynligvis snart se de andre
-indgange der. Derfor startes en listning (og tjek efter remount) af `/`, `foo`,
-`foo/sub` og `foo/sub/sab` i baggrunden, oppefra og ned, uden at `open` venter.
-Mapper, der allerede er listet og tjekket i dette mount, springes over, og højst
-4 sådanne listninger kører ad gangen.
+Whoever opens `foo/sub/sab/bar` will probably soon look at the other entries
+there. So a listing (and check after remount) of `/`, `foo`, `foo/sub` and
+`foo/sub/sab` is started in the background, top down, without `open` waiting.
+Directories that are already listed and checked in this mount are skipped, and
+at most 4 such listings run at a time.
 
-## Skrivning og write-behind
+## Writing and write-behind
 
-Skrivning går altid til cachefilen. Blokke der kun delvist overskrives, hentes
-først. Berørte blokke markeres `11`, og deres versionstæller tælles op. Har
-filen ikke allerede en ventende `data`-post, skrives en i journalen med filens
-nuværende sti, inode og generation. Stien findes via `/proc/self/fd` for
-cachefilen (ellers via FUSE-træet). Skrivning til et `O_APPEND`-håndtag går til
-cachens størrelse, ikke kernens offset, da kernens idé om størrelsen kan være
-forældet, hvis filen er ændret i backing før `open`.
+Writes always go to the cache file. Blocks that are only partly overwritten are
+fetched first. Affected blocks are marked `11`, and their version counter is
+incremented. If the file does not already have a pending `data` record, one is
+written to the journal with the file's current path, inode and generation. The
+path is found via `/proc/self/fd` for the cache file (otherwise via the FUSE
+tree). Writes to an `O_APPEND` handle go to the cache's size, not the kernel's
+offset, as the kernel's idea of the size may be stale if the file was changed
+in backing before `open`.
 
-`truncate` sænker `backingSize`, hvis filen bliver kortere end den, og
-meta-filen skrives og fsync'es med det samme, så et nedbrud aldrig kan få
-cachen til at hente forældede data ud over den nye størrelse. En delvis sidste
-blok bliver dirty (dens nul-hale findes ikke i backing endnu).
+`truncate` lowers `backingSize` if the file becomes shorter than it, and the
+meta file is written and fsynced right away, so a crash can never make the
+cache fetch stale data beyond the new size. A partial last block becomes dirty
+(its zero tail does not exist in backing yet).
 
-Navnerumsoperationer (mkdir, create/mknod, symlink, link, unlink, rmdir, rename,
-chmod, chown, utimes, setxattr, removexattr) udføres i `cache/data` og skrives
-i journalen under samme lås, så journalens rækkefølge er cachens rækkefølge.
+Namespace operations (mkdir, create/mknod, symlink, link, unlink, rmdir, rename,
+chmod, chown, utimes, setxattr, removexattr) are done in `cache/data` and
+written to the journal under the same lock, so the journal's order is the
+cache's order.
 
-### Komprimering af journalen
+### Journal compaction
 
-En rename (B → C) slås sammen med den post, der satte objektet på B, når ingen
-post imellem rører A, B eller C (eller noget over eller under dem), så ingen
-kan have set forskellen, og når ingen eksisterende indgang blev erstattet
-undervejs (B var et nyt navn ved `A → B`, C et nyt navn efter `create B`):
+A rename (B → C) is merged with the record that put the object at B, when no
+record in between touches A, B or C (or anything above or below them), so
+nobody can have seen the difference, and when no existing entry was replaced
+along the way (B was a new name at `A → B`, C a new name after `create B`):
 
-* `create B` + `B → C` bliver `create C`
-* `A → B` + `B → C` bliver `A → C`
-* `C → B` + `B → C` annullerer hinanden (den første bliver til `noop`, den
-  anden skrives ikke)
+* `create B` + `B → C` becomes `create C`
+* `A → B` + `B → C` becomes `A → C`
+* `C → B` + `B → C` cancel each other (the first becomes a `noop`, the second
+  is not written)
 
-Det sker ved tilføjelse (der søges højst 20000 poster tilbage) og igen, når
-journalen indlæses. En ændret post skrives som en ny linje med samme
-sekvensnummer; ved indlæsning vinder den sidste. Ved indlæsning skrives
-journalen om med kun de ventende poster. `status` viser antallet af sparede
-poster (`compacted_ops`).
+A file or directory that is created and removed again before it is flushed is
+never flushed: the records for it are dropped.
+
+This happens when appending (at most 20000 records back are searched) and again
+when the journal is loaded. A changed record is written as a new line with the
+same sequence number; on load the last one wins. On load the journal is
+rewritten with only the pending records. `status` shows the number of saved
+records (`compacted_ops`).
 
 ### Parallel flush
 
-Flusheren giver poster til op til `-flush-jobs` (standard 8) workers. Den
-vælger den ældste post blandt de første `jobs × 64` ventende, som
+The flusher hands records to up to `-flush-jobs` (default 8) workers. It picks
+the oldest record among the first `jobs × 64` pending ones that
 
-* er klar: ældre end `-flush-delay` og ikke på pause, eller omfattet af en
-  `sync`/`flush` (den første post, der ikke er klar, stopper søgningen),
-* ikke venter på et nyt forsøg efter en fejl,
-* ikke rører en sti, der er den samme som, ligger over eller under en sti i en
-  ældre post, der endnu ikke er udført,
-* ikke handler om samme inode som en ældre post, der ikke er udført (to
-  uploads af én fil må ikke overlappe, heller ikke under forskellige
-  hardlink-navne),
-* for navnerumsposter: ikke rører en sti, som en læser bruger lige nu (se
-  nedenfor).
+* is ready: older than `-flush-delay` and not paused, or covered by a
+  `sync`/`flush` (the first record that is not ready stops the search),
+* is not waiting for a retry after an error,
+* does not touch a path that is the same as, above or below a path in an older
+  record that is not done yet,
+* is not about the same inode as an older record that is not done (two uploads
+  of one file must not overlap, not even under different hard link names),
+* for namespace records: does not touch a path that a reader is using right
+  now (see below).
 
-Relaterede poster udføres altså i journalens rækkefølge, uafhængige samtidig.
-Over et netværk med høj latens er det det, der gør flush hurtig. Journalen
-poppes stadig i rækkefølge: en post fjernes fra hovedet, når alle ældre er
-udført, og `journal.pos` opdateres. En post, der udføres uden for rækkefølge,
-noteres i `journal.done`, så den ikke udføres igen efter en genstart, og
-stioversættelsen springer den over (den er allerede i backing). Når alt er
-udført, tømmes `journal` og `journal.done`.
+So related records run in journal order, independent ones concurrently. Over a
+high-latency network that is what makes flushing fast. The journal is still
+popped in order: a record is removed from the head when all older ones are
+done, and `journal.pos` is updated. A record done out of order is noted in
+`journal.done`, so it is not run again after a restart, and the path
+translation skips it (it is already in backing). When everything is done,
+`journal` and `journal.done` are emptied.
 
-En post med fejl i backing (f.eks. netværket er væk) prøves igen efter backoff
-(fælles for workerne: fordobles fra 1 s op til godt et minut, nulstilles ved
-succes). Fejlen logges og vises i `status`. Poster tåler at blive afspillet
-igen efter et nedbrud (EEXIST/ENOENT betyder "allerede gjort").
+A record that fails in backing (e.g. the network is gone) is retried after a
+backoff (shared by the workers: doubles from 1 s up to just over a minute,
+reset on success). The error is logged and shown in `status`. Records tolerate
+being replayed after a crash (EEXIST/ENOENT mean "already done").
 
-### Lås mellem læsere og flusher
+### Lock between readers and the flusher
 
-Læsere af backing – åbning af backing-filen til hentning af blokke, listning og
-opslag i mapper, tjek efter remount – oversætter stien og registrerer
-backing-stien som i brug, mens de arbejder. Flusheren starter ikke en
-navnerumspost på en relateret sti, mens en læser holder den, og en læser
-venter, mens flusheren udfører en navnerumspost på en relateret sti. Stier, der
-ikke har med hinanden at gøre, kører parallelt, og uploads blokerer ikke
-læsere. Når en post er udført, markeres den og dens stier frigives under samme
-lås, så oversættelsen aldrig halter efter backing.
+Readers of backing – opening the backing file to fetch blocks, listing and
+lookups in directories, the check after remount – translate the path and
+register the backing path as in use while they work. The flusher does not start
+a namespace record on a related path while a reader holds it, and a reader
+waits while the flusher runs a namespace record on a related path. Unrelated
+paths run in parallel, and uploads do not block readers. When a record is
+done, it is marked and its paths are released under the same lock, so the
+translation never lags behind backing.
 
 ### Upload
 
-En `data`-post uploader filens dirty blokke til stien, filen har på det
-tidspunkt i journalen:
+A `data` record uploads the file's dirty blocks to the path the file has at that
+point in the journal:
 
-1. Er filen slettet siden (eller har den mistet sit sidste navn, mens den var
-   åben, så en unlink følger i journalen), springes posten over
-   (`skipped_uploads`). Mangler backing-filen, logges det og springes over.
-2. Backing-filen åbnes, og dens inode sammenlignes med snapshottet. Er det en
-   anden fil end den, cachen blev hentet fra, logges det
-   (`backing_ino_changes`).
-3. Er filen større end `backingSize` (laveste størrelse siden sidste upload),
-   afkortes backing-filen først til `backingSize`: bytes ud over den er skåret
-   væk lokalt på et tidspunkt og må ikke blive stående. Backing-filens egen størrelse spørges der ikke om – netværksfilsystemer
-   kan svare forældet.
-4. Dirty blokke skrives i stigende rækkefølge i stykker på 64 KiB (så `status`
-   viser fremdrift, og nedlukning opdages), og *derefter* sættes størrelsen.
-   At forlænge filen først ville gøre append til overskrivning, som
-   krypterende filsystemer med blok-MAC (encfs) betjener med
-   read-modify-write pr. blok – meget langsomt over et netværk.
-5. Under `sync` fsync'es backing-filen. Tiderne sættes fra cachefilen, og et
-   nyt snapshot tages.
+1. If the file has been deleted since (or it lost its last name while open, so
+   an unlink follows in the journal), the record is skipped
+   (`skipped_uploads`). If the backing file is missing, that is logged and
+   skipped.
+2. The backing file is opened, and its inode is compared with the snapshot. If
+   it is a different file than the one the cache was fetched from, that is
+   logged (`backing_ino_changes`).
+3. If the file is larger than `backingSize` (the lowest size since the last
+   upload), the backing file is first truncated to `backingSize`: bytes beyond
+   it were cut away locally at some point and must not remain. The backing
+   file's own size is not asked for – network file systems can answer stale.
+4. Dirty blocks are written in increasing order in pieces of 64 KiB (so
+   `status` shows progress, and shutdown is noticed), and *then* the size is
+   set. Extending the file first would turn an append into an overwrite, which
+   encrypting file systems with a per-block MAC (encfs) serve with
+   read-modify-write per block – very slow over a network.
+5. During `sync` the backing file is fsynced. The times are set from the cache
+   file, and a new snapshot is taken.
 
-Blokke, der blev skrevet igen under upload, forbliver dirty
-(versionstæller pr. blok), og filen får en ny `data`-post.
+Blocks written again during an upload stay dirty (version counter per block),
+and the file gets a new `data` record.
 
-Mange filsystemer (NFS, sshfs og andre FUSE-filsystemer) afviser
-`renameat2`-flag med EINVAL. Cachen har allerede tjekket betingelserne, så
-`RENAME_NOREPLACE` bliver til en almindelig rename, og `RENAME_EXCHANGE` laves
-som tre renames via et midlertidigt navn. At flagene ikke virker, huskes, så
-det ikke koster et kald hver gang.
+Many file systems (NFS, sshfs and other FUSE file systems) reject `renameat2`
+flags with EINVAL. The cache has already checked the conditions, so
+`RENAME_NOREPLACE` becomes an ordinary rename, and `RENAME_EXCHANGE` is done as
+three renames via a temporary name. That the flags do not work is remembered,
+so it does not cost a call every time.
 
-### Færre kald mod backing
+### Fewer calls against backing
 
-Hvert kald er en rundtur over et netværk, så flusheren sparer, hvor den kan:
+Each call is a round trip over a network, so the flusher saves where it can:
 
-* `chown` af nye indgange springes over, når de allerede tilhører os.
-* `chmod` efter `mkdir` laves kun, når umask har fjernet bits (eller mappen fandtes).
-* Snapshots af objektet og dets mapper efter flusherens egne ændringer
-  udskydes og samles pr. inode, så en travl mappe kun `lstat`'es én gang pr.
-  omgang. De tages, når journalen er tom, mindst hvert 30. sekund, efter `sync`
-  og når flusheren stopper. Udskudte stier følger med ved renames. Findes
-  stien ikke længere, glemmes snapshottet (en hardlink kan leve videre under et
-  andet navn), så næste tjek kun sammenligner størrelse og mtime.
+* `chown` of new entries is skipped when they already belong to us.
+* `chmod` after `mkdir` is only done when umask has removed bits (or the
+  directory already existed).
+* Snapshots of the object and its directories after the flusher's own changes
+  are deferred and collected per inode, so a busy directory is only `lstat`ed
+  once per round. They are taken when the journal is empty, at least every 30
+  seconds, after `sync` and when the flusher stops. Deferred paths follow
+  renames. If the path no longer exists, the snapshot is forgotten (a hard link
+  can live on under another name), so the next check only compares size and
+  mtime.
 
-## Holdbarhed
+## Durability
 
-* `fsync` på en fil: data og meta-fil fsync'es, og journalen fsync'es. Data
-  er dermed sikre lokalt – ikke i backing. `fsync` på en mappe fsync'er
-  journalen.
-* Checkpoint hvert 2. sekund: meta-filer skrives, efter at de tilhørende data er
-  `fdatasync`'et, og journalen fsync'es. En meta-fil påstår derfor aldrig, at en
-  blok er cachet, hvis dens data kunne gå tabt.
-* Eviction og tjek efter remount skriver og fsync'er meta-filen (bits `00`),
-  *før* der punches hul.
-* `/.cachefs/sync` skriver alt til backing, fsync'er de uploadede filer og
-  kalder `syncfs` på backing.
+* `fsync` on a file: data and meta file are fsynced, and the journal is
+  fsynced. The data is then safe locally – not in backing. `fsync` on a
+  directory fsyncs the journal.
+* Checkpoint every 2 seconds: meta files are written after the corresponding
+  data has been `fdatasync`ed, and the journal is fsynced. So a meta file never
+  claims a block is cached if its data could be lost.
+* Eviction and the check after remount write and fsync the meta file (bits
+  `00`) *before* punching a hole.
+* `/.cachefs/sync` writes everything to backing, fsyncs the uploaded files and
+  calls `syncfs` on backing.
 
-### Nedlukning
+### Shutdown
 
-`fusermount -u`, Ctrl-C eller SIGTERM stopper baggrundsarbejdet: en upload i
-gang afbrydes mellem to stykker af 64 KiB og bliver liggende i journalen til
-næste mount. Et ekstra Ctrl-C afslutter med det samme. Hænger flusheren i et
-systemkald mod backing (netværk eller disk væk), ventes der højst 15 sekunder;
-operationen gøres om ved næste mount. Til sidst skrives og fsync'es alle
-meta-filer og journalen.
+`fusermount -u`, Ctrl-C or SIGTERM stops the background work: an upload in
+progress is interrupted between two 64 KiB pieces and stays in the journal
+until the next mount. A second Ctrl-C exits immediately. If the flusher hangs
+in a system call against backing (network or disk gone), it waits at most 15
+seconds; the operation is redone at the next mount. Finally all meta files and
+the journal are written and fsynced.
 
-## Tjek efter remount
+## Check after remount
 
-Mens filsystemet ikke er mountet, kan andre have ændret backing. Meta-filen for
-hver almindelig fil gemmer derfor et snapshot af backing-filen (mtime, ctime,
-størrelse, inode) og id'et på det mount, det blev taget i. Snapshottet tages,
-når pladsholderen oprettes, ved første hentning hvis der ikke er et, og efter
-upload. Efter vores egne operationer (rename, chmod, chown, utimes, xattrs),
-som ændrer backing-filens ctime, opdateres det også (udskudt, se ovenfor).
+While the file system is not mounted, others may have changed backing. The meta
+file for each regular file therefore stores a snapshot of the backing file
+(mtime, ctime, size, inode) and the id of the mount it was taken in. The
+snapshot is taken when the placeholder is created, at the first fetch if there
+is none, and after upload. After our own operations (rename, chmod, chown,
+utimes, xattrs), which change the backing file's ctime, it is updated too
+(deferred, see above).
 
-Første gang en fil åbnes i et mount, laves én `lstat` på backing-filen. Afviger
-den fra snapshottet, smides de rene cachede blokke væk: meta-filen fsync'es
-med bits `00`, der punches hul, og størrelse, tider og `st_blocks` tages fra
-backing. Kernens cache af filen invalideres. Loggen siger, hvilke felter der
-afviger (f.eks. `mtime ... -> ..., size 10 -> 12`). Filer med lokale
-ændringer, der ikke er skrevet ud (ventende `data`-post, upload i gang eller
-dirty blokke), røres ikke (lokale ændringer vinder); det tjekkes både før og
-efter `lstat`. Er afvigelsen vores egen ændring, hvis snapshot endnu ikke er
-taget, opdateres snapshottet i stedet. Åbning med `O_TRUNC` springer tjekket
-over, da det gamle indhold alligevel smides væk. En fil uden snapshot (ældre
-cache) sammenlignes på størrelse og mtime med cachekopien.
+The first time a file is opened in a mount, one `lstat` is done on the backing
+file. If it differs from the snapshot, the clean cached blocks are thrown away:
+the meta file is fsynced with bits `00`, a hole is punched, and size, times and
+`st_blocks` are taken from backing. The kernel's cache of the file is
+invalidated. The log says which fields differ (e.g. `mtime ... -> ..., size 10
+-> 12`). Files with local changes that are not written out (pending `data`
+record, upload in progress or dirty blocks) are not touched (local changes
+win); this is checked both before and after the `lstat`. If the difference is
+our own change whose snapshot has not been taken yet, the snapshot is updated
+instead. Opening with `O_TRUNC` skips the check, as the old contents are thrown
+away anyway. A file without a snapshot (older cache) is compared on size and
+mtime with the cached copy.
 
-Mapper får også et snapshot, når de listes. Det opdateres, når flusheren selv
-opretter, sletter eller omdøber noget i dem. Første `readdir` af en listet mappe
-i et mount (eller baggrundslistningen ved `open`) laver én `lstat` på
-backing-mappen. Afviger den, flettes mappen med backing. Navne der er kommet
-til i backing, får pladsholdere, medmindre en ventende lokal ændring sletter
-eller flytter dem. Navne der er forsvundet fra backing, fjernes fra cachen,
-medmindre de er oprettet eller flyttet hertil lokalt eller indeholder uskrevne
-ændringer. Kernens cachede listing og de fjernede navne invalideres. `stat` og
-opslag uden `readdir` tjekkes ikke, så det koster kun ét kald pr. mappe og fil,
-der faktisk bruges.
+Directories also get a snapshot when they are listed. It is updated when the
+flusher itself creates, deletes or renames something in them. The first
+`readdir` of a listed directory in a mount (or the background listing at
+`open`) does one `lstat` on the backing directory. If it differs, the directory
+is merged with backing. Names that have appeared in backing get placeholders,
+unless a pending local change deletes or moves them. Names that have
+disappeared from backing are removed from the cache, unless they were created
+or moved here locally or contain unwritten changes. The kernel's cached listing
+and the removed names are invalidated. `stat` and lookups without `readdir` are
+not checked, so it only costs one call per directory and file that is actually
+used.
 
-Nogle backings nummererer inoder forfra ved hvert mount (sshfs uden
-`-o use_ino`, og encfs ovenpå). Inode-numre sammenlignes derfor kun inden for
-ét mount. På tværs af mounts afgør størrelse, mtime og ctime (ctime kan ikke
-sættes tilbage). En uændret fil eller mappe får ved tjekket et nyt snapshot med
-dette mounts inode-nummer, som flusherens inode-tjek så bruger. (En tidligere
-version prøvede at opdage omnummereringen med en `backing-probe`-fil, men sshfs
-gav den samme nummer igen. Filen slettes nu ved start.)
+Some backings renumber inodes at every mount (sshfs without `-o use_ino`, and
+encfs on top of it). Inode numbers are therefore only compared within one
+mount. Across mounts, size, mtime and ctime decide (ctime cannot be set back).
+An unchanged file or directory gets a new snapshot with this mount's inode
+number at the check, which the flusher's inode check then uses. (An earlier
+version tried to detect the renumbering with a `backing-probe` file, but sshfs
+gave it the same number again. The file is now deleted at start.)
 
-Backings med 1-sekunds tidsstempler (sshfs) kan ikke se en ændring, der sker i
-samme sekund, som cachen sidst så filen eller mappen, hvis størrelsen er den
-samme.
+Backings with 1-second timestamps (sshfs) cannot see a change made in the same
+second as the cache last saw the file or directory, if the size is the same.
 
-`-offline` slår tjekket fra, så cachen bruges uden at spørge backing.
+`-offline` turns the check off, so the cache is used without asking backing.
 
 ## Eviction
 
-Cachen holdes under `-cache-size` (standard: halvdelen af den frie plads i
-CACHE ved start plus det allerede cachede). Hvert halve sekund tjekkes det;
-er grænsen overskredet, fjernes data, til cachen er nede på 90 %. LRU over
-extents (16 blokke). Rene blokke fjernes med `FALLOC_FL_PUNCH_HOLE`, men kun
-blokke, der helt ligger under `backingSize` og derfor kan hentes igen; dirty
-blokke røres aldrig.
+The cache is kept below `-cache-size` (default: half the free space in CACHE
+at start plus what is already cached). It is checked every half second; if the
+limit is exceeded, data is removed until the cache is down to 90 %. LRU over
+extents (16 blocks). Clean blocks are removed with `FALLOC_FL_PUNCH_HOLE`, but
+only blocks that lie entirely below `backingSize` and can therefore be fetched
+again; dirty blocks are never touched.
 
-## Kontrolmappen `/.cachefs`
+## The control directory `/.cachefs`
 
-Skjult i listings (navnet kan ændres med `-ctl-name`). Læs filerne med `cat`:
+Hidden in listings (the name can be changed with `-ctl-name`). Read the files
+with `cat`:
 
-| Fil | Virkning |
+| File | Effect |
 |---|---|
-| `sync` | Blokerer til alt er skrevet til backing; virker også under pause. Svarer `ok` og tiden |
-| `flush` | Starter skrivning af alt der er journaliseret indtil nu, i baggrunden; returnerer straks |
-| `pause` | Sætter skrivning til backing på pause (bevares over umount/mount) |
-| `resume` | Genoptager |
-| `status` | Version, pause, flushing, ventende operationer og filer, alder, dirty/cachede/hentede/uploadede bytes, evictede blokke, fejl, igangværende operation med varighed og upload-fremdrift, udførte/kørende/komprimerede operationer, oversprungne uploads, inode-ændringer i backing, operationer pr. sekund |
-| `version` | Version af den kørende cachefs |
-| `stacks` | Goroutine-dump (til fejlrapporter) |
+| `sync` | Blocks until everything is written to backing; also works while paused. Answers `ok` and the time |
+| `flush` | Starts writing everything journalled so far, in the background; returns at once |
+| `pause` | Pauses writing to backing (kept across unmount/mount) |
+| `resume` | Resumes |
+| `status` | Version, pause, flushing, pending operations and files, age, dirty/cached/fetched/uploaded bytes, evicted blocks, errors, operation in progress with duration and upload progress, done/running/compacted operations, skipped uploads, inode changes in backing, operations per second |
+| `version` | Version of the running cachefs |
+| `stacks` | Goroutine dump (for bug reports) |
 
-Indholdet laves ved `open` og læses med direct I/O. Nogle kerner og værktøjer
-stoler alligevel på størrelsen, så `status`, `version` og `stacks` viser deres
-rigtige størrelse; handlingsfilerne viser 0, så `stat` ikke udløser dem.
+The contents are made at `open` and read with direct I/O. Some kernels and
+tools still trust the size, so `status`, `version` and `stacks` show their real
+size; the action files show 0, so `stat` does not trigger them.
 
-Pause gælder kun skrivning. Læsning af ikke-cachede blokke henter stadig fra
-backing.
+Pause only applies to writing. Reading blocks that are not cached still fetches
+from backing.
 
-## Logning og version
+## Logging and version
 
-Loglinjer har ISO 8601-tidsstempler. Under flush logges fremgangen hvert 30.
-sekund (operationer, uploadede MB, antal tilbage). Er der ingen fremgang, og
-har en operation kørt i over 30 sekunder, logges den længst kørende med en
-advarsel om, at backing er langsom eller hænger. Kører ingen operation, mens
-der venter nogle, og holder læsere stier i backing, logges hvilke. SIGUSR1
-skriver et goroutine-dump i loggen.
+Log lines have ISO 8601 timestamps. During a flush, progress is logged every 30
+seconds (operations, uploaded MB, number left). If there is no progress and an
+operation has run for more than 30 seconds, the longest-running one is logged
+with a warning that backing is slow or hanging. If no operation is running
+while some are waiting, and readers hold paths in backing, those are logged.
+SIGUSR1 writes a goroutine dump to the log.
 
-Versionen er tallet i `VERSION` (YYYYMMDD for dagen, eller næste ledige tal),
-som `make bump` sætter, og som Makefile bygger ind i binæren. Uden det bruges
-git-revisionen. Den vises af `cachefs -version`, i `/.cachefs/version`, i
-`status` og i loggen ved mount.
+The version is the number in `VERSION` (YYYYMMDD of the day, or the next free
+number), which `make bump` sets and the Makefile builds into the binary.
+Without it the git revision is used. It is shown by `cachefs -version`, in
+`/.cachefs/version`, in `status` and in the log at mount.
 
-## Kørsel uden root
+## Running without root
 
-* Cachefiler har altid mindst `u+rw` (mapper `u+rwx`), så dæmonen selv kan
-  skrive. Den rigtige mode og ejer gemmes i meta-headeren (override) og vises i
-  `stat`; kernen håndhæver dem via `default_permissions`.
-* Fifos, sockets og devices, som ikke kan oprettes, repræsenteres af en tom fil
-  med den rigtige type i override.
-* `chown`, `mknod` og `setxattr` mod backing, der fejler med EPERM (eller
-  ENOTSUP for xattrs), logges og springes over.
+* Cache files always have at least `u+rw` (directories `u+rwx`), so the daemon
+  itself can write. The real mode and owner are stored in the meta header
+  (override) and shown in `stat`; the kernel enforces them via
+  `default_permissions`.
+* Fifos, sockets and devices that cannot be created are represented by an
+  empty file with the right type in the override.
+* `chown`, `mknod` and `setxattr` against backing that fail with EPERM (or
+  ENOTSUP for xattrs) are logged and skipped.
 
-## Krav til filsystemerne
+## Requirements on the file systems
 
-**Backing:** almindelig POSIX. Hardlinks, xattrs, `chown`, `mknod` og
-`RENAME_EXCHANGE` bruges kun hvis de findes; ellers får frontend samme
-begrænsning. Stabile inode-numre er ikke et krav (se *Tjek efter remount*).
+**Backing:** ordinary POSIX. Hard links, xattrs, `chown`, `mknod` and
+`RENAME_EXCHANGE` are only used if they exist; otherwise the frontend gets the
+same limitation. Stable inode numbers are not required (see *Check after
+remount*).
 
-**Cache:** hardlinks (til `<ino>.d`). Ønskeligt: sparse filer, hole-punch og
-btime (`statx`). cachefs bruger `/proc/self/fd` til at finde en åben fils
-nuværende sti og til at lave `<ino>.d`, så det kræver Linux.
+**Cache:** hard links (for `<ino>.d`). Desirable: sparse files, hole punching
+and btime (`statx`). cachefs uses `/proc/self/fd` to find an open file's
+current path and to make `<ino>.d`, so it requires Linux.
 
-## Testet
+## Tested
 
-Testsuiten (`go test ./internal/cfs/`) monterer rigtige FUSE-filsystemer og
-sammenligner bl.a. tusindvis af tilfældige operationer (skriv, læs, truncate,
-create, unlink, mkdir, rename af filer og mapper, rename over eksisterende
-filer, rmdir, hardlinks, append, sync, genmount, eviction) med en almindelig
-referencemappe – både frontend og backing efter sync. Andre tests dækker bl.a.
-mange indlejrede renames under pause (komprimering, med og uden genstart),
-tjek af filer og mapper efter remount, append efter ændring i backing, at en
-slettet åben fil ikke uploades, at en udskiftet backing-fil opdages ved upload,
-og baggrundslistning af mapperne over en åbnet fil. `make test-long` kører de
-tilfældige tests med 40 seeds.
+The test suite (`go test ./internal/cfs/`) mounts real FUSE file systems and
+compares, among other things, thousands of random operations (write, read,
+truncate, create, unlink, mkdir, rename of files and directories, rename over
+existing files, rmdir, hard links, append, sync, remount, eviction) with an
+ordinary reference directory – both frontend and backing after sync. Other
+tests cover, among other things, many nested renames while paused (compaction,
+with and without restart), checking files and directories after remount,
+append after a change in backing, that a deleted open file is not uploaded,
+that a replaced backing file is detected at upload, and background listing of
+the directories above an opened file. `make test-long` runs the random tests
+with 40 seeds.
 
-| Backing | Root | Ikke-root |
+| Backing | Root | Non-root |
 |---|---|---|
-| ext4 | grøn (40 tilfældige seeds) | grøn |
-| sshfs | grøn uden hardlinks (se nedenfor) | – |
-| ext4, 40 × 400 tilfældige operationer | grøn | – |
-| cachefs oven på cachefs | grøn | – |
-| NFS | ikke testet: containerens kerne har ingen NFS-klient | – |
+| ext4 | green (40 random seeds) | green |
+| sshfs | green without hard links (see below) | – |
+| ext4, 40 × 400 random operations | green | – |
+| cachefs on top of cachefs | green | – |
+| NFS | not tested: the container's kernel has no NFS client | – |
 
-`CFS_TEST_BACKING=/sti` placerer backing på et andet filsystem.
+`CFS_TEST_BACKING=/path` puts backing on another file system.
 
-## Kendte begrænsninger og næste skridt
+## Known limitations and next steps
 
-* **sshfs og hardlinks:** sshfs viser hvert navn som sin egen inode med egen
-  sidecache. Data skrevet via ét navn kan ses forældet via et andet. Backing ender
-  korrekt, men hardlinks bør undgås på sshfs.
-* **Backing med ustabile inode-numre** (sshfs): her sammenlignes inode ikke ved
-  tjekket efter remount, så en fil, der er udskiftet med en med samme
-  størrelse, mtime og ctime, opdages ikke.
-* **Første ændring i en stor, ulistet mappe** lister hele mappen fra backing.
-* **Komprimering** slår kun renames sammen; f.eks. create efterfulgt af unlink
-  afspilles stadig mod backing.
-* **Metadata evictes ikke** – kun fildata. Pladsholdere for meget store træer
-  bliver liggende.
-* **Uden hole-punch** kan eviction ikke frigive plads (logges). Fallback, der
-  smider hele filer ud, mangler.
-* **Navnerumsoperationer** er holdbare efter journalens fsync (ved `fsync` og
-  hvert 2. sekund), ligesom POSIX ikke lover mere uden fsync af mappen.
-* **Passthrough** (kernen læser direkte fra cachefilen) er ikke lavet. Det kræver
-  CAP_SYS_ADMIN og kan kun bruges til læsning af fuldt cachede filer.
-* **FUSE writeback-cache** er ikke slået til (go-fuse udstiller det ikke).
+* **sshfs and hard links:** sshfs shows each name as its own inode with its own
+  page cache. Data written via one name can look stale via another. Backing
+  ends up correct, but hard links should be avoided on sshfs.
+* **Backing with unstable inode numbers** (sshfs): here the inode is not
+  compared in the check after remount, so a file replaced by one with the same
+  size, mtime and ctime is not detected.
+* **The first change in a large, unlisted directory** lists the whole directory
+  from backing.
+* **Compaction** only merges renames and drops entries created and removed
+  before flush; other sequences are still replayed against backing.
+* **Metadata is not evicted** – only file data. Placeholders for very large
+  trees stay.
+* **Without hole punching** eviction cannot free space (logged). A fallback
+  that throws out whole files is missing.
+* **Namespace operations** are durable after the journal's fsync (at `fsync`
+  and every 2 seconds), just as POSIX promises no more without fsync of the
+  directory.
+* **Passthrough** (the kernel reads directly from the cache file) is not done.
+  It requires CAP_SYS_ADMIN and can only be used for reading fully cached
+  files.
+* **FUSE writeback cache** is not enabled (go-fuse does not expose it).

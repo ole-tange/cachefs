@@ -6,96 +6,98 @@ SPDX-License-Identifier: GPL-3.0-or-later
 
 # cachefs
 
-Et FUSE-filsystem der cacher en langsom mappe (NFS, sshfs, USB-disk, ...) i en
-hurtig lokal mappe. Det henter kun de blokke der læses, skriver tilbage i
-baggrunden (write-behind), og kan sættes på pause, f.eks. på en dyr forbindelse.
+A FUSE file system that caches a slow directory (NFS, sshfs, USB disk, ...) in a
+fast local directory. It fetches only the blocks that are read, writes changes
+back in the background (write-behind), and can be paused, e.g. on an expensive
+connection.
 
-Se [DESIGN.md](DESIGN.md) for hvordan det virker.
+See [DESIGN.md](DESIGN.md) for how it works.
 
-## Byg
+## Build
 
 ```
-make            # bygger ./cachefs
-make test       # kører testsuiten (kræver FUSE)
+make            # builds ./cachefs
+make test       # runs the test suite (needs FUSE)
 sudo make install
 ```
 
-Kræver Linux med FUSE (`/dev/fuse`, og `fusermount3` når det ikke køres som root).
+Requires Linux with FUSE (`/dev/fuse`, and `fusermount3` when not run as root).
 
-## Brug
+## Usage
 
 ```
-cachefs [flag] BACKING CACHE MOUNTPOINT
+cachefs [flags] BACKING CACHE MOUNTPOINT
 ```
 
-| Flag | Standard | Betydning |
+| Flag | Default | Meaning |
 |---|---|---|
-| `-block-size` | `1M` | blokstørrelse (kan ikke ændres for en eksisterende cache) |
-| `-cache-size` | `0` | max cachede data; 0 = 50 % af fri plads i CACHE |
-| `-read-ahead` | `2` | ekstra blokke ved sekventiel læsning |
-| `-flush-delay` | `5s` | hvor længe ændringer venter, før de skrives til BACKING |
-| `-flush-jobs` | `8` | hvor mange uafhængige operationer der skrives til BACKING samtidig |
-| `-debug-slow-flush` | `false` | debug: sov 1/30 s før hver operation, så flusheren halter bagud |
-| `-paused` / `-resume` | | start med pause / fjern en gemt pause |
-| `-offline` | `false` | tjek ikke cachede filer mod BACKING efter mount |
-| `-ttl` | `1h` | kernens cachetid for navne og attributter |
-| `-allow-other` | `false` | lad andre brugere tilgå mountet |
-| `-copy-xattrs` | `true` | kopier xattrs fra BACKING |
-| `-ctl-name` | `.cachefs` | navn på kontrolmappen |
+| `-block-size` | `1M` | block size (cannot be changed for an existing cache) |
+| `-cache-size` | `0` | max cached data; 0 = 50 % of the free space in CACHE |
+| `-read-ahead` | `2` | extra blocks on sequential reads |
+| `-flush-delay` | `5s` | how long changes wait before they are written to BACKING |
+| `-flush-jobs` | `8` | how many independent operations are written to BACKING at a time |
+| `-debug-slow-flush` | `false` | debug: sleep 1/30 s before each operation, so the flusher lags behind |
+| `-paused` / `-resume` | | start paused / clear a saved pause |
+| `-offline` | `false` | do not check cached files against BACKING after mount |
+| `-ttl` | `1h` | the kernel's cache time for names and attributes |
+| `-allow-other` | `false` | let other users access the mount |
+| `-copy-xattrs` | `true` | copy xattrs from BACKING |
+| `-ctl-name` | `.cachefs` | name of the control directory |
 
-Stop med `fusermount3 -u MOUNTPOINT` (eller Ctrl-C). Uskrevne ændringer bliver
-liggende i CACHE og skrives ud ved næste mount.
+Stop with `fusermount3 -u MOUNTPOINT` (or Ctrl-C). Unwritten changes stay in
+CACHE and are written out at the next mount.
 
-## Kontrol
+## Control
 
 ```
 cat MOUNTPOINT/.cachefs/status   # status
-cat MOUNTPOINT/.cachefs/sync     # skriv alt til BACKING og vent
-cat MOUNTPOINT/.cachefs/flush    # skriv alt i baggrunden
-cat MOUNTPOINT/.cachefs/pause    # stop skrivning til BACKING
-cat MOUNTPOINT/.cachefs/resume   # genoptag
-cat MOUNTPOINT/.cachefs/version  # version af den kørende cachefs
-cachefs -version                 # version af binæren (YYYYMMDD)
-make bump                        # næste versionsnummer i VERSION (YYYYMMDD, ellers +1)
-cat MOUNTPOINT/.cachefs/stacks   # goroutine-dump, hvis flush hænger (til fejlrapporter)
-kill -USR1 PID                   # samme dump i loggen, uden at stoppe cachefs
+cat MOUNTPOINT/.cachefs/sync     # write everything to BACKING and wait
+cat MOUNTPOINT/.cachefs/flush    # write everything in the background
+cat MOUNTPOINT/.cachefs/pause    # stop writing to BACKING
+cat MOUNTPOINT/.cachefs/resume   # resume
+cat MOUNTPOINT/.cachefs/version  # version of the running cachefs
+cachefs -version                 # version of the binary (YYYYMMDD)
+make bump                        # next version number in VERSION (YYYYMMDD, else +1)
+make reuse                       # add missing REUSE license headers and lint
+cat MOUNTPOINT/.cachefs/stacks   # goroutine dump if flush hangs (for bug reports)
+kill -USR1 PID                   # same dump in the log, without stopping cachefs
 scripts/cachefs-ino CACHE INO -m MOUNTPOINT -b BACKING
-                                 # eller: scripts/cachefs-ino CACHE/meta/xxx/INO
-                                 # fil bag et inode-nummer fra loggen
-                                 # (decimal, 0xhex, hex som i meta/, eller meta-sti)
+                                 # or: scripts/cachefs-ino CACHE/meta/xxx/INO
+                                 # file behind an inode number from the log
+                                 # (decimal, 0xhex, hex as in meta/, or meta path)
 ```
 
-Under flush logges fremgangen hvert 30. sekund. Hænger en enkelt operation mod
-backing i over 30 sekunder, logges det også. `fusermount -u` eller Ctrl-C
-afbryder en igangværende upload, og den fortsætter ved næste mount. Et
-ekstra Ctrl-C afslutter med det samme. Journalen er crash-sikker.
+During a flush, progress is logged every 30 seconds. If a single operation
+against backing hangs for more than 30 seconds, that is logged too.
+`fusermount -u` or Ctrl-C interrupts an upload in progress, and it continues at
+the next mount. A second Ctrl-C exits immediately. The journal is crash safe.
 
 ## Test
 
 ```
-sudo make test                                     # backing på samme fs
+sudo make test                                     # backing on the same fs
 sudo CFS_TEST_BACKING=/mnt/sshfs go test ./internal/cfs/
 CFS_TEST_SEEDS=40 sudo go test -run TestRandomOps ./internal/cfs/
 ```
 
-Stresstest af flusheren (kræver desuden GNU parallel og shuf). Den er en
-del af `make test` (`go test ./test/`, ca. 25 sekunder, springes over med
-`-short` eller hvis værktøjerne mangler) og kan også køres alene:
+Stress test of the flusher (also needs GNU parallel and shuf). It is part of
+`make test` (`go test ./test/`, about 25 seconds, skipped with `-short` or if
+the tools are missing) and can also be run on its own:
 
 ```
-sudo make test-stress                              # kun stresstesten
-test/stress-race.sh                                # ca. 15 sekunder
+sudo make test-stress                              # only the stress test
+test/stress-race.sh                                # about 15 seconds
 FLUSH_JOBS=32 BLOCK_SIZE=4K PLAIN_RENAME=1 RESTART_EVERY=3 test/stress-race.sh
 ```
 
-Scriptet bygger cachefs, monterer med `-debug-slow-flush` og kører i flere
-runder mange `mv` af mapper og `>>` til filer parallelt, flere kopier ad
-gangen. Efter `.cachefs/sync` skal mountet og BACKING være ens (navne, typer,
-rettigheder, størrelser, indhold og mtime), også efter umount og nyt mount, og
-ingen tilføjede linjer må mangle. Indstillingerne (`ROUNDS`, `COPIES`,
-`FLUSH_JOBS`, ...) står øverst i scriptet. Ved forskelle vises de, exit-status
-er 1, og arbejdsmappen med log bevares.
+The script builds cachefs, mounts with `-debug-slow-flush` and runs many `mv`
+of directories and `>>` to files in parallel over several rounds, several
+copies at a time. After `.cachefs/sync` the mount and BACKING must be the same
+(names, types, permissions, sizes, contents and mtime), also after unmount and
+a new mount, and no appended lines may be missing. The settings (`ROUNDS`,
+`COPIES`, `FLUSH_JOBS`, ...) are at the top of the script. On differences they
+are shown, the exit status is 1, and the work directory with the log is kept.
 
-## Licens
+## License
 
-GPL-3.0-or-later; se `LICENSES/GPL-3.0-or-later.txt`.
+GPL-3.0-or-later; see `LICENSES/GPL-3.0-or-later.txt`.
