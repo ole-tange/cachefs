@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-module github.com/prosole/cachefs
+module tange.dk/ole/cachefs
 
 go 1.26.0
 
