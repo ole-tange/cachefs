@@ -40,9 +40,10 @@ fmt:
 
 install: build
 	install -D -m 0755 cachefs $(DESTDIR)$(BINDIR)/cachefs
+	install -D -m 0755 scripts/cachefs-ino $(DESTDIR)$(BINDIR)/cachefs-ino
 
 uninstall:
-	rm -f $(DESTDIR)$(BINDIR)/cachefs
+	rm -f $(DESTDIR)$(BINDIR)/cachefs $(DESTDIR)$(BINDIR)/cachefs-ino
 
 clean:
 	rm -f cachefs

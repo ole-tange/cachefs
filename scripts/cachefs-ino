@@ -1,0 +1,63 @@
+#!/bin/bash
+# cachefs-ino - find the file behind an inode number from the cachefs log
+#
+#   cachefs-ino CACHE INO... [-m MOUNT] [-b BACKING]
+#
+# INO may be decimal (1338291), hex with 0x (0x146bb3), hex as in meta
+# file names (146bb3, 162e1a6.d), or a meta path (meta/1a6/162e1a6).
+# A number with only digits is tried as decimal first, then as hex.
+# Prints the path relative to the mount and, with -m/-b, the full path
+# in the mount and in backing. The backing path is the same relative
+# path; it can differ while renames of a parent are still queued.
+
+usage() { sed -n '2,12s/^# \{0,1\}//p' "$0"; exit 2; }
+
+cache= mnt= back= inos=()
+while [ $# -gt 0 ]; do
+	case "$1" in
+	-m) mnt=${2%/}; shift 2 ;;
+	-b) back=${2%/}; shift 2 ;;
+	-h|--help) usage ;;
+	*) if [ -z "$cache" ]; then cache=${1%/}; else inos+=("$1"); fi; shift ;;
+	esac
+done
+[ -n "$cache" ] && [ ${#inos[@]} -gt 0 ] || usage
+data=$cache/data
+[ -d "$data" ] || { echo "cachefs-ino: $data: not a cachefs cache dir" >&2; exit 2; }
+
+# show N: print the files in cache/data with inode N; fail if none.
+show() {
+	local found=1 f rel
+	while IFS= read -r -d '' f; do
+		found=0
+		rel=${f#"$data"}
+		rel=${rel#/}
+		printf '%s\t%s\n' "$1" "${rel:-.}"
+		[ -n "$mnt" ] && printf '  mount:   %s/%s\n' "$mnt" "$rel"
+		[ -n "$back" ] && printf '  backing: %s/%s\n' "$back" "$rel"
+	done < <(find "$data" -xdev -inum "$1" -print0 2>/dev/null)
+	return $found
+}
+
+rc=0
+for arg in "${inos[@]}"; do
+	a=${arg##*/}   # meta/1a6/162e1a6 -> 162e1a6
+	a=${a%.d}      # 162e1a6.d -> 162e1a6
+	a=${a,,}
+	case "$a" in
+	0x*[!0-9a-f]* | 0x) echo "$arg: not an inode number" >&2; rc=1; continue ;;
+	0x*) cands=($((16#${a#0x}))) ;;
+	*[!0-9a-f]* | '') echo "$arg: not an inode number" >&2; rc=1; continue ;;
+	*[a-f]*) cands=($((16#$a))) ;;
+	*) cands=($((10#$a)) $((16#$a))) ;;
+	esac
+	ok=1
+	for n in "${cands[@]}"; do
+		if show "$n"; then ok=0; break; fi
+	done
+	if [ $ok != 0 ]; then
+		echo "$arg: no file with inode ${cands[*]} in $data (deleted?)" >&2
+		rc=1
+	fi
+done
+exit $rc

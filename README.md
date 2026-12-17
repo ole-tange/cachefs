@@ -53,6 +53,9 @@ cachefs -version                 # version af binæren (YYYYMMDD)
 make bump                        # næste versionsnummer i VERSION (YYYYMMDD, ellers +1)
 cat MOUNTPOINT/.cachefs/stacks   # goroutine-dump, hvis flush hænger (til fejlrapporter)
 kill -USR1 PID                   # samme dump i loggen, uden at stoppe cachefs
+scripts/cachefs-ino CACHE INO -m MOUNTPOINT -b BACKING
+                                 # fil bag et inode-nummer fra loggen
+                                 # (decimal, 0xhex, hex som i meta/, eller meta-sti)
 ```
 
 Under flush logges fremgangen hvert 30. sekund. Hænger en enkelt operation mod
