@@ -38,7 +38,6 @@ CACHE/
   journal.pos        sekvensnummer: denne og alle ældre operationer er udført
   journal.done       operationer udført uden for rækkefølge (se *Parallel flush*)
   blocksize          blokstørrelsen cachen er lavet med
-  backing-probe      inode og navn på én indgang i backing (se *Tjek efter remount*)
   paused             findes når flushing er sat på pause
 ```
 
@@ -306,12 +305,13 @@ medmindre de er oprettet eller flyttet hertil lokalt eller indeholder uskrevne
 opslag uden `readdir` tjekkes ikke, så det koster kun ét kald pr. mappe og fil,
 der faktisk bruges.
 
-Nogle backings nummererer inoder forfra ved hvert mount (sshfs). Ved start
-sammenlignes derfor inode-nummeret på én indgang i backing-roden med det, der
-blev gemt i `backing-probe` ved sidste mount. Har det ændret sig, logges det, og
-inode-numre sammenlignes ikke ved tjekket (kun mtime, ctime og størrelse), og
-flusherens inode-tjek bruger kun snapshots fra det aktuelle mount. Det
-forhindrer også, at et remount af sshfs ugyldiggør hele cachen.
+Nogle backings nummererer inoder forfra ved hvert mount (sshfs uden
+`-o use_ino`, og encfs ovenpå). Inode-numre sammenlignes derfor kun inden for
+ét mount. På tværs af mounts afgør størrelse, mtime og ctime (ctime kan ikke
+sættes tilbage). En uændret fil eller mappe får ved tjekket et nyt snapshot med
+dette mounts inode-nummer, som flusherens inode-tjek så bruger. (En tidligere
+version prøvede at opdage omnummereringen med en `backing-probe`-fil, men sshfs
+gav den samme nummer igen. Filen slettes nu ved start.)
 
 Backings med 1-sekunds tidsstempler (sshfs) kan ikke se en ændring, der sker i
 samme sekund, som cachen sidst så filen eller mappen, hvis størrelsen er den
