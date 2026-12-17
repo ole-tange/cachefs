@@ -88,8 +88,8 @@ func (fs *FS) validate(st *fileState, rel string) bool {
 	var changed bool
 	var why string
 	if h.flags&fSnap != 0 {
-		changed = !h.snapMatches(&b, fs.inoStable)
-		why = snapDiff(&h, &b, fs.inoStable)
+		changed = !h.snapMatches(&b, h.snapMount == fs.mountID)
+		why = snapDiff(&h, &b, h.snapMount == fs.mountID)
 	} else {
 		// Older cache entry without a snapshot: compare with the
 		// cache copy, which got size and mtime from backing.
@@ -98,6 +98,11 @@ func (fs *FS) validate(st *fileState, rel string) bool {
 			fmtNs(unix.TimespecToNsec(cst.Mtim)), fmtNs(unix.TimespecToNsec(b.Mtim)))
 	}
 	if !changed {
+		if h.flags&fSnap != 0 && h.snapMount != fs.mountID {
+			// Take the inode number of this mount, for the check on
+			// upload.
+			fs.refreshSnap(st.ino, &b, brel)
+		}
 		return false
 	}
 	fs.log.Printf("%q changed in backing since it was cached (%s): dropping cached data", rel, why)
@@ -184,7 +189,10 @@ func (fs *FS) validateDir(n *Node, ino uint64, rel string) syscall.Errno {
 		if !ok {
 			return 0 // created here
 		}
-		if err == nil && h.snapMatches(&b, fs.inoStable) {
+		if err == nil && h.snapMatches(&b, h.snapMount == fs.mountID) {
+			if h.snapMount != fs.mountID {
+				fs.refreshSnap(cst.Ino, &b, brel)
+			}
 			return 0
 		}
 	}

@@ -105,6 +105,11 @@ func (h *metaHdr) setSnap(b *unix.Stat_t, mount uint64) {
 }
 
 // snapMatches tells whether the backing file is unchanged since setSnap.
+// The inode number is only worth comparing within one mount of the
+// backing: sshfs (without -o use_ino), encfs on top of it and other
+// network file systems number inodes anew at each mount. Across mounts
+// size, mtime and ctime decide; ctime cannot be set back, so a replaced
+// file still shows.
 func (h *metaHdr) snapMatches(b *unix.Stat_t, cmpIno bool) bool {
 	return h.snapMtime == unix.TimespecToNsec(b.Mtim) && h.snapCtime == unix.TimespecToNsec(b.Ctim) &&
 		h.snapSize == b.Size && (!cmpIno || h.snapIno == b.Ino)

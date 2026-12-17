@@ -336,8 +336,10 @@ func (fs *FS) dropSnap(ino uint64) {
 // object we saw before: something else replaced it in between (or the
 // backing file system does not keep inode numbers stable).
 func (fs *FS) checkBackingIno(h *metaHdr, b *unix.Stat_t, p string) {
-	if !fs.inoStable && h.snapMount != fs.mountID {
-		return // inode number from an earlier mount of an unstable backing
+	if h.snapMount != fs.mountID {
+		// From an earlier mount: many backings (sshfs, encfs on it)
+		// number inodes anew at each mount.
+		return
 	}
 	if h.flags&fSnap != 0 && h.snapIno != 0 && h.snapIno != b.Ino {
 		fs.inoChanges.Add(1)

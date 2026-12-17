@@ -1060,3 +1060,35 @@ func TestListingWithConcurrentLookups(t *testing.T) {
 		t.Fatalf("second listing %d entries, want 500", len(ents))
 	}
 }
+
+// sshfs numbers inodes anew at each mount: a backing file with only a
+// new inode number is the same file.
+func TestNewBackingInodeAcrossMountsKeepsCache(t *testing.T) {
+	e := newEnv(t, Config{BlockSize: 16 << 10})
+	data := bytes.Repeat([]byte("v"), 100000)
+	must(t, os.WriteFile(e.b("vid"), data, 0644))
+	e.mount()
+	if b, _ := os.ReadFile(e.m("vid")); !bytes.Equal(b, data) {
+		t.Fatal("first read differs")
+	}
+	var cst unix.Stat_t
+	must(t, unix.Lstat(filepath.Join(e.cache, "data/vid"), &cst))
+	mp := e.fs.metaPath(cst.Ino)
+	e.unmount()
+	// Pretend the backing had another inode number in the last mount.
+	f, err := os.OpenFile(mp, os.O_RDWR, 0)
+	must(t, err)
+	var buf [8]byte
+	f.ReadAt(buf[:], 224)
+	buf[0] ^= 0x55
+	f.WriteAt(buf[:], 224)
+	f.Close()
+	e.mount()
+	before := e.fetched()
+	if b, _ := os.ReadFile(e.m("vid")); !bytes.Equal(b, data) {
+		t.Fatal("second read differs")
+	}
+	if n := e.fetched() - before; n != 0 {
+		t.Fatalf("fetched %d bytes again: cache was dropped", n)
+	}
+}
