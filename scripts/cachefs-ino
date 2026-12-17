@@ -2,6 +2,7 @@
 # cachefs-ino - find the file behind an inode number from the cachefs log
 #
 #   cachefs-ino CACHE INO... [-m MOUNT] [-b BACKING]
+#   cachefs-ino CACHE/meta/xxx/INO... [-m MOUNT] [-b BACKING]
 #
 # INO may be decimal (1338291), hex with 0x (0x146bb3), hex as in meta
 # file names (146bb3, 162e1a6.d), or a meta path (meta/1a6/162e1a6).
@@ -21,6 +22,12 @@ while [ $# -gt 0 ]; do
 	*) if [ -z "$cache" ]; then cache=${1%/}; else inos+=("$1"); fi; shift ;;
 	esac
 done
+# Only meta file paths given: the cache dir is the part before /meta/.
+if [[ $cache == */meta/* || $cache == meta/* ]]; then
+	inos=("$cache" "${inos[@]}")
+	cache=${cache%/meta/*}
+	[[ $cache == meta/* ]] && cache=.
+fi
 [ -n "$cache" ] && [ ${#inos[@]} -gt 0 ] || usage
 data=$cache/data
 [ -d "$data" ] || { echo "cachefs-ino: $data: not a cachefs cache dir" >&2; exit 2; }
