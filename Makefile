@@ -13,7 +13,7 @@ GO ?= go
 VERSION ?= $(shell cat VERSION 2>/dev/null || echo 0)
 LDFLAGS = -X github.com/prosole/cachefs/internal/cfs.Version=$(VERSION)
 
-.PHONY: bump all build test test-race test-long test-stress vet fmt install uninstall clean
+.PHONY: bump all build test test-race test-long test-stress vet fmt reuse reuse-lint install uninstall clean
 
 all: build
 
@@ -41,6 +41,24 @@ vet:
 
 fmt:
 	gofmt -w .
+
+# REUSE (https://reuse.software): give every tracked file that lacks one
+# a copyright and GPL-3.0-or-later header (a .license file beside it if
+# it can't hold comments), then check the whole tree. Needs "reuse"
+# (pip install reuse).
+REUSE ?= reuse
+COPYRIGHT ?= Ole Tange
+LICENSE_ID ?= GPL-3.0-or-later
+
+reuse:
+	$(REUSE) lint --lines | sed -n 's/: no \(license identifier\|copyright notice\)$$//p' | \
+	  sort -u | tr '\n' '\0' | \
+	  xargs -0 -r $(REUSE) annotate --fallback-dot-license \
+	    --copyright="$(COPYRIGHT)" --year="$$(date +%Y)" --license="$(LICENSE_ID)"
+	$(REUSE) lint
+
+reuse-lint:
+	$(REUSE) lint
 
 install: build
 	install -D -m 0755 cachefs $(DESTDIR)$(BINDIR)/cachefs
