@@ -2,6 +2,7 @@ package cfs
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"sync/atomic"
 	"syscall"
@@ -203,13 +204,26 @@ func (st *fileState) fetch(b0, b1 int64) syscall.Errno {
 	}
 	buf := make([]byte, end-start)
 	n := 0
+	tries := 0
 	for n < len(buf) {
 		m, err := unix.Pread(bfd, buf[n:], start+int64(n))
 		if err == unix.EINTR {
 			continue
 		}
 		if err != nil {
-			fs.log.Printf("fetch ino %d [%d,%d): %v", st.ino, start, end, err)
+			tries++
+			rel, _ := st.rel()
+			var bst unix.Stat_t
+			bsz := "?"
+			if unix.Fstat(bfd, &bst) == nil {
+				bsz = fmt.Sprint(bst.Size)
+			}
+			if tries <= len(fetchRetry) {
+				fs.log.Printf("fetch %q (ino %d) [%d,%d), backing size %s: %v; retrying in %v", rel, st.ino, start+int64(n), end, bsz, err, fetchRetry[tries-1])
+				time.Sleep(fetchRetry[tries-1])
+				continue
+			}
+			fs.log.Printf("fetch %q (ino %d) [%d,%d), backing size %s: %v; giving up", rel, st.ino, start+int64(n), end, bsz, err)
 			return errnoOf(err)
 		}
 		if m == 0 {
@@ -281,6 +295,10 @@ func (st *fileState) keepMtimeLocked() func() {
 		futimens(st.fd, []unix.Timespec{{Nsec: unix.UTIME_OMIT}, s.Mtim})
 	}
 }
+
+// fetchRetry are the pauses before reading again after an error from
+// the backing file (a network hiccup, a reconnecting sshfs).
+var fetchRetry = []time.Duration{200 * time.Millisecond, time.Second, 3 * time.Second}
 
 // backingFd returns an fd of the backing file, opening it if needed.
 func (st *fileState) backingFd() (int, syscall.Errno) {
