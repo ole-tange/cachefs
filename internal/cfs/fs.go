@@ -223,6 +223,9 @@ func New(cfg Config) (*FS, error) {
 	}
 	// Left by older versions, which compared inode numbers across mounts.
 	os.Remove(filepath.Join(fs.cfg.CacheDir, "backing-probe"))
+	if !fs.cfg.Offline {
+		fs.log.Printf("cached files are checked against backing at first access: size, mtime and ctime must be as when cached (inode numbers are not compared across mounts: sshfs and encfs renumber them)")
+	}
 	fs.mountID = newGen()
 	if err := fs.migrateMetaDirs(); err != nil {
 		return nil, fmt.Errorf("migrate meta: %w", err)
