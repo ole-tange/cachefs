@@ -236,6 +236,7 @@ func (st *fileState) fetch(b0, b1 int64) syscall.Errno {
 	if st.flags&fSnap == 0 && bstErr == nil {
 		st.setSnap(&bst, fs.mountID)
 	}
+	defer st.keepMtimeLocked()()
 	size := st.sizeLocked()
 	for b := b0; b < b1; b++ {
 		if st.bits(b) != bNone || b*bs >= st.backingSize {
@@ -259,6 +260,26 @@ func (st *fileState) fetch(b0, b1 int64) syscall.Errno {
 		fs.lru.touch(st.ino, b)
 	}
 	return 0
+}
+
+// keepMtimeLocked remembers the mtime of the cache file; the returned
+// function puts it back. Fetching blocks into the cache file and
+// punching holes into it are no changes of the file, but the kernel
+// counts them as such, and the cache file's mtime is what stat shows and
+// what an upload gives the backing file. Caller holds st.mu (writes take
+// it too) until the returned function has run.
+func (st *fileState) keepMtimeLocked() func() {
+	var s unix.Stat_t
+	if unix.Fstat(st.fd, &s) != nil {
+		return func() {}
+	}
+	return func() {
+		var now unix.Stat_t
+		if unix.Fstat(st.fd, &now) == nil && now.Mtim == s.Mtim {
+			return
+		}
+		futimens(st.fd, []unix.Timespec{{Nsec: unix.UTIME_OMIT}, s.Mtim})
+	}
 }
 
 // backingFd returns an fd of the backing file, opening it if needed.

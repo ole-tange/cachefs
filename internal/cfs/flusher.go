@@ -208,6 +208,9 @@ func ignore(err error, errs ...unix.Errno) error {
 }
 
 func (fs *FS) apply(r *Record) error {
+	if fs.cfg.SlowFlush {
+		time.Sleep(time.Second / 30)
+	}
 	if r.Op == OpData {
 		return fs.upload(r)
 	}
