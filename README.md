@@ -1,3 +1,9 @@
+<!--
+SPDX-FileCopyrightText: 2026 Ole Tange
+
+SPDX-License-Identifier: GPL-3.0-or-later
+-->
+
 # cachefs
 
 Et FUSE-filsystem der cacher en langsom mappe (NFS, sshfs, USB-disk, ...) i en
@@ -89,3 +95,7 @@ rettigheder, størrelser, indhold og mtime), også efter umount og nyt mount, og
 ingen tilføjede linjer må mangle. Indstillingerne (`ROUNDS`, `COPIES`,
 `FLUSH_JOBS`, ...) står øverst i scriptet. Ved forskelle vises de, exit-status
 er 1, og arbejdsmappen med log bevares.
+
+## Licens
+
+GPL-3.0-or-later; se `LICENSES/GPL-3.0-or-later.txt`.

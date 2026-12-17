@@ -1,4 +1,9 @@
 #!/usr/bin/env bash
+
+# SPDX-FileCopyrightText: 2026 Ole Tange
+#
+# SPDX-License-Identifier: GPL-3.0-or-later
+
 # stress-race.sh: try to make cachefs write something wrong to BACKING.
 #
 # Many "mv" of directories and ">>" appends to files run in parallel in

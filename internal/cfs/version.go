@@ -1,3 +1,7 @@
+// SPDX-FileCopyrightText: 2026 Ole Tange
+//
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 package cfs
 
 import "runtime/debug"

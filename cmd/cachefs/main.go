@@ -1,3 +1,7 @@
+// SPDX-FileCopyrightText: 2026 Ole Tange
+//
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // Command cachefs mounts a FUSE file system that caches a slow
 // directory in a fast local one.
 //

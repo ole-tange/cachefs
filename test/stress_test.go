@@ -1,3 +1,7 @@
+// SPDX-FileCopyrightText: 2026 Ole Tange
+//
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // Package test runs test/stress-race.sh as part of "go test ./...", so a
 // suspected new race in the flusher can be checked with "make test".
 package test

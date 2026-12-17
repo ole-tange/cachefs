@@ -1,4 +1,9 @@
 #!/bin/bash
+
+# SPDX-FileCopyrightText: 2026 Ole Tange
+#
+# SPDX-License-Identifier: GPL-3.0-or-later
+
 # cachefs-ino - find the file behind an inode number from the cachefs log
 #
 #   cachefs-ino CACHE INO... [-m MOUNT] [-b BACKING]
@@ -11,7 +16,7 @@
 # in the mount and in backing. The backing path is the same relative
 # path; it can differ while renames of a parent are still queued.
 
-usage() { sed -n '2,12s/^# \{0,1\}//p' "$0"; exit 2; }
+usage() { sed -n '7,17s/^# \{0,1\}//p' "$0"; exit 2; }
 
 cache= mnt= back= inos=()
 while [ $# -gt 0 ]; do

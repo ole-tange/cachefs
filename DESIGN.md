@@ -1,3 +1,9 @@
+<!--
+SPDX-FileCopyrightText: 2026 Ole Tange
+
+SPDX-License-Identifier: GPL-3.0-or-later
+-->
+
 # cachefs – design
 
 cachefs er et FUSE-filsystem, der viser en langsom mappe (*backing*) gennem en

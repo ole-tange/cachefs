@@ -1,3 +1,7 @@
+// SPDX-FileCopyrightText: 2026 Ole Tange
+//
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 module github.com/prosole/cachefs
 
 go 1.26.0
