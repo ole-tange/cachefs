@@ -26,11 +26,19 @@ Requires Linux with FUSE (`/dev/fuse`, and `fusermount3` when not run as root).
 Or with Go:
 
 ```
-go install github.com/ole-tange/cachefs/cmd/cachefs@latest
+go install ole.tange.dk/software/cachefs/cmd/cachefs@latest
+```
+
+The module path `ole.tange.dk/software/cachefs` is a vanity path: the code
+lives on GitHub. `https://ole.tange.dk/software/cachefs?go-get=1` (and the same
+for `/cmd/cachefs`) must answer with:
+
+```
+<meta name="go-import" content="ole.tange.dk/software/cachefs git https://github.com/ole-tange/cachefs">
 ```
 
 While the repository is private, tell Go not to use the public proxy:
-`GOPRIVATE=github.com/ole-tange/cachefs go install ...`.
+`GOPRIVATE=ole.tange.dk/software/cachefs go install ...`.
 
 ## Usage
 

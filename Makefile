@@ -11,7 +11,7 @@ GO ?= go
 # or the next free number if that is taken (20261300 is fine).
 # "make bump" sets it; do that in every commit that changes the program.
 VERSION ?= $(shell cat VERSION 2>/dev/null || echo 0)
-LDFLAGS = -X github.com/ole-tange/cachefs/internal/cfs.Version=$(VERSION)
+LDFLAGS = -X ole.tange.dk/software/cachefs/internal/cfs.Version=$(VERSION)
 
 .PHONY: bump all build test test-race test-long test-stress vet fmt reuse reuse-lint install uninstall clean
 

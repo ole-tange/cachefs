@@ -8,7 +8,7 @@ import "runtime/debug"
 
 // Version is set at build time by the Makefile:
 //
-//	-ldflags "-X github.com/ole-tange/cachefs/internal/cfs.Version=..."
+//	-ldflags "-X ole.tange.dk/software/cachefs/internal/cfs.Version=..."
 //
 // Without it, the git revision Go records in the binary is used.
 var Version = ""
