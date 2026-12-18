@@ -274,7 +274,7 @@ func (n *Node) Open(ctx context.Context, flags uint32) (fs.FileHandle, uint32, s
 		n.NotifyContent(0, 0)
 	}
 	n.cfs.prefetchParents(n)
-	return &fileHandle{st: st, writable: acc != syscall.O_RDONLY, appendMode: flags&syscall.O_APPEND != 0}, ff, 0
+	return newHandle(st, acc != syscall.O_RDONLY, flags&syscall.O_APPEND != 0), ff, 0
 }
 
 // regIno returns the inode number for journal records about regular
@@ -458,7 +458,7 @@ func (n *Node) Create(ctx context.Context, name string, flags uint32, mode uint3
 				return nil, nil, 0, e
 			}
 		}
-		return ch, &fileHandle{st: st, writable: true}, fuse.FOPEN_KEEP_CACHE, 0
+		return ch, newHandle(st, true, false), fuse.FOPEN_KEEP_CACHE, 0
 	}
 	if err != nil {
 		cfs.nsMu.Unlock()
@@ -478,7 +478,7 @@ func (n *Node) Create(ctx context.Context, name string, flags uint32, mode uint3
 	if e != 0 {
 		return nil, nil, 0, e
 	}
-	return ch, &fileHandle{st: st, writable: true}, fuse.FOPEN_KEEP_CACHE, 0
+	return ch, newHandle(st, true, false), fuse.FOPEN_KEEP_CACHE, 0
 }
 
 func (n *Node) Symlink(ctx context.Context, target, name string, out *fuse.EntryOut) (*fs.Inode, syscall.Errno) {

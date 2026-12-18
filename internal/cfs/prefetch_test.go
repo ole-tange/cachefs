@@ -6,10 +6,15 @@ package cfs
 
 import (
 	"bytes"
+	"errors"
 	"io"
 	"math/rand"
 	"os"
+	"runtime"
+	"strings"
 	"sync"
+	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -25,6 +30,8 @@ type throttle struct {
 
 	mu   sync.Mutex
 	free time.Time // when the shared link is idle again
+
+	opens atomic.Int64
 }
 
 func (th *throttle) delay(n int) {
@@ -54,6 +61,7 @@ func throttleBacking(t *testing.T, lat time.Duration, bw float64) *throttle {
 		return n, err
 	}
 	backingOpen = func(path string, mode int, perm uint32) (int, error) {
+		th.opens.Add(1)
 		time.Sleep(lat)
 		return oldO(path, mode, perm)
 	}
@@ -184,5 +192,149 @@ func TestAsyncReadAhead(t *testing.T) {
 	time.Sleep(200 * time.Millisecond)
 	if p := e.fs.prefetchByte.Load(); p != 384<<10 {
 		t.Fatalf("prefetched %d bytes after a seek, want 384 KiB", p)
+	}
+}
+
+func (e *env) loaded() int {
+	e.fs.statesMu.Lock()
+	defer e.fs.statesMu.Unlock()
+	return len(e.fs.states)
+}
+
+// streamingCount returns the number of active streams in streaming mode.
+func (e *env) streamingCount() int {
+	n, _ := e.fs.pf.streamStatus()
+	return n
+}
+
+// /.cachefs/prefetch shows the settings and changes them; a bad line
+// changes nothing.
+func TestPrefetchControl(t *testing.T) {
+	e := newEnv(t, Config{ReadAhead: 3, StreamMaxAhead: 64 << 20})
+	e.mount()
+	got := e.ctl("prefetch")
+	for _, want := range []string{"enabled=1\n", "stream=1\n", "read_ahead=3\n", "max_ahead=64M\n", "jobs=4\n", "close_grace=auto\n"} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("prefetch shows %q, missing %q", got, want)
+		}
+	}
+	write := func(s string) error { return os.WriteFile(e.m(".cachefs/prefetch"), []byte(s), 0644) }
+	must(t, write("max_ahead=128M\njobs=2\n"))
+	if got := e.ctl("prefetch"); !strings.Contains(got, "max_ahead=128M\n") || !strings.Contains(got, "jobs=2\n") {
+		t.Fatalf("after write: %q", got)
+	}
+	for _, bad := range []string{"jobs=3\nfoo=1\n", "jobs=0\n", "jobs=3\nmax_ahead=lots\n", "enabled=maybe\n", "nonsense\n"} {
+		err := write(bad)
+		if !errors.Is(err, syscall.EINVAL) {
+			t.Fatalf("write %q: %v, want EINVAL", bad, err)
+		}
+	}
+	if got := e.ctl("prefetch"); !strings.Contains(got, "jobs=2\n") {
+		t.Fatalf("a bad write changed the settings: %q", got)
+	}
+	must(t, write("enabled=0\nclose_grace=2s\n"))
+	if got := e.ctl("prefetch"); !strings.Contains(got, "enabled=0\n") || !strings.Contains(got, "close_grace=2s\n") {
+		t.Fatalf("after write: %q", got)
+	}
+	// Other control files cannot be written.
+	if err := os.WriteFile(e.m(".cachefs/status"), []byte("x"), 0644); err == nil {
+		t.Fatal("status is writable")
+	}
+}
+
+// A player that resumes a film reads the header, the end, and then
+// streams from the middle: streaming mode within 4 MiB of the jump.
+func TestJumpIntoMiddle(t *testing.T) {
+	e := newEnv(t, Config{BlockSize: 64 << 10, ReadAhead: 2})
+	data := randBytes(rand.New(rand.NewSource(9)), 64<<20)
+	must(t, os.WriteFile(e.b("film"), data, 0644))
+	e.mount()
+	f := openRandom(t, e.m("film"))
+	defer f.Close()
+	readAt(t, f, data, 0, 64<<10)
+	readAt(t, f, data, int64(len(data))-64<<10, 64<<10)
+	mid := int64(len(data) / 2)
+	off := mid
+	for ; e.streamingCount() == 0; off += 128 << 10 {
+		if off-mid > 4<<20 {
+			t.Fatalf("not streaming 4 MiB after the jump")
+		}
+		readAt(t, f, data, off, 128<<10)
+	}
+	t.Logf("streaming after %d KiB", (off-mid)>>10)
+	// As the reader goes on, the window grows and the prefetch gets
+	// ahead of it.
+	for end := off + 2<<20; off < end; off += 128 << 10 {
+		readAt(t, f, data, off, 128<<10)
+	}
+	waitFor(t, func() bool { return e.ahead() >= 1<<20 })
+}
+
+// ahead returns how far the prefetch of the most advanced stream is
+// ahead of its reader.
+func (e *env) ahead() int64 {
+	p := e.fs.pf
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	var a int64
+	for t := range p.tables {
+		for _, s := range t.s {
+			a = max(a, s.next-s.pos)
+		}
+	}
+	return a
+}
+
+// Closing a file in the middle of a stream: prefetch goes on for
+// close_grace, then the file is unloaded; a reopen soon after uses the
+// backing fd kept open; unmounting while prefetching is quick; no
+// goroutines are left.
+func TestCloseMidStream(t *testing.T) {
+	th := throttleBacking(t, 20*time.Millisecond, 20e6)
+	before := runtime.NumGoroutine()
+	e := newEnv(t, Config{BlockSize: 64 << 10, ReadAhead: 2, CloseGrace: 300 * time.Millisecond})
+	data := randBytes(rand.New(rand.NewSource(10)), 64<<20)
+	must(t, os.WriteFile(e.b("f"), data, 0644))
+	e.mount()
+	f := openRandom(t, e.m("f"))
+	for off := int64(0); off < 8<<20; off += 128 << 10 {
+		readAt(t, f, data, off, 128<<10)
+	}
+	if e.streamingCount() != 1 {
+		t.Fatal("not streaming")
+	}
+	f.Close()
+	opens := th.opens.Load()
+	// Prefetch goes on for a while after the close.
+	p0 := e.fs.prefetchByte.Load()
+	time.Sleep(150 * time.Millisecond)
+	if e.fs.prefetchByte.Load() == p0 {
+		t.Fatal("no prefetch after close")
+	}
+	waitFor(t, func() bool { return e.loaded() == 0 })
+	p1 := e.fs.prefetchByte.Load()
+	time.Sleep(200 * time.Millisecond)
+	if p := e.fs.prefetchByte.Load(); p != p1 {
+		t.Fatalf("prefetched %d bytes after the grace", p-p1)
+	}
+	// Reopen: the stream and the backing fd are still there.
+	f = openRandom(t, e.m("f"))
+	readAt(t, f, data, 8<<20, 128<<10)
+	if n := th.opens.Load() - opens; n != 0 {
+		t.Fatalf("backing file opened %d times again after a reopen", n)
+	}
+	for off := int64(8<<20 + 128<<10); off < 10<<20; off += 128 << 10 {
+		readAt(t, f, data, off, 128<<10)
+	}
+	f.Close()
+	// Unmount while prefetch runs.
+	start := time.Now()
+	e.unmount()
+	if d := time.Since(start); d > 5*time.Second {
+		t.Fatalf("unmount took %v", d)
+	}
+	time.Sleep(100 * time.Millisecond)
+	if after := runtime.NumGoroutine(); after > before+2 {
+		t.Fatalf("%d goroutines before, %d after unmount:\n%s", before, after, stacks())
 	}
 }

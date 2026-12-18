@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -53,6 +54,7 @@ type fileState struct {
 	hint      func() string // path of the file from the FUSE tree
 
 	streams *streamTable // sequential readers; guarded by fs.pf.mu
+	opens   atomic.Int32 // open file handles
 }
 
 func (st *fileState) hasData() bool { return st.flags&fData != 0 }
@@ -213,6 +215,7 @@ func (fs *FS) getStateHint(ino uint64, openFn func() (int, error), hint func() s
 	if st.atime == 0 {
 		st.atime = time.Now().UnixNano()
 	}
+	fs.pf.adopt(st)
 	fs.states[ino] = st
 	return st, nil
 }
@@ -366,7 +369,12 @@ func (fs *FS) removeStateLocked(st *fileState) {
 func (fs *FS) entryGone(ino uint64) {
 	fs.statesMu.Lock()
 	defer fs.statesMu.Unlock()
+	fs.pf.forgetIno(ino)
 	if st := fs.states[ino]; st != nil {
+		if st.refs > 0 && fs.pf.unpinGone(st) {
+			// Only prefetch after the last close held it.
+			st.refs--
+		}
 		if st.refs > 0 {
 			st.mu.Lock()
 			st.gonePend = true

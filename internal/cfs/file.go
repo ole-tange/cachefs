@@ -85,8 +85,21 @@ func (h *fileHandle) Fsync(ctx context.Context, flags uint32) syscall.Errno {
 	return h.st.fsync()
 }
 
+// newHandle returns a handle of the loaded file st, taking over the
+// caller's reference to st.
+func newHandle(st *fileState, writable, appendMode bool) *fileHandle {
+	st.opens.Add(1)
+	return &fileHandle{st: st, writable: writable, appendMode: appendMode}
+}
+
 func (h *fileHandle) Release(ctx context.Context) syscall.Errno {
-	h.st.fs.putState(h.st)
+	st := h.st
+	if st.opens.Add(-1) == 0 && st.fs.pf.lastClose(st) {
+		// Prefetch goes on for a while; the reference is released
+		// when it ends.
+		return 0
+	}
+	st.fs.putState(st)
 	return 0
 }
 

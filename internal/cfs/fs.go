@@ -42,9 +42,22 @@ type Config struct {
 	// CheckpointInterval is how often bitmaps are written to the meta
 	// files and the journal is fsynced.
 	CheckpointInterval time.Duration
+	// Prefetch of file data (pool.go); the zero values mean the
+	// defaults. All can be changed while mounted through
+	// /.cachefs/prefetch.
+	//
+	// NoStream turns off stream detection and the adaptive window;
+	// the read-ahead stays.
+	NoStream bool
+	// StreamMaxAhead is the largest prefetch window of one stream
+	// (default 256 MiB).
+	StreamMaxAhead int64
 	// PrefetchJobs is the largest number of reads from the backing
 	// directory that prefetch file data at a time (default 4).
 	PrefetchJobs int
+	// CloseGrace is how long prefetch goes on after the last close of
+	// a file; 0 means max(5s, 20 × the backing latency).
+	CloseGrace time.Duration
 	// ExtentBlocks is the LRU granularity in blocks.
 	ExtentBlocks int64
 	// CtlName is the name of the hidden control directory in the root.
@@ -408,11 +421,12 @@ func (fs *FS) setFlushErr(s string) {
 
 // Start runs the background workers: flusher, checkpointer, evicter.
 func (fs *FS) Start() {
-	fs.wg.Add(4)
+	fs.wg.Add(5)
 	go fs.flushLoop()
 	go fs.progressLoop()
 	go fs.checkpointLoop()
 	go fs.evictLoop()
+	go fs.pf.janitor()
 }
 
 // Stop flushes local state (not the backing directory) and stops the
@@ -462,6 +476,7 @@ func (fs *FS) Stop() {
 		fs.log.Printf("giving up waiting for the flusher (%s); it is redone at the next mount", op)
 	}
 	close(done)
+	fs.pf.shutdown()
 	fs.checkpoint(true)
 	fs.j.Close()
 }
