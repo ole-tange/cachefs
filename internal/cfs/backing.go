@@ -30,6 +30,11 @@ var (
 //   - bandwidth: bytes fetched divided by the time at least one fetch
 //     was running, over the last 10 s, or the last 4 fetches if that
 //     covers more (one fetch can take longer than 10 s on a slow link).
+//     The latency at the start of each busy period is not counted, so
+//     this is the bandwidth of the link, also when one read at a time
+//     waits for the latency each time (else the bandwidth-delay product
+//     would be underestimated, and so would the number of reads needed
+//     at a time to keep the link busy).
 //   - chunk time: EWMA of the duration of prefetch reads.
 type backingStats struct {
 	mu  sync.Mutex
@@ -37,6 +42,7 @@ type backingStats struct {
 
 	active   int       // reads running now
 	busyFrom time.Time // start of busy time not yet accounted
+	newBusy  bool      // the next event is the first of a busy period
 	events   [64]bwEvent
 	nev      int // events recorded (index = nev % len)
 
@@ -79,6 +85,7 @@ func (b *backingStats) begin() time.Time {
 	now := b.now()
 	if b.active == 0 {
 		b.busyFrom = now
+		b.newBusy = true
 	}
 	b.active++
 	return now
@@ -92,6 +99,11 @@ func (b *backingStats) end(start time.Time, n int64, prefetch bool) {
 	now := b.now()
 	d := now.Sub(start)
 	busy := now.Sub(b.busyFrom)
+	if b.newBusy && b.latSet {
+		// The first byte came a latency after the request.
+		busy -= min(b.latLast, busy/2)
+	}
+	b.newBusy = false
 	b.busyFrom = now
 	b.active--
 	b.events[b.nev%len(b.events)] = bwEvent{at: now, bytes: n, busy: busy}

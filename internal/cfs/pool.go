@@ -7,6 +7,7 @@ package cfs
 import (
 	"container/heap"
 	"fmt"
+	"math"
 	"sort"
 	"strings"
 	"sync"
@@ -29,10 +30,37 @@ import (
 //   - a stream in streaming mode gets a window: prefetch is kept up to
 //     window bytes ahead of its position (cached blocks are skipped and
 //     do not count). The window starts small, max(read_ahead, 2) blocks,
-//     and doubles each time the reader has used half of it, up to
-//     max_ahead. Prefetch is driven by the position: when the reader
-//     pauses, so does the prefetch. The window is refilled when it is
-//     down to 3/4, so the backing sees chunks, not single blocks.
+//     and doubles each time the reader has used half of it, and at once
+//     when a client read had to wait for backing (a stall), up to its
+//     goal. Prefetch is driven by the position: when the reader pauses,
+//     so does the prefetch. The window is refilled when it is down to
+//     3/4, so the backing sees chunks, not single blocks.
+//
+// The goal depends on how the stream reads (stream.go measures its
+// rate, backing.go the backing's bandwidth BW and latency L):
+//
+//   - paced (a player: its reads seldom wait for backing): a lead in
+//     time, rate × (lead + chunk time) + chunk × inflight;
+//   - bulk (a copy: its reads wait for backing more than half the
+//     time): only enough to keep the backing busy, max(2 × BW × L,
+//     4 chunks), at most 32 MiB, so a copy of 50 GB does not fill the
+//     cache with prefetch;
+//   - until the rate is known (3 s), the window only doubles;
+//
+// and it is at most max_ahead.
+//
+// Scheduling: one queue for all streams, earliest deadline first (the
+// time the reader gets to the next chunk at its rate), so concurrent
+// streams share the backing by need and slow down alike when it is too
+// slow. A chunk is clamp(BW × 2 s, block, 1 MiB): on a slow link (500
+// kbit/s) a seek waits at most about 2 s for the chunk in flight (but at
+// least one block: use a small -block-size there). Prefetch reads at a
+// time, per stream and in all: 1 + ceil(BW × L / chunk − 1/4), 1 to 4,
+// at most jobs: enough to cover the bandwidth-delay product, and a
+// single read on a slow link, where more reads at a time do not add
+// bandwidth but delay the next client read. Client reads go first:
+// they never wait for a worker, and while one is fetching, workers
+// hold back chunks whose deadline is more than 2 chunk times away.
 //
 // A seek (a new candidate) drops what was planned for the other
 // streams of the file; reads in flight finish. A stream without reads
@@ -42,8 +70,8 @@ import (
 // are kept for 30 s, so a reopen continues where it was (an open over
 // sshfs with 300 ms latency costs a second or more).
 //
-// Locking: prefetcher.mu is a leaf lock. Nothing else is locked while
-// it is held; it may be taken while fs.statesMu is held.
+// Locking: prefetcher.mu may be taken while fs.statesMu is held; while
+// it is held, only backingStats.mu is taken.
 
 const (
 	defaultPrefetchJobs = 4
@@ -60,6 +88,16 @@ const (
 	errorPause = 5 * time.Second
 	// logEvery: at most one log line per file per this long.
 	logEvery = time.Minute
+	// chunkSecs: a prefetch read takes about this long at most (but
+	// it reads one block at least).
+	chunkSecs = 2
+	// bulkMaxAhead: the largest window of a bulk stream.
+	bulkMaxAhead = 32 << 20
+	// maxInflight: the most prefetch reads of one stream at a time.
+	maxInflight = 4
+	// overloadAfter: a warning is logged when the streams have read
+	// faster than backing delivers for this long.
+	overloadAfter = 10 * time.Second
 )
 
 type prefetcher struct {
@@ -79,7 +117,24 @@ type prefetcher struct {
 	graces map[*fileState]*time.Timer // closed files still prefetching
 	recent map[uint64]recentTable     // streams of closed files
 	held   map[uint64]heldFd          // backing fds of closed files
+
+	link   linkParams // cached for linkTTL
+	linkAt time.Time
+
+	overSince  time.Time // streams read faster than backing since
+	overLogged time.Time
 }
+
+// linkParams describe the backing as the prefetcher uses it.
+type linkParams struct {
+	bw       float64       // bandwidth, bytes per second; 0 = unknown
+	lat      time.Duration // latency
+	tc       time.Duration // duration of a chunk read
+	chunk    int64         // size of a prefetch read
+	inflight int           // prefetch reads at a time
+}
+
+const linkTTL = 100 * time.Millisecond
 
 type recentTable struct {
 	t  *streamTable
@@ -145,11 +200,32 @@ func (fs *FS) SetPrefetch(text string) error {
 	return nil
 }
 
+// linkLocked returns the link parameters, measured at most linkTTL ago.
+func (p *prefetcher) linkLocked(now time.Time) linkParams {
+	if !p.linkAt.IsZero() && now.Sub(p.linkAt) < linkTTL {
+		return p.link
+	}
+	b := p.fs.bstats
+	bs := p.fs.bs
+	lp := linkParams{bw: b.bandwidth()}
+	lp.lat, _ = b.latency()
+	// A chunk: about chunkSecs of transfer, whole blocks, 1 MiB at
+	// most; one block until the bandwidth is known.
+	lp.chunk = bs
+	if lp.bw > 0 {
+		lp.chunk = max(bs, min(int64(lp.bw*chunkSecs), maxChunk)/bs*bs)
+	}
+	lp.tc = b.chunkTime(lp.chunk)
+	bdp := lp.bw * lp.lat.Seconds()
+	lp.inflight = min(max(1+int(math.Ceil(bdp/float64(lp.chunk)-0.25)), 1), maxInflight)
+	p.link, p.linkAt = lp, now
+	return lp
+}
+
 // chunkLocked is the size of one prefetch read, a multiple of the
 // block size.
 func (p *prefetcher) chunkLocked() int64 {
-	bs := p.fs.bs
-	return max(bs, maxChunk/bs*bs)
+	return p.linkLocked(time.Now()).chunk
 }
 
 // wminLocked is the smallest window: the read-ahead, but 2 blocks at
@@ -158,14 +234,45 @@ func (p *prefetcher) wminLocked() int64 {
 	return max(int64(p.set.readAhead), 2) * p.fs.bs
 }
 
-// goalLocked is the largest window of s.
-func (p *prefetcher) goalLocked(s *stream) int64 {
+// capLocked is the largest window of s.
+func (p *prefetcher) capLocked(s *stream) int64 {
 	return max(p.set.maxAhead, p.wminLocked())
 }
 
-// inflightLocked is how many chunks of one stream may be fetched at a
-// time.
-func (p *prefetcher) inflightLocked() int { return 1 }
+// goalLocked is the window s should grow to.
+func (p *prefetcher) goalLocked(s *stream, now time.Time) int64 {
+	lp := p.linkLocked(now)
+	wmin := p.wminLocked()
+	wcap := p.capLocked(s)
+	var target int64
+	switch {
+	case s.isBulk(now):
+		target = min(max(int64(2*lp.bw*lp.lat.Seconds()), 4*lp.chunk), bulkMaxAhead)
+	case s.rate.known():
+		target = int64(s.rate.get()*(p.set.lead+lp.tc).Seconds()) + lp.chunk*int64(lp.inflight)
+	default:
+		target = wcap
+	}
+	return max(min(target, wcap), wmin)
+}
+
+// inflightLocked is how many chunks may be fetched at a time, of one
+// stream and in all.
+func (p *prefetcher) inflightLocked() int {
+	return min(p.linkLocked(time.Now()).inflight, p.set.jobs)
+}
+
+// effRateLocked is the rate at which s is expected to read on.
+func (p *prefetcher) effRateLocked(s *stream, now time.Time) float64 {
+	r := s.rate.get()
+	if bw := p.linkLocked(now).bw; s.isBulk(now) || r == 0 {
+		r = max(r, bw)
+	}
+	if r <= 0 {
+		r = 10e6
+	}
+	return max(r, 1e3)
+}
 
 // closeGraceLocked is how long prefetch goes on after the last close.
 func (p *prefetcher) closeGraceLocked() time.Duration {
@@ -176,9 +283,10 @@ func (p *prefetcher) closeGraceLocked() time.Duration {
 	return max(defaultCloseGrace, 20*l)
 }
 
-// observe is called after a client read of [off, end) of st. It feeds
-// the file's stream table and plans the prefetch.
-func (p *prefetcher) observe(st *fileState, off, end int64) {
+// observe is called after a client read of [off, end) of st, which
+// waited the given time for backing. It feeds the file's stream table
+// and plans the prefetch.
+func (p *prefetcher) observe(st *fileState, off, end int64, waited time.Duration) {
 	fs := p.fs
 	bs := fs.bs
 	st.mu.Lock()
@@ -226,7 +334,10 @@ func (p *prefetcher) observe(st *fileState, off, end int64) {
 		s.growMark = s.pos + s.window/2
 		s.refill = true
 	}
-	p.planLocked(s, now)
+	if waited > 0 {
+		s.waits.add(now, waited)
+	}
+	p.planLocked(s, now, waited > 0)
 	p.mu.Unlock()
 	if entered {
 		path := fs.statePath(st)
@@ -252,7 +363,11 @@ func (p *prefetcher) logLineLocked(s *stream, now time.Time, what string) string
 		}
 	}
 	s.logged = now
-	return fmt.Sprintf("stream %s: %s at %s, window %s", s.name(), what, humanSize(float64(s.pos)), humanSize(float64(s.window)))
+	msg := fmt.Sprintf("stream %s: %s at %s, window %s", s.name(), what, humanSize(float64(s.pos)), humanSize(float64(s.window)))
+	if r := s.rate.get(); r > 0 {
+		msg += fmt.Sprintf(", rate %.1f MB/s", r/1e6)
+	}
+	return msg
 }
 
 func (s *stream) name() string {
@@ -274,18 +389,27 @@ func (fs *FS) statePath(st *fileState) string {
 }
 
 // planLocked updates the window of s after a read and queues work.
-func (p *prefetcher) planLocked(s *stream, now time.Time) {
+// stalled: the read waited for backing.
+func (p *prefetcher) planLocked(s *stream, now time.Time, stalled bool) {
 	bs := p.fs.bs
 	switch s.mode {
 	case modeCandidate:
-		if ra := int64(p.set.readAhead); s.seq && ra > 0 {
+		ra := int64(p.set.readAhead)
+		if lp := p.linkLocked(now); lp.bw > 0 && lp.bw*chunkSecs < maxChunk {
+			// A slow link: every block counts.
+			ra = min(ra, 1)
+		}
+		if s.seq && ra > 0 {
 			// ra blocks after the block the read ended in.
 			lim := (s.pos+bs-1)/bs*bs + ra*bs
 			s.limit = max(s.limit, min(lim, s.size))
 		}
 	case modeStreaming:
-		goal := p.goalLocked(s)
-		if s.pos >= s.growMark {
+		goal := p.goalLocked(s, now)
+		if stalled {
+			s.stalls++
+		}
+		if s.pos >= s.growMark || stalled {
 			s.window = min(2*s.window, goal)
 			s.growMark = s.pos + s.window/2
 		}
@@ -340,8 +464,9 @@ func (p *prefetcher) scheduleLocked(s *stream, now time.Time) {
 		return
 	}
 	// Earliest deadline first: when the reader gets to the next
-	// chunk, at an assumed 10 MB/s.
-	s.deadline = s.lastSeen.Add(time.Duration(float64(max(s.next-s.pos, 0)) / 10e6 * float64(time.Second)))
+	// chunk.
+	r := p.effRateLocked(s, now)
+	s.deadline = s.lastSeen.Add(time.Duration(float64(max(s.next-s.pos, 0)) / r * float64(time.Second)))
 	if s.heapIdx >= 0 {
 		heap.Fix(&p.queue, s.heapIdx)
 	} else {
@@ -559,6 +684,28 @@ func (p *prefetcher) janitor() {
 func (p *prefetcher) tick(now time.Time) {
 	var logs []string
 	p.mu.Lock()
+	// Do the streams read faster than backing delivers?
+	var want float64
+	stalled := false
+	for t := range p.tables {
+		for _, s := range t.s {
+			if s.mode == modeStreaming && !s.isIdle(now) {
+				want += s.rate.get()
+				stalled = stalled || s.waits.frac(now, s.created) > 0
+			}
+		}
+	}
+	if bw := p.linkLocked(now).bw; bw > 0 && stalled && want > 0.9*bw {
+		if p.overSince.IsZero() {
+			p.overSince = now
+		}
+		if now.Sub(p.overSince) >= overloadAfter && now.Sub(p.overLogged) >= logEvery {
+			p.overLogged = now
+			logs = append(logs, fmt.Sprintf("backing too slow: the streams read %.1f MB/s, backing gives %.1f MB/s", want/1e6, bw/1e6))
+		}
+	} else {
+		p.overSince = time.Time{}
+	}
 	for t := range p.tables {
 		for _, s := range t.s {
 			if s.mode == modeStreaming && !s.idle && s.isIdle(now) {
@@ -620,13 +767,22 @@ func (p *prefetcher) next() (pfJob, bool) {
 			p.workers--
 			return pfJob{}, false
 		}
-		if j, ok := p.claimLocked(time.Now()); ok {
+		j, ok, retry := p.claimLocked(time.Now())
+		if ok {
 			return j, true
 		}
-		if time.Since(idleSince) >= workerIdle {
+		if p.queue.Len() == 0 && time.Since(idleSince) >= workerIdle {
 			p.workers--
 			return pfJob{}, false
 		}
+		if p.queue.Len() > 0 {
+			idleSince = time.Now()
+		}
+		wait := workerIdle
+		if retry > 0 {
+			wait = retry
+		}
+		timer.Reset(wait)
 		p.idle++
 		p.mu.Unlock()
 		select {
@@ -634,20 +790,45 @@ func (p *prefetcher) next() (pfJob, bool) {
 		case <-p.fs.stop:
 		case <-timer.C:
 		}
+		if !timer.Stop() {
+			select {
+			case <-timer.C:
+			default:
+			}
+		}
 		p.mu.Lock()
 		p.idle--
 	}
 }
 
+// wakeOne wakes a waiting worker, if any.
+func (p *prefetcher) wakeOne() {
+	select {
+	case p.wake <- struct{}{}:
+	default:
+	}
+}
+
 // claimLocked takes the next chunk of the stream with the earliest
-// deadline.
-func (p *prefetcher) claimLocked(now time.Time) (pfJob, bool) {
-	if p.queue.Len() == 0 || p.running >= p.set.jobs || !p.set.enabled {
-		return pfJob{}, false
+// deadline. If there is work that must wait, retry says how long.
+func (p *prefetcher) claimLocked(now time.Time) (pfJob, bool, time.Duration) {
+	if p.queue.Len() == 0 || !p.set.enabled {
+		return pfJob{}, false, 0
+	}
+	lp := p.linkLocked(now)
+	if p.running >= p.inflightLocked() {
+		return pfJob{}, false, 0
 	}
 	s := p.queue[0]
+	if p.fs.demandInflight.Load() > 0 {
+		// A client is fetching: it goes first, unless the chunk is
+		// needed soon.
+		if hold := s.deadline.Sub(now) - 2*lp.tc; hold > 0 {
+			return pfJob{}, false, min(hold, 100*time.Millisecond)
+		}
+	}
 	bs := p.fs.bs
-	chunk := p.chunkLocked()
+	chunk := lp.chunk
 	c0 := s.next / bs * bs
 	c1 := min((c0/chunk+1)*chunk, (s.size+bs-1)/bs*bs)
 	if s.mode == modeCandidate {
@@ -662,7 +843,7 @@ func (p *prefetcher) claimLocked(now time.Time) (pfJob, bool) {
 	s.inflight++
 	p.running++
 	p.scheduleLocked(s, now)
-	return j, true
+	return j, true, 0
 }
 
 // run fetches the missing blocks of one chunk.
@@ -792,10 +973,28 @@ func (p *prefetcher) streamStatus() (active int, lines []string) {
 	}
 	sort.Slice(ss, func(i, j int) bool { return ss[i].id < ss[j].id })
 	for _, s := range ss {
-		lines = append(lines, fmt.Sprintf("%s pos=%s ahead=%s window=%s inflight=%d",
-			s.name(), humanSize(float64(s.pos)), humanSize(float64(s.aheadB)), humanSize(float64(s.window)), s.inflight))
+		r := s.rate.get()
+		lead := "?"
+		if r > 0 {
+			lead = fmt.Sprintf("%.0fs", float64(max(s.next-s.pos, 0))/r)
+		}
+		lines = append(lines, fmt.Sprintf("%s pos=%s rate=%.1fMB/s lead=%s window=%s ahead=%s inflight=%d stalls=%d mode=%s",
+			s.name(), humanSize(float64(s.pos)), r/1e6, lead, humanSize(float64(s.window)),
+			humanSize(float64(s.aheadB)), s.inflight, s.stalls, s.modeName(now)))
 	}
 	return len(ss), lines
+}
+
+// modeName tells how s reads: paced, bulk, or warming (rate not known
+// yet).
+func (s *stream) modeName(now time.Time) string {
+	switch {
+	case s.isBulk(now):
+		return "bulk"
+	case s.rate.known():
+		return "paced"
+	}
+	return "warming"
 }
 
 // streamHeap orders streams by the deadline of their next chunk.

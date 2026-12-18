@@ -4,7 +4,10 @@
 
 package cfs
 
-import "time"
+import (
+	"math"
+	"time"
+)
 
 // Detection of streaming access. Only the access pattern is used,
 // never names or contents: cachefs may sit below encfs and see
@@ -77,9 +80,13 @@ type stream struct {
 	matched   int64      // bytes read that moved pos forward
 	mode      streamMode // candidate or streaming
 	threshold int64      // progress needed for streaming mode
-	seq       bool       // moved forward from start, or started at 0
+	seq       bool       // read on closely from start, or started at 0
 	created   time.Time
 	lastSeen  time.Time // last read that belonged to the stream
+
+	rate   rateEst // consumption: progress of pos per second
+	waits  waitWin // time client reads waited for backing, last 10 s
+	stalls int     // client reads in streaming mode that waited
 
 	// Prefetch state, owned by the prefetcher (under its mu).
 	window   int64  // streaming: prefetch distance in bytes
@@ -106,8 +113,9 @@ type streamTable struct {
 	st *fileState
 	s  []*stream
 	// warm: a stream on this file was in streaming mode; a new
-	// candidate (after a seek) gets the low threshold.
+	// candidate (after a seek) gets the low threshold and its rate.
 	warm bool
+	rate rateEst
 }
 
 // detEnv is what the detector needs to know besides the read.
@@ -148,6 +156,10 @@ func (t *streamTable) match(off, bs int64) *stream {
 	return best
 }
 
+// seqGap: a read at most this far beyond the front of a stream
+// continues it closely (two kernel reads out of order).
+func seqGap(bs int64) int64 { return max(2*bs, 256<<10) }
+
 // earlyThreshold is the threshold for a candidate that is alone.
 func earlyThreshold(bs int64) int64 { return max(streamWarmThreshold, 2*bs) }
 
@@ -178,6 +190,7 @@ func (t *streamTable) observe(off, end int64, now time.Time, env detEnv) (s *str
 		if t.warm || env.prevCached {
 			s.threshold = earlyThreshold(bs)
 		}
+		s.rate.progress(off, end, now)
 		created = true
 		if len(t.s) < maxStreams {
 			t.s = append(t.s, s)
@@ -191,17 +204,29 @@ func (t *streamTable) observe(off, end int64, now time.Time, env detEnv) (s *str
 			gone = t.s[old]
 			t.s[old] = s
 		}
+		if t.warm {
+			// Same file, same reader most likely: same tempo.
+			s.rate.inherit(t.rate)
+		}
 	} else {
 		if s.mode == modeCandidate && off < s.start {
 			s.start = off
 		}
 		if end > s.pos {
+			// Read-ahead only for a read that continues the stream
+			// closely, not one that lands somewhere ahead.
+			if off <= s.pos+seqGap(bs) {
+				s.seq = true
+			}
 			s.matched += end - max(off, s.pos)
+			s.rate.progress(s.pos, end, now)
 			s.pos = end
-			s.seq = true
 		}
 		s.lastSeen = now
 		s.idle = false
+	}
+	if s.mode == modeStreaming && s.rate.known() {
+		t.rate = s.rate
 	}
 	if s.mode == modeCandidate && env.streaming && s.seq {
 		th := s.threshold
@@ -271,3 +296,108 @@ func (s *stream) addAhead(a, b int64) {
 	s.ahead[i] = span{a, b}
 	s.aheadB += b - a
 }
+
+// rateEst measures how fast a stream consumes: the progress of its
+// high-water mark (not the bytes of the reads, which reordering and the
+// kernel's page cache distort), in buckets of about 1 s, smoothed with
+// an EWMA of time constant 5 s. Time without progress (pause, a full
+// player buffer) does not count, so a pause does not pull the rate
+// towards 0, and the rate is the tempo of the reader while it reads.
+type rateEst struct {
+	bStart time.Time // start of the current bucket
+	bPos   int64     // pos at the start of the bucket
+	last   time.Time // last progress
+	lastP  int64     // pos after the last progress
+	ewma   float64   // bytes per second
+	secs   float64   // seconds measured
+}
+
+// rateKnown: seconds of measurement before the rate is used.
+const rateKnown = 3
+
+// progress records that pos moved from p0 to p1 at now.
+func (r *rateEst) progress(p0, p1 int64, now time.Time) {
+	switch {
+	case r.bStart.IsZero():
+		r.bStart, r.bPos = now, p0
+	case now.Sub(r.last) > time.Second:
+		// No progress for a while: close the bucket at the last
+		// progress and start a new one here.
+		r.sample(r.lastP-r.bPos, max(r.last.Sub(r.bStart), 100*time.Millisecond))
+		r.bStart, r.bPos = now, p0
+	case now.Sub(r.bStart) >= time.Second:
+		r.sample(p1-r.bPos, now.Sub(r.bStart))
+		r.bStart, r.bPos = now, p1
+	}
+	r.last, r.lastP = now, p1
+}
+
+func (r *rateEst) sample(n int64, d time.Duration) {
+	if n <= 0 || d <= 0 {
+		return
+	}
+	v := float64(n) / d.Seconds()
+	if r.secs == 0 {
+		r.ewma = v
+	} else {
+		w := 1 - math.Pow(0.8, d.Seconds())
+		r.ewma += w * (v - r.ewma)
+	}
+	r.secs += d.Seconds()
+}
+
+// inherit takes over the rate of an earlier stream of the file, but
+// not its buckets.
+func (r *rateEst) inherit(o rateEst) {
+	r.ewma, r.secs = o.ewma, o.secs
+}
+
+func (r *rateEst) known() bool { return r.secs >= rateKnown }
+
+// get returns the rate in bytes per second, 0 if not known yet.
+func (r *rateEst) get() float64 {
+	if !r.known() {
+		return 0
+	}
+	return r.ewma
+}
+
+// waitWin sums the time client reads waited for backing in the last
+// 10 seconds, in buckets of one second.
+type waitWin struct {
+	sec [10]int64 // unix second of the bucket
+	ns  [10]int64
+}
+
+func (w *waitWin) add(now time.Time, d time.Duration) {
+	s := now.Unix()
+	i := s % int64(len(w.sec))
+	if w.sec[i] != s {
+		w.sec[i], w.ns[i] = s, 0
+	}
+	w.ns[i] += int64(d)
+}
+
+// frac returns the part of the last 10 s (or of the time since since,
+// if shorter) that reads waited.
+func (w *waitWin) frac(now, since time.Time) float64 {
+	s := now.Unix()
+	var tot int64
+	for i := range w.sec {
+		if s-w.sec[i] < int64(len(w.sec)) {
+			tot += w.ns[i]
+		}
+	}
+	span := min(now.Sub(since), time.Duration(len(w.sec))*time.Second)
+	if span < time.Second {
+		span = time.Second
+	}
+	return float64(tot) / float64(span)
+}
+
+// bulkWait: a stream whose reads waited for backing more than this part
+// of the time reads faster than backing delivers: bulk (a copy), not a
+// stream with a tempo of its own.
+const bulkWait = 0.5
+
+func (s *stream) isBulk(now time.Time) bool { return s.waits.frac(now, s.created) > bulkWait }

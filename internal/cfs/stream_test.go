@@ -244,3 +244,68 @@ func TestDetectJumpIntoMiddle(t *testing.T) {
 		t.Fatalf("threshold %d with the blocks before cached", s.threshold)
 	}
 }
+
+// The rate is the progress of the front per second while reading;
+// pauses do not count.
+func TestDetectRate(t *testing.T) {
+	d := newDet(t, MiB)
+	s := d.seq(0, 16*MiB, 8e6) // 2 s
+	if s.rate.known() {
+		t.Fatal("rate known after 2 s")
+	}
+	s = d.seq(16*MiB, 48*MiB, 8e6) // 4 s more
+	if r := s.rate.get(); !near(r, 8e6, 0.05) {
+		t.Fatalf("rate %.0f, want 8 MB/s", r)
+	}
+	// A pause of 30 s, then on at the same tempo.
+	d.clk.add(30 * time.Second)
+	s = d.seq(48*MiB, 64*MiB, 8e6)
+	if r := s.rate.get(); !near(r, 8e6, 0.05) {
+		t.Fatalf("rate %.0f after a pause, want 8 MB/s", r)
+	}
+	// Faster: the EWMA (time constant about 5 s) follows.
+	s = d.seq(64*MiB, 320*MiB, 16e6) // 17 s
+	if r := s.rate.get(); !near(r, 16e6, 0.05) {
+		t.Fatalf("rate %.0f after speeding up, want 16 MB/s", r)
+	}
+	// After a seek the new stream inherits the rate.
+	n := d.read(1000*MiB, 128<<10, time.Millisecond)
+	if n == s || !n.rate.known() || !near(n.rate.get(), s.rate.get(), 0.01) {
+		t.Fatalf("new stream rate %.0f, old %.0f", n.rate.get(), s.rate.get())
+	}
+}
+
+// A player that reads in bursts (Kodi: fill the buffer, then wait):
+// the pauses between them do not pull the rate down (it is that of the
+// bursts, at most; the window cap keeps that in bounds).
+func TestDetectBursts(t *testing.T) {
+	d := newDet(t, MiB)
+	var s *stream
+	for off := int64(0); off < 160*MiB; off += 8 * MiB {
+		s = d.seq(off, off+8*MiB, 40e6) // 0.2 s
+		d.clk.add(2 * time.Second)
+	}
+	if r := s.rate.get(); r < 8e6 || r > 45e6 {
+		t.Fatalf("rate %.0f for bursts of 40 MB/s every 2 s", r)
+	}
+}
+
+// Bulk or paced: the part of the time client reads waited.
+func TestDetectBulk(t *testing.T) {
+	d := newDet(t, MiB)
+	s := d.read(0, 128<<10, 0)
+	for i := 0; i < 100; i++ {
+		s.waits.add(d.clk.now(), 80*time.Millisecond)
+		s = d.read(int64(i+1)*128<<10, 128<<10, 100*time.Millisecond)
+	}
+	if !s.isBulk(d.clk.now()) {
+		t.Fatalf("waiting 80 %% of the time is not bulk (%.2f)", s.waits.frac(d.clk.now(), s.created))
+	}
+	for i := 100; i < 220; i++ {
+		s.waits.add(d.clk.now(), 5*time.Millisecond)
+		s = d.read(int64(i+1)*128<<10, 128<<10, 100*time.Millisecond)
+	}
+	if s.isBulk(d.clk.now()) {
+		t.Fatalf("waiting 5 %% of the time is bulk (%.2f)", s.waits.frac(d.clk.now(), s.created))
+	}
+}

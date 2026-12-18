@@ -63,7 +63,7 @@ func (h *fileHandle) Read(ctx context.Context, dest []byte, off int64) (fuse.Rea
 		st.mu.Unlock()
 		if ok || attempt > 10 {
 			st.touch(off, off+int64(n))
-			st.fs.pf.observe(st, off, off+int64(n))
+			st.fs.pf.observe(st, off, off+int64(n), waited)
 			return fuse.ReadResultData(dest[:n]), 0
 		}
 	}
@@ -199,7 +199,12 @@ func (st *fileState) ensure(off, end int64) (waited time.Duration, errno syscall
 		if t0.IsZero() {
 			t0 = time.Now()
 		}
+		st.fs.demandInflight.Add(1)
 		e := st.fetch(runStart, runEnd, false)
+		if st.fs.demandInflight.Add(-1) == 0 {
+			// Prefetch that gave way may go on.
+			st.fs.pf.wakeOne()
+		}
 
 		st.mu.Lock()
 		for b := runStart; b < runEnd; b++ {

@@ -30,6 +30,7 @@ func main() {
 		cacheSize  = flag.String("cache-size", "0", "max cached data (0 = 50% of free space in CACHE)")
 		readAhead  = flag.Int("read-ahead", 2, "blocks fetched in the background after a sequential read")
 		stream     = flag.Bool("stream", true, "detect streaming readers and prefetch ahead of them")
+		lead       = flag.Duration("stream-lead", 30*time.Second, "wanted lead in time for a stream with a tempo of its own")
 		maxAhead   = flag.String("stream-max-ahead", "256M", "largest prefetch window of one stream")
 		pfJobs     = flag.Int("prefetch-jobs", 4, "prefetch reads from BACKING at a time")
 		closeGrace = flag.Duration("prefetch-close-grace", 0, "how long prefetch goes on after the last close (0 = max(5s, 20 × backing latency))")
@@ -82,6 +83,7 @@ func main() {
 		CacheSize:      cs,
 		ReadAhead:      *readAhead,
 		NoStream:       !*stream,
+		StreamLead:     *lead,
 		StreamMaxAhead: ma,
 		PrefetchJobs:   *pfJobs,
 		CloseGrace:     *closeGrace,

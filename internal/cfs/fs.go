@@ -49,6 +49,9 @@ type Config struct {
 	// NoStream turns off stream detection and the adaptive window;
 	// the read-ahead stays.
 	NoStream bool
+	// StreamLead is the lead in time that is wanted for a stream that
+	// reads at a tempo of its own, like a player (default 30s).
+	StreamLead time.Duration
 	// StreamMaxAhead is the largest prefetch window of one stream
 	// (default 256 MiB).
 	StreamMaxAhead int64
@@ -151,6 +154,7 @@ type FS struct {
 	prefetchByte    atomic.Int64
 	demandStalls    atomic.Int64
 	demandStallNs   atomic.Int64
+	demandInflight  atomic.Int32 // client fetches running
 
 	validMu   sync.Mutex
 	validated map[uint64]bool

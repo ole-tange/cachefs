@@ -70,13 +70,14 @@ func TestBackingStats(t *testing.T) {
 		t.Fatalf("latency %v after 31 s, want the new sample 250ms", l)
 	}
 	// A slow link: one read of 1 MiB takes 17 s, longer than the
-	// window; the last reads still count.
+	// window; the last reads still count. The latency (250 ms) at the
+	// start of each read does not.
 	for i := 0; i < 5; i++ {
 		s := b.begin()
 		c.add(17 * time.Second)
 		b.end(s, 1<<20, true)
 	}
-	if bw := b.bandwidth(); !near(bw, float64(1<<20)/17, 0.01) {
-		t.Fatalf("slow link bandwidth %.0f, want %.0f", bw, float64(1<<20)/17)
+	if bw := b.bandwidth(); !near(bw, float64(1<<20)/16.75, 0.01) {
+		t.Fatalf("slow link bandwidth %.0f, want %.0f", bw, float64(1<<20)/16.75)
 	}
 }

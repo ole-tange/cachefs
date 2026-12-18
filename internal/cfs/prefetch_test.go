@@ -7,6 +7,7 @@ package cfs
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"io"
 	"math/rand"
 	"os"
@@ -336,5 +337,225 @@ func TestCloseMidStream(t *testing.T) {
 	time.Sleep(100 * time.Millisecond)
 	if after := runtime.NumGoroutine(); after > before+2 {
 		t.Fatalf("%d goroutines before, %d after unmount:\n%s", before, after, stacks())
+	}
+}
+
+// cachedIn returns the number of bytes of [a, b) of a loaded file that
+// are cached.
+func (e *env) cachedIn(name string, a, b int64) int64 {
+	var cst unix.Stat_t
+	must(e.t, unix.Lstat(e.cache+"/data/"+name, &cst))
+	e.fs.statesMu.Lock()
+	st := e.fs.states[cst.Ino]
+	e.fs.statesMu.Unlock()
+	if st == nil {
+		e.t.Fatalf("%s not loaded", name)
+	}
+	bs := e.fs.bs
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	var n int64
+	for blk := a / bs; blk*bs < b; blk++ {
+		if st.bits(blk) != bNone {
+			n += bs
+		}
+	}
+	return n
+}
+
+// §7 test 1: a reader at a steady tempo below the backing's bandwidth
+// never waits after a warm-up, and the prefetch does not run away:
+// fetched − read stays within the window cap.
+func TestPacedReader(t *testing.T) {
+	if testing.Short() {
+		t.Skip("slow")
+	}
+	throttleBacking(t, 20*time.Millisecond, 20e6)
+	const maxAhead = 8 << 20
+	e := newEnv(t, Config{BlockSize: 64 << 10, ReadAhead: 2, StreamMaxAhead: maxAhead})
+	data := randBytes(rand.New(rand.NewSource(11)), 40<<20)
+	must(t, os.WriteFile(e.b("film"), data, 0644))
+	e.mount()
+	f, err := os.Open(e.m("film"))
+	must(t, err)
+	defer f.Close()
+	const piece = 128 << 10
+	const rate = 8e6
+	buf := make([]byte, piece)
+	start := time.Now()
+	var worst, over time.Duration
+	var runaway int64
+	for pos := int64(0); pos < int64(len(data)); pos += piece {
+		time.Sleep(time.Until(start.Add(time.Duration(float64(pos) / rate * float64(time.Second)))))
+		t0 := time.Now()
+		n, err := f.ReadAt(buf, pos)
+		if err != nil && err != io.EOF {
+			t.Fatal(err)
+		}
+		d := time.Since(t0)
+		if !bytes.Equal(buf[:n], data[pos:pos+int64(n)]) {
+			t.Fatalf("content differs at %d", pos)
+		}
+		if pos >= 4<<20 && d > worst {
+			worst = d
+		}
+		// Kernel readahead and the chunks in flight come on top of
+		// the window.
+		if a := e.fetched() - (pos + piece) - maxAhead - 4<<20; a > runaway {
+			runaway = a
+		}
+	}
+	over = time.Since(start) - time.Duration(float64(len(data))/rate*float64(time.Second))
+	t.Logf("longest read after warm-up %v, late by %v", worst, over)
+	if worst > 50*time.Millisecond {
+		t.Errorf("a read took %v after the warm-up", worst)
+	}
+	if runaway > 0 {
+		t.Errorf("prefetch ran %d bytes beyond the window cap", runaway)
+	}
+	if st := e.ctl("status"); !strings.Contains(st, "mode=paced") {
+		t.Errorf("not a paced stream:\n%s", st)
+	}
+}
+
+// §7 test 2: a copy as fast as possible gets at least 80 % of the
+// backing's bandwidth (the stop-and-go read-ahead of phase 0 gave 40 %).
+func TestBulkThroughput(t *testing.T) {
+	if testing.Short() {
+		t.Skip("slow")
+	}
+	throttleBacking(t, 20*time.Millisecond, 20e6)
+	e := newEnv(t, Config{BlockSize: 64 << 10, ReadAhead: 2})
+	data := randBytes(rand.New(rand.NewSource(12)), 64<<20)
+	must(t, os.WriteFile(e.b("copy"), data, 0644))
+	e.mount()
+	bw := bulkRead(t, e.m("copy"), data)
+	t.Logf("bulk %.1f MB/s (%.0f %% of 20 MB/s)", bw/1e6, bw/20e6*100)
+	if bw < 0.8*20e6 && !raceEnabled {
+		t.Errorf("bulk read %.1f MB/s, want at least 80 %% of 20 MB/s", bw/1e6)
+	}
+	if st := e.ctl("status"); !strings.Contains(st, "prefetch_bytes") {
+		t.Fatal(st)
+	}
+}
+
+// §7 test 3: a seek drops the prefetch planned for the old position:
+// at most a window and the chunks in flight are fetched beyond it, and
+// the new stream grows.
+func TestSeekDropsOldStream(t *testing.T) {
+	throttleBacking(t, 10*time.Millisecond, 40e6)
+	e := newEnv(t, Config{BlockSize: 64 << 10, ReadAhead: 2, StreamMaxAhead: 4 << 20})
+	data := randBytes(rand.New(rand.NewSource(13)), 64<<20)
+	must(t, os.WriteFile(e.b("film"), data, 0644))
+	e.mount()
+	f := openRandom(t, e.m("film"))
+	defer f.Close()
+	const piece = 128 << 10
+	old := int64(len(data)) * 3 / 10 / piece * piece
+	for off := int64(0); off < old; off += piece {
+		readAt(t, f, data, off, piece)
+	}
+	jump := int64(len(data)) * 7 / 10 / piece * piece
+	readAt(t, f, data, jump, piece)
+	time.Sleep(300 * time.Millisecond)
+	beyond := e.cachedIn("film", old, jump)
+	// Window cap 4 MiB, plus up to 4 chunks of 1 MiB in flight.
+	if beyond > 8<<20 {
+		t.Fatalf("%d bytes fetched beyond the old position", beyond)
+	}
+	for off := jump + piece; off < jump+8<<20; off += piece {
+		readAt(t, f, data, off, piece)
+	}
+	time.Sleep(100 * time.Millisecond)
+	if again := e.cachedIn("film", old, jump); again != beyond {
+		t.Fatalf("old stream fetched %d more bytes after the seek", again-beyond)
+	}
+	p := e.fs.pf
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for tab := range p.tables {
+		for _, s := range tab.s {
+			if s.pos > jump && (s.mode != modeStreaming || s.window <= p.wminLocked() || s.next-s.pos < 1<<20) {
+				t.Fatalf("new stream: mode %v, window %d, %d ahead", s.mode, s.window, s.next-s.pos)
+			}
+		}
+	}
+}
+
+// §7 test 4: random reads (thumbnails, scrubbing) never make a stream
+// and fetch only the blocks they touch.
+func TestScrubbing(t *testing.T) {
+	e := newEnv(t, Config{BlockSize: 64 << 10, ReadAhead: 2})
+	data := randBytes(rand.New(rand.NewSource(14)), 128<<20)
+	must(t, os.WriteFile(e.b("film"), data, 0644))
+	e.mount()
+	f := openRandom(t, e.m("film"))
+	defer f.Close()
+	r := rand.New(rand.NewSource(15))
+	for i := 0; i < 50; i++ {
+		readAt(t, f, data, 64<<10+r.Int63n(int64(len(data))-128<<10), 64<<10)
+	}
+	time.Sleep(100 * time.Millisecond)
+	// A read that happens to land just after an earlier one gets the
+	// read-ahead (2 blocks); that is all.
+	if p := e.fs.prefetchByte.Load(); p > 4*2*64<<10 || e.streamingCount() != 0 {
+		t.Fatalf("prefetched %d bytes, %d streams", p, e.streamingCount())
+	}
+	if got := e.fs.demandFetchByte.Load(); got > 50*2*64<<10 {
+		t.Fatalf("fetched %d bytes for 50 reads of 64 KiB", got)
+	}
+}
+
+// §7 test 5: three streams at 4 MB/s each against 20 MB/s do not wait;
+// three at 10 MB/s (more than backing gives) slow down alike.
+func TestMultipleStreams(t *testing.T) {
+	if testing.Short() {
+		t.Skip("slow")
+	}
+	throttleBacking(t, 20*time.Millisecond, 20e6)
+	e := newEnv(t, Config{BlockSize: 64 << 10, ReadAhead: 2})
+	r := rand.New(rand.NewSource(16))
+	var files [][]byte
+	for i := 0; i < 6; i++ {
+		d := randBytes(r, 12<<20)
+		files = append(files, d)
+		must(t, os.WriteFile(e.b(fmt.Sprint("f", i)), d, 0644))
+	}
+	e.mount()
+	run := func(first int, rate float64) []time.Duration {
+		res := make([]time.Duration, 3)
+		var wg sync.WaitGroup
+		for k := 0; k < 3; k++ {
+			wg.Add(1)
+			go func(k int) {
+				defer wg.Done()
+				i := first + k
+				start := time.Now()
+				w := pacedRead(t, e.m(fmt.Sprint("f", i)), files[i], 0, int64(len(files[i])), 128<<10, rate, 3<<20)
+				if rate < 5e6 {
+					res[k] = w
+				} else {
+					res[k] = time.Since(start)
+				}
+			}(k)
+		}
+		wg.Wait()
+		return res
+	}
+	worst := run(0, 4e6)
+	t.Logf("3 × 4 MB/s: longest reads after warm-up %v", worst)
+	for _, w := range worst {
+		if w > 100*time.Millisecond {
+			t.Errorf("a stream waited %v", w)
+		}
+	}
+	took := run(3, 10e6)
+	t.Logf("3 × 10 MB/s: took %v", took)
+	lo, hi := took[0], took[0]
+	for _, d := range took {
+		lo, hi = min(lo, d), max(hi, d)
+	}
+	if float64(hi) > 1.5*float64(lo) {
+		t.Errorf("unfair: the streams took %v", took)
 	}
 }

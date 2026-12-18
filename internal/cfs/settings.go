@@ -17,6 +17,7 @@ import (
 type pfSettings struct {
 	enabled    bool          // enabled: prefetch at all (read-ahead too)
 	stream     bool          // stream: stream detection, adaptive window
+	lead       time.Duration // lead: wanted lead of a paced stream in time
 	readAhead  int           // read_ahead: blocks after a sequential read
 	maxAhead   int64         // max_ahead: largest window of one stream
 	jobs       int           // jobs: prefetch reads at a time
@@ -24,9 +25,10 @@ type pfSettings struct {
 }
 
 // pfKeys lists the keys in the order they are shown.
-var pfKeys = []string{"enabled", "stream", "read_ahead", "max_ahead", "jobs", "close_grace"}
+var pfKeys = []string{"enabled", "stream", "read_ahead", "lead", "max_ahead", "jobs", "close_grace"}
 
 const (
+	defaultLead       = 30 * time.Second
 	defaultMaxAhead   = 256 << 20
 	defaultCloseGrace = 5 * time.Second
 )
@@ -35,10 +37,14 @@ func settingsFromConfig(c *Config) pfSettings {
 	s := pfSettings{
 		enabled:    true,
 		stream:     !c.NoStream,
+		lead:       c.StreamLead,
 		readAhead:  c.ReadAhead,
 		maxAhead:   c.StreamMaxAhead,
 		jobs:       c.PrefetchJobs,
 		closeGrace: c.CloseGrace,
+	}
+	if s.lead <= 0 {
+		s.lead = defaultLead
 	}
 	if s.maxAhead <= 0 {
 		s.maxAhead = defaultMaxAhead
@@ -76,6 +82,8 @@ func (s *pfSettings) get(k string) string {
 		return fmtBool(s.stream)
 	case "read_ahead":
 		return strconv.Itoa(s.readAhead)
+	case "lead":
+		return s.lead.String()
 	case "max_ahead":
 		return FormatSize(s.maxAhead)
 	case "jobs":
@@ -114,6 +122,14 @@ func (s *pfSettings) set(k, v string) error {
 		}
 		if err == nil {
 			s.readAhead = n
+		}
+	case "lead":
+		var d time.Duration
+		if d, err = time.ParseDuration(v); err == nil && d <= 0 {
+			err = fmt.Errorf("lead must be positive")
+		}
+		if err == nil {
+			s.lead = d
 		}
 	case "max_ahead":
 		var n int64
