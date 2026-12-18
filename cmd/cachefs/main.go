@@ -62,6 +62,7 @@ func main() {
 		flag.Usage()
 		os.Exit(2)
 	}
+	nofile := cfs.RaiseNofile()
 	bs, err := cfs.ParseSize(*blockSize)
 	if err != nil || bs < 4096 || bs%4096 != 0 {
 		log.Fatalf("bad -block-size %q", *blockSize)
@@ -140,6 +141,9 @@ func main() {
 	}
 	c.Start()
 	log.Printf("cachefs %s: mounted %s on %s (cache %s)", cfs.VersionString(), flag.Arg(0), flag.Arg(2), flag.Arg(1))
+	if n := nofile; n < 1<<18 {
+		log.Printf("open files limit %d: at most about %d files can be open at once (raise the hard limit, e.g. LimitNOFILE= or ulimit -Hn)", n, n/2)
+	}
 
 	// SIGUSR1 writes a goroutine dump to the log, for bug reports.
 	usr1 := make(chan os.Signal, 1)

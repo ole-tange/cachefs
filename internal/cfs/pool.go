@@ -93,6 +93,8 @@ const (
 	recentKeep = 30 * time.Second
 	// maxHeldFds: backing fds of closed files kept open at most.
 	maxHeldFds = 16
+	// maxGraces: closed files that prefetch goes on for at most.
+	maxGraces = 64
 	// errorPause: a stream whose prefetch failed gets no prefetch for
 	// this long.
 	errorPause = 5 * time.Second
@@ -698,6 +700,15 @@ func (p *prefetcher) lastClose(st *fileState) bool {
 		// Still in the grace of an earlier close: start it anew.
 		if tm.Stop() {
 			tm.Reset(grace)
+		}
+		return false
+	}
+	// Each file in its grace holds its fds: with many files closed at
+	// once (small files read in parallel), only the first maxGraces
+	// get one.
+	if len(p.graces) >= maxGraces {
+		for _, s := range t.s {
+			p.cancelLocked(s)
 		}
 		return false
 	}

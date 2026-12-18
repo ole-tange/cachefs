@@ -113,10 +113,14 @@ type FS struct {
 	dataDir  string
 	metaDir  string
 	linksDir string
-	isRoot   bool
-	euid     int
-	egid     int
-	umask    uint32
+	// tmpDir holds placeholders while they are made; they are renamed
+	// into data/ when complete (see placeholderStat).
+	tmpDir string
+	tmpSeq atomic.Uint64
+	isRoot bool
+	euid   int
+	egid   int
+	umask  uint32
 	// noRename2: the backing directory does not support renameat2 flags.
 	noRename2 atomic.Bool
 	// prefetch: directories being listed in the background.
@@ -173,6 +177,8 @@ type FS struct {
 	prefetchUsedByte   atomic.Int64
 	prefetchWastedByte atomic.Int64
 	evictKick          chan struct{}
+	ckptKick           chan struct{}
+	lingering          int // closed states waiting for their meta (statesMu)
 
 	validMu   sync.Mutex
 	validated map[uint64]bool
@@ -224,6 +230,7 @@ func New(cfg Config) (*FS, error) {
 		dataDir:     filepath.Join(cfg.CacheDir, "data"),
 		metaDir:     filepath.Join(cfg.CacheDir, "meta"),
 		linksDir:    filepath.Join(cfg.CacheDir, "links"),
+		tmpDir:      filepath.Join(cfg.CacheDir, "tmp"),
 		isRoot:      os.Geteuid() == 0,
 		euid:        os.Geteuid(),
 		egid:        os.Getegid(),
@@ -238,10 +245,13 @@ func New(cfg Config) (*FS, error) {
 		stop:        make(chan struct{}),
 		bstats:      newBackingStats(),
 		evictKick:   make(chan struct{}, 1),
+		ckptKick:    make(chan struct{}, 1),
 	}
 	fs.pf = newPrefetcher(fs)
 	fs.lru.setColdInsert(fs.pf.coldInsert())
-	for _, d := range []string{fs.dataDir, fs.metaDir, fs.linksDir} {
+	// Placeholders left half made by a crash.
+	os.RemoveAll(fs.tmpDir)
+	for _, d := range []string{fs.dataDir, fs.metaDir, fs.linksDir, fs.tmpDir} {
 		if err := os.MkdirAll(d, 0700); err != nil {
 			return nil, err
 		}
@@ -551,6 +561,8 @@ func (fs *FS) checkpointLoop() {
 		case <-fs.stop:
 			return
 		case <-t.C:
+			fs.checkpoint(false)
+		case <-fs.ckptKick:
 			fs.checkpoint(false)
 		}
 	}
