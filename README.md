@@ -71,6 +71,12 @@ cachefs [flags] BACKING CACHE MOUNTPOINT
 Stop with `fusermount3 -u MOUNTPOINT` (or Ctrl-C). Unwritten changes stay in
 CACHE and are written out at the next mount.
 
+A clean unmount leaves `CACHE/lru.snap` (what is cached, in LRU order) and
+`CACHE/clean`, so the next mount reads one small file instead of every meta
+file in CACHE. After a crash, a second Ctrl-C or a flusher that hung at
+unmount, the mount reads all meta files, which takes a while with millions of
+cached files (100,000 took about 8 s against 0.1 s from `lru.snap`).
+
 The default block of 1 MiB takes about 2 s on a BACKING at 500 KB/s
 (e.g. sshfs over a long link), which works well. On a much slower
 BACKING (say 500 kbit/s, where 1 MiB takes about 17 s) a smaller block

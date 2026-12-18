@@ -129,24 +129,31 @@ Mount, before anything in the cache is changed (journal replay, eviction,
 writes, the `meta/` migration):
 
 1. if `clean` exists, read and check `lru.snap`
-2. remove `clean` and `lru.snap`, fsync the cache directory
+2. remove `clean` and `lru.snap`, fsync the cache directory (if that fails,
+   the mount fails: a `clean` left behind would make the mount after a crash
+   trust an old snapshot)
 3. with a valid snapshot: load it; otherwise run the full scan
 
 So a crash at any point after the mount, or before `clean` was written at
 unmount, leads to the full scan. A `lru.snap` without `clean` is stale and
 ignored.
 
-Format: a header (little endian), then the body compressed with gzip.
+Format: a header of 72 bytes (little endian), then the body compressed with
+gzip.
 
-| Field | Note |
-|---|---|
-| magic `CFSL`, version | |
-| block size, blocks per extent | must match the mount |
-| cache id | must match `cacheid`, so a snapshot from another cache is refused |
-| number of records | |
-| cached blocks, clean and dirty | the counters the scan would have built |
-| marker position | number of records in front of the cold-insert marker |
-| CRC32 of the uncompressed body | |
+| Offset | Field | Note |
+|---|---|---|
+| 0 | magic `CFSL` | |
+| 4 | version | 1 |
+| 8 | block size | must match the mount |
+| 16 | blocks per extent | must match the mount |
+| 24 | cache id | must match `cacheid`, so a snapshot from another cache is refused |
+| 32 | number of records | |
+| 40 | clean blocks | the counters the scan would have built |
+| 48 | dirty blocks | |
+| 56 | marker position | number of records in front of the cold-insert marker |
+| 64 | CRC32 | of the uncompressed body followed by header bytes 0–63 |
+| 68 | reserved | 0 |
 
 The body has one record per extent, from the front of the LRU (most recently
 used) to the back, without the marker:
@@ -155,17 +162,27 @@ used) to the back, without the marker:
 |---|---|
 | inode | zigzag varint, difference to the previous record's inode |
 | extent number | uvarint |
-| cached blocks in the extent | uvarint |
 | `pf << 1 \| cold` | uvarint: prefetched blocks not read yet, cold flag |
 
-The snapshot is refused on a wrong magic, version, block size, extent size or
-cache id, a wrong number of records, a truncated body or a wrong checksum
-(gzip's own CRC also covers the compressed stream). Then the full scan runs.
+There is no count of the cached blocks per extent: the LRU in memory does not
+know it (the bitmaps of files that are not open are only in the meta files,
+and reading them at unmount would be the seeks the snapshot saves), and the
+LRU does not need it. The block counters are in the header.
 
-Size: a record is 4–8 bytes before compression. 5 million extents are about
-65 MB at fixed width, and with delta coding and gzip about 12.5 MB when the
-extents of a file lie together in the LRU and about 20.6 MB in random order.
-That is read and decoded in well under a second, instead of millions of seeks.
+The snapshot is refused on a wrong magic, version, block size, extent size or
+cache id, a marker beyond the last record, a wrong number of records (too few
+in the body, or data after the last), a truncated body, a wrong checksum
+(gzip's own CRC also covers the compressed stream, and the CRC in the header
+also covers the header), an extent that comes twice, or a cold extent in front
+of the marker. Then the full scan runs.
+
+Size: a record is 3–15 bytes before compression, mostly 3–6. Measured with 1
+million extents (`BenchmarkLRUSnap`): 0.6 MB when the extents of a file lie
+together in the LRU and 4.2 MB in random order, so 5 million extents are 3–21
+MB. Writing takes 0.15 s per million extents; reading 0.6–1.1 s, most of it
+building the LRU's maps, which the scan does as well (on a 2.3 GHz Xeon). With
+100,000 cached files (`TestLRUSnapMountTime`, cold page cache) the mount took
+0.12 s with the snapshot and 7.7 s with the scan.
 
 Compared to the scan, the snapshot keeps the order of the extents, the cold
 segment and the count of prefetched, unread blocks (`prefetch_wasted_bytes`
@@ -488,10 +505,12 @@ Each call is a round trip over a network, so the flusher saves where it can:
 progress is interrupted between two 64 KiB pieces and stays in the journal
 until the next mount. A second Ctrl-C exits immediately. If the flusher hangs
 in a system call against backing (network or disk gone), it waits at most 15
-seconds; the operation is redone at the next mount. Finally all meta files and
-the journal are written and fsynced, and the LRU snapshot and `clean` are
-written (see *LRU snapshot*). If the flusher had to be abandoned, `clean` is
-not written.
+seconds; the operation is redone at the next mount. Background listings of
+the directories above an opened file are waited for too (within the same 15
+seconds), as their merge with backing may remove cached files. Finally all
+meta files and the journal are written and fsynced, and the LRU snapshot and
+`clean` are written (see *LRU snapshot*). If the flusher had to be abandoned,
+or a meta file or the journal could not be written, `clean` is not written.
 
 ## Check after remount
 
@@ -642,8 +661,13 @@ tests cover, among other things, many nested renames while paused (compaction,
 with and without restart), checking files and directories after remount,
 append after a change in backing, that a deleted open file is not uploaded,
 that a replaced backing file is detected at upload, and background listing of
-the directories above an opened file. `make test-long` runs the random tests
-with 40 seeds.
+the directories above an opened file. The LRU snapshot tests write and read
+random LRUs (cold extents, marker anywhere), refuse every truncation and every
+changed byte, check that a clean unmount and mount give the same LRU, cold
+segment and counters without the scan, that a crash or a stale, broken or
+foreign `lru.snap` leads to the scan with the counters of the meta files, and
+that `clean` is gone before the journal is opened. `make test-long` runs the
+random tests with 40 seeds.
 
 The prefetch tests replace the reads and opens of backing with a throttled
 version (a latency per call and one token bucket shared by all calls, so
