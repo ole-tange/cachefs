@@ -348,13 +348,13 @@ per stream in streaming mode (`mode` is `paced`, `bulk`, or `warming` while
 the rate is not known yet):
 
 ```
-stream               "film.mkv" pos=1.2G rate=7.1MB/s lead=28s window=210.0M ahead=198.0M inflight=2 stalls=0 mode=paced
+stream               "film.mkv" pos=1229M rate=7.1MB/s lead=28s window=210M ahead=198M inflight=2 stalls=0 mode=paced
 ```
 
 The log says when a stream enters streaming mode and when it goes idle (path,
 position, window, rate), when its prefetch was evicted unread, and warns when
 the streams have read faster than backing delivers for more than 10 s
-(`backing too slow: the streams read 9.0 MB/s, backing gives 6.0 MB/s`). At
+(`backing too slow: the streams read 9000KB/s, backing gives 6000KB/s`). At
 most one line per file per minute.
 
 ## Writing and write-behind

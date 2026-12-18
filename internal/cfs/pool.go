@@ -474,7 +474,7 @@ func (p *prefetcher) logLineLocked(s *stream, now time.Time, what string) string
 	s.logged = now
 	msg := fmt.Sprintf("stream %s: %s at %s, window %s", s.name(), what, humanSize(float64(s.pos)), humanSize(float64(s.window)))
 	if r := s.rate.get(); r > 0 {
-		msg += fmt.Sprintf(", rate %.1f MB/s", r/1e6)
+		msg += ", rate " + humanRate(r)
 	}
 	return msg
 }
@@ -814,7 +814,7 @@ func (p *prefetcher) tick(now time.Time) {
 			if lp.capped {
 				what = "prefetch rate cap too low"
 			}
-			logs = append(logs, fmt.Sprintf("%s: the streams read %.1f MB/s, backing gives %.1f MB/s", what, want/1e6, lp.bw/1e6))
+			logs = append(logs, fmt.Sprintf("%s: the streams read %s, backing gives %s", what, humanRate(want), humanRate(lp.bw)))
 		}
 	} else {
 		p.overSince = time.Time{}
@@ -1123,8 +1123,8 @@ func (p *prefetcher) streamStatus() (active int, lines []string) {
 		if r > 0 {
 			lead = fmt.Sprintf("%.0fs", float64(max(s.next-s.pos, 0))/r)
 		}
-		lines = append(lines, fmt.Sprintf("%s pos=%s rate=%.1fMB/s lead=%s window=%s ahead=%s inflight=%d stalls=%d mode=%s",
-			s.name(), humanSize(float64(s.pos)), r/1e6, lead, humanSize(float64(s.window)),
+		lines = append(lines, fmt.Sprintf("%s pos=%s rate=%s lead=%s window=%s ahead=%s inflight=%d stalls=%d mode=%s",
+			s.name(), humanSize(float64(s.pos)), humanRate(r), lead, humanSize(float64(s.window)),
 			humanSize(float64(s.aheadB)), s.inflight, s.stalls, s.modeName(now)))
 	}
 	return len(ss), lines

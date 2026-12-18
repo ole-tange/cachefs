@@ -179,7 +179,7 @@ func (fs *FS) progressLoop() {
 		n := fs.j.PendingCount()
 		op, since := fs.currentOp()
 		if done != last || up != lastUp {
-			fs.log.Printf("flush: %d operations done in %v (%.1f MB uploaded), %d left", done-last, every, float64(up-lastUp)/1e6, n)
+			fs.log.Printf("flush: %d operations done in %v (%s uploaded), %d left", done-last, every, humanBytes(float64(up-lastUp)), n)
 		} else if op != "" && time.Since(since) > every {
 			fs.log.Printf("flush: %s has run for %.0fs; backing directory slow or hung? (cat .cachefs/stacks for details)", op, time.Since(since).Seconds())
 		} else if op == "" && n > 0 {
