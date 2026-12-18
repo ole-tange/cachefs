@@ -21,7 +21,7 @@ import (
 
 	"github.com/hanwen/go-fuse/v2/fs"
 	"github.com/hanwen/go-fuse/v2/fuse"
-	"github.com/ole-tange/cachefs/internal/cfs"
+	"ole.tange.dk/software/cachefs/internal/cfs"
 )
 
 func parseSize(s string) (int64, error) {
