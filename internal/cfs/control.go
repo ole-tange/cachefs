@@ -276,7 +276,7 @@ func (cfs *FS) Status() string {
 		if t := cfs.upTotal.Load(); t > 0 {
 			d := cfs.upDone.Load()
 			s := time.Since(since).Seconds()
-			p("flush_current_bytes", fmt.Sprintf("%d of %d (%.1f kB/s)", d, t, float64(d)/1e3/s))
+			p("flush_current_bytes", fmt.Sprintf("%d of %d (%s)", d, t, humanRate(float64(d)/s)))
 		}
 	}
 	p("flushed_ops", cfs.flushedOps.Load())
