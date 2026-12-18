@@ -127,6 +127,14 @@ type FS struct {
 	evictions   atomic.Int64
 	fetchedByte atomic.Int64
 
+	// Reading: bytes fetched for clients (demand) and in advance
+	// (prefetch); reads that had to wait for backing, and how long.
+	bstats          *backingStats
+	demandFetchByte atomic.Int64
+	prefetchByte    atomic.Int64
+	demandStalls    atomic.Int64
+	demandStallNs   atomic.Int64
+
 	validMu   sync.Mutex
 	validated map[uint64]bool
 
@@ -189,6 +197,7 @@ func New(cfg Config) (*FS, error) {
 		validated:   map[uint64]bool{},
 		lru:         newLRU(cfg.ExtentBlocks),
 		stop:        make(chan struct{}),
+		bstats:      newBackingStats(),
 	}
 	for _, d := range []string{fs.dataDir, fs.metaDir, fs.linksDir} {
 		if err := os.MkdirAll(d, 0700); err != nil {
