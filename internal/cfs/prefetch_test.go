@@ -12,6 +12,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 // throttle makes the backing directory slow: every read and open waits
@@ -127,4 +129,60 @@ func TestThrottledBaseline(t *testing.T) {
 	worst := pacedRead(t, e.m("paced"), paced, 0, int64(len(paced)), 128<<10, 4e6, 1<<20)
 	t.Logf("bulk %.1f MB/s (%.0f %% of 20 MB/s); paced 4 MB/s: longest read %v", bw/1e6, bw/20e6*100, worst)
 	t.Logf("status:\n%s", e.ctl("status"))
+}
+
+// openRandom opens a file of the mount with the kernel's readahead
+// turned off, so cachefs sees exactly the reads the test makes.
+func openRandom(t *testing.T, p string) *os.File {
+	t.Helper()
+	f, err := os.Open(p)
+	must(t, err)
+	must(t, unix.Fadvise(int(f.Fd()), 0, 0, unix.FADV_RANDOM))
+	return f
+}
+
+func readAt(t *testing.T, f *os.File, want []byte, off int64, n int) {
+	t.Helper()
+	buf := make([]byte, n)
+	m, err := f.ReadAt(buf, off)
+	if err != nil && err != io.EOF {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(buf[:m], want[off:off+int64(m)]) {
+		t.Fatalf("read at %d: content differs", off)
+	}
+}
+
+// The read-ahead is fetched in the background: the client gets its own
+// block without waiting for the blocks after it, and a read at offset 0
+// counts as sequential.
+func TestAsyncReadAhead(t *testing.T) {
+	throttleBacking(t, 30*time.Millisecond, 20e6)
+	e := newEnv(t, Config{BlockSize: 64 << 10, ReadAhead: 2})
+	data := randBytes(rand.New(rand.NewSource(8)), 8<<20)
+	must(t, os.WriteFile(e.b("f"), data, 0644))
+	e.mount()
+	f := openRandom(t, e.m("f"))
+	defer f.Close()
+	readAt(t, f, data, 0, 64<<10)
+	if d := e.fs.demandFetchByte.Load(); d != 64<<10 {
+		t.Fatalf("client fetched %d bytes, want one block", d)
+	}
+	waitFor(t, func() bool { return e.fs.prefetchByte.Load() == 128<<10 })
+	// The read-ahead is there: no fetch for the client.
+	readAt(t, f, data, 64<<10, 128<<10)
+	if d := e.fs.demandFetchByte.Load(); d != 64<<10 {
+		t.Fatalf("client fetched %d bytes, want the read-ahead to serve it", d)
+	}
+	// A read a bit beyond the end of the last one (a gap of pages the
+	// kernel had) is still sequential.
+	waitFor(t, func() bool { return e.fs.prefetchByte.Load() == 256<<10 })
+	readAt(t, f, data, 320<<10, 64<<10)
+	waitFor(t, func() bool { return e.fs.prefetchByte.Load() == 384<<10 })
+	// A read far away is not; it gets no read-ahead.
+	readAt(t, f, data, 6<<20, 4<<10)
+	time.Sleep(200 * time.Millisecond)
+	if p := e.fs.prefetchByte.Load(); p != 384<<10 {
+		t.Fatalf("prefetched %d bytes after a seek, want 384 KiB", p)
+	}
 }

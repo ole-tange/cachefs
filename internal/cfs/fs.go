@@ -42,6 +42,9 @@ type Config struct {
 	// CheckpointInterval is how often bitmaps are written to the meta
 	// files and the journal is fsynced.
 	CheckpointInterval time.Duration
+	// PrefetchJobs is the largest number of reads from the backing
+	// directory that prefetch file data at a time (default 4).
+	PrefetchJobs int
 	// ExtentBlocks is the LRU granularity in blocks.
 	ExtentBlocks int64
 	// CtlName is the name of the hidden control directory in the root.
@@ -130,6 +133,7 @@ type FS struct {
 	// Reading: bytes fetched for clients (demand) and in advance
 	// (prefetch); reads that had to wait for backing, and how long.
 	bstats          *backingStats
+	pf              *prefetcher
 	demandFetchByte atomic.Int64
 	prefetchByte    atomic.Int64
 	demandStalls    atomic.Int64
@@ -199,6 +203,7 @@ func New(cfg Config) (*FS, error) {
 		stop:        make(chan struct{}),
 		bstats:      newBackingStats(),
 	}
+	fs.pf = newPrefetcher(fs)
 	for _, d := range []string{fs.dataDir, fs.metaDir, fs.linksDir} {
 		if err := os.MkdirAll(d, 0700); err != nil {
 			return nil, err
@@ -417,6 +422,7 @@ func (fs *FS) Start() {
 // the next mount. It may be called before the file system is unmounted.
 func (fs *FS) Interrupt() {
 	fs.stopOnce.Do(func() {
+		fs.pf.close()
 		close(fs.stop)
 		fs.j.Shutdown()
 	})

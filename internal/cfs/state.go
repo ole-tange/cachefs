@@ -51,6 +51,8 @@ type fileState struct {
 	removed   bool          // the file is gone, meta deleted
 	gonePend  bool          // file lost its last name while open
 	hint      func() string // path of the file from the FUSE tree
+
+	streams *streamTable // sequential readers; guarded by fs.pf.mu
 }
 
 func (st *fileState) hasData() bool { return st.flags&fData != 0 }
@@ -284,6 +286,7 @@ func (fs *FS) freeStateLocked(st *fileState) {
 	if fs.states[st.ino] == st {
 		delete(fs.states, st.ino)
 	}
+	fs.pf.detach(st)
 	if st.fd >= 0 {
 		unix.Close(st.fd)
 		st.fd = -1

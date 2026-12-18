@@ -8,7 +8,6 @@ import (
 	"context"
 	"fmt"
 	"io"
-	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -25,7 +24,6 @@ type fileHandle struct {
 	// offset from the kernel, whose idea of the size can be stale when
 	// the file changed in backing before the open.
 	appendMode bool
-	lastEnd    atomic.Int64 // end of the previous read, for sequential detection
 }
 
 var _ = (fs.FileReader)((*fileHandle)(nil))
@@ -35,12 +33,10 @@ var _ = (fs.FileFsyncer)((*fileHandle)(nil))
 var _ = (fs.FileFlusher)((*fileHandle)(nil))
 var _ = (fs.FileGetattrer)((*fileHandle)(nil))
 
+// Read fetches only the blocks it needs; the read-ahead after them is
+// fetched in the background (pool.go).
 func (h *fileHandle) Read(ctx context.Context, dest []byte, off int64) (fuse.ReadResult, syscall.Errno) {
 	st := h.st
-	ra := 0
-	if off == h.lastEnd.Load() && off > 0 {
-		ra = st.fs.cfg.ReadAhead
-	}
 	for attempt := 0; ; attempt++ {
 		st.mu.Lock()
 		size := st.sizeLocked()
@@ -53,7 +49,7 @@ func (h *fileHandle) Read(ctx context.Context, dest []byte, off int64) (fuse.Rea
 		if end > size {
 			end = size
 		}
-		waited, e := st.ensure(off, end, ra)
+		waited, e := st.ensure(off, end)
 		st.fs.demandWaited(waited)
 		if e != 0 {
 			return nil, e
@@ -66,8 +62,8 @@ func (h *fileHandle) Read(ctx context.Context, dest []byte, off int64) (fuse.Rea
 		ok := st.evictGen == gen
 		st.mu.Unlock()
 		if ok || attempt > 10 {
-			h.lastEnd.Store(off + int64(n))
 			st.touch(off, off+int64(n))
+			st.fs.pf.observe(st, off, off+int64(n))
 			return fuse.ReadResultData(dest[:n]), 0
 		}
 	}
@@ -127,10 +123,10 @@ func (st *fileState) touch(off, end int64) {
 
 // ensure makes sure the bytes [off, end) can be read from the cache
 // file: every block that is not cached and lies (partly) below
-// backingSize is fetched from the backing file. ra extra blocks after
-// the range are fetched too, if missing. It returns how long it waited
-// for the backing file (its own fetches and fetches by others).
-func (st *fileState) ensure(off, end int64, ra int) (waited time.Duration, errno syscall.Errno) {
+// backingSize is fetched from the backing file. It returns how long it
+// waited for the backing file (its own fetches and fetches by others,
+// such as a prefetch of the same blocks).
+func (st *fileState) ensure(off, end int64) (waited time.Duration, errno syscall.Errno) {
 	bs := st.fs.bs
 	if end <= off {
 		return 0, 0
@@ -180,12 +176,6 @@ func (st *fileState) ensure(off, end int64, ra int) (waited time.Duration, errno
 			}
 			<-wait
 			continue
-		}
-		// Extend with read-ahead (and to the end of the requested
-		// range) while the blocks are missing.
-		limit := last + 1 + int64(ra)
-		for runEnd < limit && runEnd*bs < st.backingSize && st.bits(runEnd) == bNone && st.fetching[runEnd] == nil {
-			runEnd++
 		}
 		c := make(chan struct{})
 		for b := runStart; b < runEnd; b++ {
@@ -413,12 +403,12 @@ func (st *fileState) write(data []byte, off int64) (int, syscall.Errno) {
 	for {
 		// Blocks only partly overwritten must hold their old content.
 		if off%bs != 0 {
-			if _, e := st.ensure(first*bs, first*bs+1, 0); e != 0 {
+			if _, e := st.ensure(first*bs, first*bs+1); e != 0 {
 				return 0, e
 			}
 		}
 		if end%bs != 0 {
-			if _, e := st.ensure(last*bs, last*bs+1, 0); e != 0 {
+			if _, e := st.ensure(last*bs, last*bs+1); e != 0 {
 				return 0, e
 			}
 		}
