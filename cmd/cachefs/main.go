@@ -30,7 +30,7 @@ func main() {
 		cacheSize  = flag.String("cache-size", "0", "max cached data (0 = 50% of free space in CACHE)")
 		readAhead  = flag.Int("read-ahead", 2, "blocks fetched in the background after a sequential read")
 		stream     = flag.Bool("stream", true, "detect streaming readers and prefetch ahead of them")
-		lead       = flag.Duration("stream-lead", 30*time.Second, "wanted lead in time for a stream with a tempo of its own")
+		lead       = flag.Duration("stream-lead", 65*time.Second, "wanted lead in time for a stream with a tempo of its own")
 		maxAhead   = flag.String("stream-max-ahead", "256M", "largest prefetch window of one stream")
 		pfJobs     = flag.Int("prefetch-jobs", 4, "prefetch reads from BACKING at a time")
 		closeGrace = flag.Duration("prefetch-close-grace", 0, "how long prefetch goes on after the last close (0 = max(5s, 20 × backing latency))")
@@ -62,6 +62,7 @@ func main() {
 		flag.Usage()
 		os.Exit(2)
 	}
+	nofile := cfs.RaiseNofile()
 	bs, err := cfs.ParseSize(*blockSize)
 	if err != nil || bs < 4096 || bs%4096 != 0 {
 		log.Fatalf("bad -block-size %q", *blockSize)
@@ -140,6 +141,9 @@ func main() {
 	}
 	c.Start()
 	log.Printf("cachefs %s: mounted %s on %s (cache %s)", cfs.VersionString(), flag.Arg(0), flag.Arg(2), flag.Arg(1))
+	if n := nofile; n < 1<<18 {
+		log.Printf("open files limit %d: at most about %d files can be open at once (raise the hard limit, e.g. LimitNOFILE= or ulimit -Hn)", n, n/2)
+	}
 
 	// SIGUSR1 writes a goroutine dump to the log, for bug reports.
 	usr1 := make(chan os.Signal, 1)

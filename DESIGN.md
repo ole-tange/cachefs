@@ -41,10 +41,14 @@ CACHE/
   meta/xxx/<ino>     meta file for the data entry with inode <ino> (hex; xxx = ino & 0xfff)
   meta/xxx/<ino>.d   hard link to the data file (only files with cached data)
   links/<dev>-<ino>  index of hard links in backing (hex)
+  tmp/               placeholders while they are made (emptied at mount)
   journal            pending operations (JSON lines)
   journal.pos        sequence number: this and all older operations are done
   journal.done       operations done out of order (see *Parallel flush*)
   blocksize          the block size the cache was created with
+  cacheid            random id of this cache, created at the first mount
+  lru.snap           LRU snapshot written at clean unmount (see *LRU snapshot*)
+  clean              exists after a clean unmount, until the next mount changes anything
   paused             exists when flushing is paused
 ```
 
@@ -57,6 +61,33 @@ Each entry in the frontend exists as a real entry in `cache/data` with the
 correct type, size, mode, owner (as root) and times. Entries fetched from
 backing are called *placeholders*: regular files are created as sparse files
 with the right size, and the contents are fetched block by block as needed.
+
+A placeholder is made in `cache/tmp` – size, owner, mode, xattrs, meta file and
+times – and renamed into place with `RENAME_NOREPLACE` only when complete (a
+further name of a file with hard links in backing is one `link`). Lookups do
+not take the directory lock when the entry already exists, so an entry made in
+place could be opened half made: read as empty before its size was set, or
+seen as changed in backing (and its cached data dropped) before its meta file
+and times were written.
+
+### Open files
+
+cachefs holds one fd per open file (the cache file; the backing file only while
+fetching or uploading), and keeps it a while after the last close: until the
+checkpointer has written the meta file, and during the prefetch grace. Both
+are bounded, so reading many files quickly does not use up the open files:
+
+* at most 512 closed files wait for the checkpointer; beyond that the closer
+  writes the meta file itself (each needs an fdatasync, which the checkpointer
+  alone cannot keep up with when many clients read at once), and the
+  checkpointer is started at once;
+* at most 64 closed files get a prefetch grace.
+
+At start, cachefs raises its limit of open files as far as allowed: the hard
+limit up to `fs.nr_open` (root, or `CAP_SYS_RESOURCE`), the soft limit to the
+hard one. It logs a warning when the limit is below 262,144. 150,000 files open
+at once therefore need a hard limit above 150,000 (as root this is automatic;
+otherwise e.g. `LimitNOFILE=` in a systemd unit, or `ulimit -Hn`).
 
 A directory is *listed* when all its entries exist in the cache. Then the cache
 is authoritative for it, and a missing name means `ENOENT` without asking
@@ -104,9 +135,95 @@ keeps the inode number taken as long as data is cached. The extra link is
 subtracted from `st_nlink`.
 
 The meta header is cached in memory (also "has no meta file"), so `stat` and
-lookups do not read files. At start, `meta/` is scanned: cached blocks are
-counted, the LRU list is rebuilt from the last access, and `.d` links to files
-that have no other names left are removed together with their meta file.
+lookups do not read files. At start after a crash (or without a valid LRU
+snapshot), `meta/` is scanned: cached blocks are counted, the LRU list is
+rebuilt from the last access, and `.d` links to files that have no other names
+left are removed together with their meta file. This reads one meta file per
+cached file, which takes long with millions of cached files.
+
+### LRU snapshot
+
+After a clean unmount the scan is skipped: the LRU and the block counters are
+read from `lru.snap` in one sequential read.
+
+Unmount, after the flusher and the checkpointer have stopped and all meta files
+and the journal are fsynced:
+
+1. write `lru.snap.tmp`, fsync it, rename it to `lru.snap`
+2. fsync the cache directory
+3. create `clean`, fsync the cache directory
+
+Mount, before anything in the cache is changed (journal replay, eviction,
+writes, the `meta/` migration):
+
+1. if `clean` exists, read and check `lru.snap`
+2. remove `clean` and `lru.snap`, fsync the cache directory (if that fails,
+   the mount fails: a `clean` left behind would make the mount after a crash
+   trust an old snapshot)
+3. with a valid snapshot: load it; otherwise run the full scan
+
+So a crash at any point after the mount, or before `clean` was written at
+unmount, leads to the full scan. A `lru.snap` without `clean` is stale and
+ignored.
+
+Format: a header of 72 bytes (little endian), then the body compressed with
+gzip.
+
+| Offset | Field | Note |
+|---|---|---|
+| 0 | magic `CFSL` | |
+| 4 | version | 1 |
+| 8 | block size | must match the mount |
+| 16 | blocks per extent | must match the mount |
+| 24 | cache id | must match `cacheid`, so a snapshot from another cache is refused |
+| 32 | number of records | |
+| 40 | clean blocks | the counters the scan would have built |
+| 48 | dirty blocks | |
+| 56 | marker position | number of records in front of the cold-insert marker |
+| 64 | CRC32 | of the uncompressed body followed by header bytes 0–63 |
+| 68 | reserved | 0 |
+
+The body has one record per extent, from the front of the LRU (most recently
+used) to the back, without the marker:
+
+| Field | Encoding |
+|---|---|
+| inode | zigzag varint, difference to the previous record's inode |
+| extent number | uvarint |
+| `pf << 1 \| cold` | uvarint: prefetched blocks not read yet, cold flag |
+
+There is no count of the cached blocks per extent: the LRU in memory does not
+know it (the bitmaps of files that are not open are only in the meta files,
+and reading them at unmount would be the seeks the snapshot saves), and the
+LRU does not need it. The block counters are in the header.
+
+The snapshot is refused on a wrong magic, version, block size, extent size or
+cache id, a marker beyond the last record, a wrong number of records (too few
+in the body, or data after the last), a truncated body, a wrong checksum
+(gzip's own CRC also covers the compressed stream, and the CRC in the header
+also covers the header), an extent that comes twice, or a cold extent in front
+of the marker. Then the full scan runs.
+
+Size: a record is 3–15 bytes before compression, mostly 3–6. Measured with 1
+million extents (`BenchmarkLRUSnap`): 0.6 MB when the extents of a file lie
+together in the LRU and 4.2 MB in random order, so 5 million extents are 3–21
+MB. Writing takes 0.15 s per million extents; reading 0.6–1.1 s, most of it
+building the LRU's maps, which the scan does as well (on a 2.3 GHz Xeon). With
+100,000 cached files (`TestLRUSnapMountTime`, cold page cache) the mount took
+0.12 s with the snapshot and 7.7 s with the scan.
+
+Compared to the scan, the snapshot keeps the order of the extents, the cold
+segment and the count of prefetched, unread blocks (`prefetch_wasted_bytes`
+and `prefetch_used_bytes` stay right after a restart). The scan only knows one
+last-access time per file and puts all extents of a file together, hot.
+
+`.d` links of deleted files are only looked for in the full scan: a file
+deleted while mounted has its `.d` link, meta file and LRU entries removed at
+once, and nothing changes the cache between a clean unmount and the next
+mount, so such links can only be left after a crash. An LRU entry whose meta
+file has disappeared anyway is skipped by the evicter (no state for the
+inode). The last-access time in the meta file is still written, as the
+fallback for the full scan.
 
 ## Reading
 
@@ -190,7 +307,7 @@ has used half of it, and at once when a read had to wait for backing, up to
 the goal:
 
 * paced: rate × (`lead` + chunk time) + chunk × reads in flight – a lead in
-  time (30 s), not in bytes;
+  time (65 s), not in bytes;
 * bulk: enough to keep the backing busy, max(2 × bandwidth × latency, 4
   chunks), at most 32 MiB, so a copy of 50 GB does not fill the cache with
   prefetch;
@@ -243,7 +360,7 @@ values are not kept across mounts.
 | `enabled` | | `1` | prefetch at all (also the read-ahead) |
 | `stream` | `-stream` | `1` | stream detection and windows; `0` leaves only the read-ahead |
 | `read_ahead` | `-read-ahead` | `2` | blocks after a sequential read; smallest window |
-| `lead` | `-stream-lead` | `30s` | lead in time of a paced stream |
+| `lead` | `-stream-lead` | `65s` | lead in time of a paced stream |
 | `max_ahead` | `-stream-max-ahead` | `256M` | largest window of one stream |
 | `jobs` | `-prefetch-jobs` | `4` | prefetch reads at a time, all streams |
 | `cold_insert` | `-prefetch-cold-insert` | `0.9` | where prefetched data enters the LRU |
@@ -416,8 +533,12 @@ Each call is a round trip over a network, so the flusher saves where it can:
 progress is interrupted between two 64 KiB pieces and stays in the journal
 until the next mount. A second Ctrl-C exits immediately. If the flusher hangs
 in a system call against backing (network or disk gone), it waits at most 15
-seconds; the operation is redone at the next mount. Finally all meta files and
-the journal are written and fsynced.
+seconds; the operation is redone at the next mount. Background listings of
+the directories above an opened file are waited for too (within the same 15
+seconds), as their merge with backing may remove cached files. Finally all
+meta files and the journal are written and fsynced, and the LRU snapshot and
+`clean` are written (see *LRU snapshot*). If the flusher had to be abandoned,
+or a meta file or the journal could not be written, `clean` is not written.
 
 ## Check after remount
 
@@ -568,8 +689,13 @@ tests cover, among other things, many nested renames while paused (compaction,
 with and without restart), checking files and directories after remount,
 append after a change in backing, that a deleted open file is not uploaded,
 that a replaced backing file is detected at upload, and background listing of
-the directories above an opened file. `make test-long` runs the random tests
-with 40 seeds.
+the directories above an opened file. The LRU snapshot tests write and read
+random LRUs (cold extents, marker anywhere), refuse every truncation and every
+changed byte, check that a clean unmount and mount give the same LRU, cold
+segment and counters without the scan, that a crash or a stale, broken or
+foreign `lru.snap` leads to the scan with the counters of the meta files, and
+that `clean` is gone before the journal is opened. `make test-long` runs the
+random tests with 40 seeds.
 
 The prefetch tests replace the reads and opens of backing with a throttled
 version (a latency per call and one token bucket shared by all calls, so
@@ -626,5 +752,7 @@ read earlier, writes ahead of a stream, the rate cap and the control file.
 * **Prefetch that is never read, more than the cold segment** (unusual: the
   window cap, cancel on seek and the waste measurement keep it small) keeps
   pushing out the oldest hot data, though slower than plain LRU would.
+* **Mount after a crash** reads every meta file (one seek per cached file).
+  Only a clean unmount leaves an LRU snapshot that avoids it.
 * **Data is in RAM twice** while streaming: in the frontend's page cache and in
   the cache file's.

@@ -34,6 +34,9 @@ type fileState struct {
 
 	mu   sync.Mutex
 	refs int // guarded by fs.statesMu
+	// lingering: no references, kept until the checkpointer has
+	// written its meta file. Guarded by fs.statesMu.
+	lingering bool
 
 	fd     int  // O_RDWR fd of the cache data file
 	bfd    int  // O_RDONLY fd of the backing file, -1 if not open
@@ -156,6 +159,7 @@ func (fs *FS) getStateHint(ino uint64, openFn func() (int, error), hint func() s
 	defer fs.statesMu.Unlock()
 	if st := fs.states[ino]; st != nil {
 		st.refs++
+		fs.unlingerLocked(st)
 		if hint != nil {
 			st.mu.Lock()
 			st.hint = hint
@@ -272,7 +276,16 @@ func (st *fileState) materializeLocked() error {
 	return nil
 }
 
-func (fs *FS) putState(st *fileState) {
+func (fs *FS) putState(st *fileState) { fs.putStateTry(st, true) }
+
+// putStateTry releases a reference. When the last one goes and the
+// meta file is not written yet, the state is kept (with its fds) for
+// the checkpointer. When maxLingering states already wait, and persist
+// is true, the caller writes the meta file itself instead: the
+// checkpointer alone cannot keep up with files read or written by many
+// clients at once (each needs an fdatasync), and every waiting state
+// holds open files.
+func (fs *FS) putStateTry(st *fileState, persist bool) {
 	fs.statesMu.Lock()
 	defer fs.statesMu.Unlock()
 	st.refs--
@@ -286,14 +299,50 @@ func (fs *FS) putState(st *fileState) {
 	if gone {
 		fs.removeStateLocked(st)
 	}
+	if keep && persist && !st.lingering && fs.lingering >= maxLingering {
+		st.refs++
+		fs.statesMu.Unlock()
+		st.mu.Lock()
+		if err := st.persistLocked(false); err != nil {
+			fs.log.Printf("persist meta of ino %d: %v", st.ino, err)
+		}
+		st.mu.Unlock()
+		fs.putStateTry(st, false)
+		fs.statesMu.Lock()
+		return
+	}
 	if keep {
-		// The checkpointer persists and frees it.
+		// The checkpointer persists and frees it. When many wait,
+		// it runs at once instead of at its next tick.
+		if !st.lingering {
+			st.lingering = true
+			fs.lingering++
+			if fs.lingering >= maxLingering {
+				select {
+				case fs.ckptKick <- struct{}{}:
+				default:
+				}
+			}
+		}
 		return
 	}
 	fs.freeStateLocked(st)
 }
 
+// maxLingering is the number of closed files waiting for their meta
+// file that makes the checkpointer run at once.
+const maxLingering = 512
+
+// unlingerLocked notes that st is used again. Caller holds fs.statesMu.
+func (fs *FS) unlingerLocked(st *fileState) {
+	if st.lingering {
+		st.lingering = false
+		fs.lingering--
+	}
+}
+
 func (fs *FS) freeStateLocked(st *fileState) {
+	fs.unlingerLocked(st)
 	if fs.states[st.ino] == st {
 		delete(fs.states, st.ino)
 	}

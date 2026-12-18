@@ -52,7 +52,7 @@ cachefs [flags] BACKING CACHE MOUNTPOINT
 | `-cache-size` | `0` | max cached data; 0 = 50 % of the free space in CACHE |
 | `-read-ahead` | `2` | blocks prefetched in the background after a sequential read; also the smallest stream window |
 | `-stream` | `true` | detect streaming readers (players, copies) and prefetch ahead of them |
-| `-stream-lead` | `30s` | wanted lead in time for a stream that reads at a tempo of its own (a player) |
+| `-stream-lead` | `65s` | wanted lead in time for a stream that reads at a tempo of its own (a player) |
 | `-stream-max-ahead` | `256M` | largest prefetch window of one stream |
 | `-prefetch-jobs` | `4` | prefetch reads from BACKING at a time, for all streams |
 | `-prefetch-cold-insert` | `0.9` | where prefetched, unread data enters the LRU: 0 = front, 1 = back |
@@ -71,10 +71,24 @@ cachefs [flags] BACKING CACHE MOUNTPOINT
 Stop with `fusermount3 -u MOUNTPOINT` (or Ctrl-C). Unwritten changes stay in
 CACHE and are written out at the next mount.
 
+A clean unmount leaves `CACHE/lru.snap` (what is cached, in LRU order) and
+`CACHE/clean`, so the next mount reads one small file instead of every meta
+file in CACHE. After a crash, a second Ctrl-C or a flusher that hung at
+unmount, the mount reads all meta files, which takes a while with millions of
+cached files (100,000 took about 8 s against 0.1 s from `lru.snap`).
+
 The default block of 1 MiB takes about 2 s on a BACKING at 500 KB/s
 (e.g. sshfs over a long link), which works well. On a much slower
 BACKING (say 500 kbit/s, where 1 MiB takes about 17 s) a smaller block
 size, e.g. `-block-size 128K`, makes reads that are not cached wait less.
+
+## Many open files
+
+cachefs needs one open file of its own for every file that is open through
+the mount. At start it raises its limit of open files as far as it is allowed
+(as root up to `fs.nr_open`, normally 1,048,576) and warns if the limit is
+below 262,144. Running as another user, raise the hard limit first (e.g.
+`LimitNOFILE=1048576` in a systemd unit, or `ulimit -Hn`).
 
 ## Control
 

@@ -30,7 +30,7 @@ type pfSettings struct {
 var pfKeys = []string{"enabled", "stream", "read_ahead", "lead", "max_ahead", "jobs", "cold_insert", "rate", "close_grace"}
 
 const (
-	defaultLead       = 30 * time.Second
+	defaultLead       = 65 * time.Second
 	defaultMaxAhead   = 256 << 20
 	defaultCloseGrace = 5 * time.Second
 )

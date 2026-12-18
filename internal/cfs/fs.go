@@ -49,7 +49,7 @@ type Config struct {
 	// the read-ahead stays.
 	NoStream bool
 	// StreamLead is the lead in time that is wanted for a stream that
-	// reads at a tempo of its own, like a player (default 30s).
+	// reads at a tempo of its own, like a player (default 65s).
 	StreamLead time.Duration
 	// StreamMaxAhead is the largest prefetch window of one stream
 	// (default 256 MiB).
@@ -101,6 +101,10 @@ func (c *Config) setDefaults() {
 	}
 }
 
+// testHookLRUSnapTaken, if set (tests), is called at mount right after
+// the clean marker was removed.
+var testHookLRUSnapTaken func(*FS)
+
 // FS is the cache file system.
 type FS struct {
 	cfg      Config
@@ -109,10 +113,14 @@ type FS struct {
 	dataDir  string
 	metaDir  string
 	linksDir string
-	isRoot   bool
-	euid     int
-	egid     int
-	umask    uint32
+	// tmpDir holds placeholders while they are made; they are renamed
+	// into data/ when complete (see placeholderStat).
+	tmpDir string
+	tmpSeq atomic.Uint64
+	isRoot bool
+	euid   int
+	egid   int
+	umask  uint32
 	// noRename2: the backing directory does not support renameat2 flags.
 	noRename2 atomic.Bool
 	// prefetch: directories being listed in the background.
@@ -136,6 +144,10 @@ type FS struct {
 	dirtyBlocks  atomic.Int64
 	capacity     int64
 	lru          *lru
+	// cacheID is the random id in CACHE/cacheid; lruFrom says how the
+	// LRU was built at mount: "snapshot" (lru.snap) or "scan".
+	cacheID uint64
+	lruFrom string
 
 	dirLocks [256]sync.Mutex
 	listMu   sync.Mutex
@@ -165,6 +177,8 @@ type FS struct {
 	prefetchUsedByte   atomic.Int64
 	prefetchWastedByte atomic.Int64
 	evictKick          chan struct{}
+	ckptKick           chan struct{}
+	lingering          int // closed states waiting for their meta (statesMu)
 
 	validMu   sync.Mutex
 	validated map[uint64]bool
@@ -216,6 +230,7 @@ func New(cfg Config) (*FS, error) {
 		dataDir:     filepath.Join(cfg.CacheDir, "data"),
 		metaDir:     filepath.Join(cfg.CacheDir, "meta"),
 		linksDir:    filepath.Join(cfg.CacheDir, "links"),
+		tmpDir:      filepath.Join(cfg.CacheDir, "tmp"),
 		isRoot:      os.Geteuid() == 0,
 		euid:        os.Geteuid(),
 		egid:        os.Getegid(),
@@ -230,10 +245,13 @@ func New(cfg Config) (*FS, error) {
 		stop:        make(chan struct{}),
 		bstats:      newBackingStats(),
 		evictKick:   make(chan struct{}, 1),
+		ckptKick:    make(chan struct{}, 1),
 	}
 	fs.pf = newPrefetcher(fs)
 	fs.lru.setColdInsert(fs.pf.coldInsert())
-	for _, d := range []string{fs.dataDir, fs.metaDir, fs.linksDir} {
+	// Placeholders left half made by a crash.
+	os.RemoveAll(fs.tmpDir)
+	for _, d := range []string{fs.dataDir, fs.metaDir, fs.linksDir, fs.tmpDir} {
 		if err := os.MkdirAll(d, 0700); err != nil {
 			return nil, err
 		}
@@ -245,6 +263,19 @@ func New(cfg Config) (*FS, error) {
 	fs.rootIno = rst.Ino
 	if err := fs.checkBlockSize(); err != nil {
 		return nil, err
+	}
+	// Before anything in the cache changes: take the LRU snapshot of
+	// a clean unmount, and remove the clean marker.
+	fs.cacheID = fs.readCacheID()
+	snap, err := fs.takeLRUSnap()
+	if err != nil {
+		return nil, fmt.Errorf("clean marker: %w", err)
+	}
+	if err := fs.ensureCacheID(); err != nil {
+		return nil, fmt.Errorf("cache id: %w", err)
+	}
+	if testHookLRUSnapTaken != nil {
+		testHookLRUSnapTaken(fs)
 	}
 
 	if _, err := os.Stat(fs.pausePath()); err == nil {
@@ -280,8 +311,15 @@ func New(cfg Config) (*FS, error) {
 	if err := fs.migrateMetaDirs(); err != nil {
 		return nil, fmt.Errorf("migrate meta: %w", err)
 	}
-	if err := fs.scanMeta(); err != nil {
-		return nil, err
+	if snap != nil {
+		fs.useLRUSnap(snap)
+	} else {
+		t0 := time.Now()
+		if err := fs.scanMeta(); err != nil {
+			return nil, err
+		}
+		fs.lruFrom = "scan"
+		fs.log.Printf("LRU built from the meta files: %d extents in %v", fs.lru.len(), time.Since(t0).Round(time.Millisecond))
 	}
 	fs.capacity = cfg.CacheSize
 	if fs.capacity == 0 {
@@ -482,6 +520,7 @@ func (fs *FS) Stop() {
 		fs.wg.Wait()
 		close(waited)
 	}()
+	abandoned := false
 	select {
 	case <-waited:
 	case <-time.After(15 * time.Second):
@@ -490,11 +529,27 @@ func (fs *FS) Stop() {
 		// stays in the journal and is redone at the next mount.
 		op, _ := fs.currentOp()
 		fs.log.Printf("giving up waiting for the flusher (%s); it is redone at the next mount", op)
+		abandoned = true
 	}
 	close(done)
 	fs.pf.shutdown()
-	fs.checkpoint(true)
-	fs.j.Close()
+	ok := fs.checkpoint(true)
+	if err := fs.j.Close(); err != nil {
+		fs.log.Printf("journal close: %v", err)
+		ok = false
+	}
+	switch {
+	case abandoned:
+		// It may still change the cache: no clean marker, so the
+		// next mount reads all meta files.
+		fs.log.Printf("no lru.snap: the flusher was abandoned")
+	case !ok:
+		fs.log.Printf("no lru.snap: the meta files or the journal could not be written")
+	default:
+		if err := fs.writeLRUSnap(); err != nil {
+			fs.log.Printf("lru.snap: %v; the next mount reads all meta files", err)
+		}
+	}
 }
 
 func (fs *FS) checkpointLoop() {
@@ -507,12 +562,16 @@ func (fs *FS) checkpointLoop() {
 			return
 		case <-t.C:
 			fs.checkpoint(false)
+		case <-fs.ckptKick:
+			fs.checkpoint(false)
 		}
 	}
 }
 
-// checkpoint persists all dirty meta files and syncs the journal.
-func (fs *FS) checkpoint(syncAll bool) {
+// checkpoint persists all dirty meta files and syncs the journal. It
+// returns false if something could not be written.
+func (fs *FS) checkpoint(syncAll bool) bool {
+	ok := true
 	fs.statesMu.Lock()
 	var sts []*fileState
 	for _, st := range fs.states {
@@ -524,13 +583,16 @@ func (fs *FS) checkpoint(syncAll bool) {
 		st.mu.Lock()
 		if err := st.persistLocked(syncAll); err != nil {
 			fs.log.Printf("persist meta of ino %d: %v", st.ino, err)
+			ok = false
 		}
 		st.mu.Unlock()
 		fs.putState(st)
 	}
 	if err := fs.j.Sync(); err != nil {
 		fs.log.Printf("journal sync: %v", err)
+		ok = false
 	}
+	return ok
 }
 
 func errnoOf(err error) syscall.Errno {
