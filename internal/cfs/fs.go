@@ -63,6 +63,9 @@ type Config struct {
 	// ColdInsert is where in the LRU prefetched data is inserted, from
 	// the front (0) to the back (1); 0 means 0.9, a negative value 0.
 	ColdInsert float64
+	// PrefetchRate caps the bandwidth of all prefetch, in bytes per
+	// second; 0 means no cap. Client reads are not capped.
+	PrefetchRate int64
 	// ExtentBlocks is the LRU granularity in blocks.
 	ExtentBlocks int64
 	// CtlName is the name of the hidden control directory in the root.

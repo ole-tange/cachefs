@@ -103,6 +103,7 @@ type stream struct {
 	heapIdx  int    // index in the prefetcher's queue, -1 if not queued
 	deadline time.Time
 	idle     bool      // marked idle (logged, prefetch dropped)
+	errUntil time.Time // no prefetch until then: it failed
 	path     string    // for status and log
 	logged   time.Time // last log line about the stream
 }

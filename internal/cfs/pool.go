@@ -70,8 +70,17 @@ import (
 // are kept for 30 s, so a reopen continues where it was (an open over
 // sshfs with 300 ms latency costs a second or more).
 //
+// The rate setting caps the bandwidth of all prefetch (client reads
+// are not capped): each prefetch read reserves its transfer time at
+// the cap before it starts, and gives back the time of cached blocks
+// it skipped; the window and chunk sizes are then planned with the cap
+// as the bandwidth. A stream in streaming mode gets FADV_SEQUENTIAL on
+// its backing fd once, so NFS or sshfs below reads further ahead. When
+// a prefetch read fails, the stream gets no prefetch for errorPause;
+// the client's own reads report the error.
+//
 // Locking: prefetcher.mu may be taken while fs.statesMu is held; while
-// it is held, only backingStats.mu is taken.
+// it is held, only backingStats.mu and the LRU's mu are taken.
 
 const (
 	defaultPrefetchJobs = 4
@@ -84,7 +93,8 @@ const (
 	recentKeep = 30 * time.Second
 	// maxHeldFds: backing fds of closed files kept open at most.
 	maxHeldFds = 16
-	// errorPause: a stream whose prefetch failed waits this long.
+	// errorPause: a stream whose prefetch failed gets no prefetch for
+	// this long.
 	errorPause = 5 * time.Second
 	// logEvery: at most one log line per file per this long.
 	logEvery = time.Minute
@@ -120,7 +130,8 @@ type prefetcher struct {
 
 	link     linkParams // cached for linkTTL
 	linkAt   time.Time
-	active   int // streams in streaming mode, cached for linkTTL
+	rateAt   time.Time // rate cap: when the next prefetch read may start
+	active   int       // streams in streaming mode, cached for linkTTL
 	activeAt time.Time
 
 	overSince  time.Time // streams read faster than backing since
@@ -130,6 +141,7 @@ type prefetcher struct {
 // linkParams describe the backing as the prefetcher uses it.
 type linkParams struct {
 	bw       float64       // bandwidth, bytes per second; 0 = unknown
+	capped   bool          // bw is the rate cap, not the backing's
 	lat      time.Duration // latency
 	tc       time.Duration // duration of a chunk read
 	chunk    int64         // size of a prefetch read
@@ -145,9 +157,18 @@ type recentTable struct {
 }
 
 type heldFd struct {
-	fd int
-	bt btime
-	at time.Time
+	fd  int
+	seq bool // FADV_SEQUENTIAL given
+	bt  btime
+	at  time.Time
+}
+
+// later returns the later of two times.
+func later(a, b time.Time) time.Time {
+	if a.After(b) {
+		return a
+	}
+	return b
 }
 
 func newPrefetcher(fs *FS) *prefetcher {
@@ -182,6 +203,9 @@ func (fs *FS) SetPrefetch(text string) error {
 	}
 	old := p.set
 	p.set = ns
+	if ns.rate != old.rate {
+		p.linkAt, p.rateAt = time.Time{}, time.Time{}
+	}
 	if ns.coldInsert != old.coldInsert {
 		fs.lru.setColdInsert(ns.coldInsert)
 	}
@@ -213,6 +237,10 @@ func (p *prefetcher) linkLocked(now time.Time) linkParams {
 	b := p.fs.bstats
 	bs := p.fs.bs
 	lp := linkParams{bw: b.bandwidth()}
+	if r := float64(p.set.rate); r > 0 && (lp.bw == 0 || r < lp.bw) {
+		// Prefetch gets no more than the rate cap: plan with it.
+		lp.bw, lp.capped = r, true
+	}
 	lp.lat, _ = b.latency()
 	// A chunk: about chunkSecs of transfer, whole blocks, 1 MiB at
 	// most; one block until the bandwidth is known.
@@ -514,7 +542,7 @@ func (p *prefetcher) cancelLocked(s *stream) {
 
 // hasWorkLocked reports whether s has a chunk to fetch now.
 func (p *prefetcher) hasWorkLocked(s *stream) bool {
-	if s.tab.st == nil || s.idle || s.inflight >= p.inflightLocked() {
+	if s.tab.st == nil || s.idle || s.inflight >= p.inflightLocked() || time.Now().Before(s.errUntil) {
 		return false
 	}
 	if s.mode == modeStreaming {
@@ -583,7 +611,7 @@ func (p *prefetcher) adopt(st *fileState) {
 	if h, ok := p.held[st.ino]; ok {
 		delete(p.held, st.ino)
 		if h.bt == st.bt && st.bfd < 0 && now.Sub(h.at) < recentKeep {
-			st.bfd = h.fd
+			st.bfd, st.bfdSeq = h.fd, h.seq
 		} else {
 			unix.Close(h.fd)
 		}
@@ -631,7 +659,7 @@ func (p *prefetcher) detach(st *fileState) {
 			unix.Close(p.held[oldest].fd)
 			delete(p.held, oldest)
 		}
-		p.held[st.ino] = heldFd{fd: st.bfd, bt: st.bt, at: time.Now()}
+		p.held[st.ino] = heldFd{fd: st.bfd, seq: st.bfdSeq, bt: st.bt, at: time.Now()}
 		st.bfd = -1
 	}
 }
@@ -776,13 +804,17 @@ func (p *prefetcher) tick(now time.Time) {
 			}
 		}
 	}
-	if bw := p.linkLocked(now).bw; bw > 0 && stalled && want > 0.9*bw {
+	if lp := p.linkLocked(now); lp.bw > 0 && stalled && want > 0.9*lp.bw {
 		if p.overSince.IsZero() {
 			p.overSince = now
 		}
 		if now.Sub(p.overSince) >= overloadAfter && now.Sub(p.overLogged) >= logEvery {
 			p.overLogged = now
-			logs = append(logs, fmt.Sprintf("backing too slow: the streams read %.1f MB/s, backing gives %.1f MB/s", want/1e6, bw/1e6))
+			what := "backing too slow"
+			if lp.capped {
+				what = "prefetch rate cap too low"
+			}
+			logs = append(logs, fmt.Sprintf("%s: the streams read %.1f MB/s, backing gives %.1f MB/s", what, want/1e6, lp.bw/1e6))
 		}
 	} else {
 		p.overSince = time.Time{}
@@ -822,6 +854,8 @@ type pfJob struct {
 	st     *fileState
 	b0, b1 int64
 	claim  int64 // bytes counted in s.claimB
+	bytes  int64 // bytes counted against the rate cap
+	seq    bool  // for a stream in streaming mode
 }
 
 func (p *prefetcher) worker() {
@@ -906,6 +940,10 @@ func (p *prefetcher) claimLocked(now time.Time) (pfJob, bool, time.Duration) {
 		fs.kickEvict()
 		return pfJob{}, false, 20 * time.Millisecond
 	}
+	if p.set.rate > 0 && now.Before(p.rateAt) {
+		// The rate cap: the next read waits for its turn.
+		return pfJob{}, false, min(p.rateAt.Sub(now), time.Second)
+	}
 	s := p.queue[0]
 	if p.fs.demandInflight.Load() > 0 {
 		// A client is fetching: it goes first, unless the chunk is
@@ -926,10 +964,13 @@ func (p *prefetcher) claimLocked(now time.Time) (pfJob, bool, time.Duration) {
 		room := s.window - s.aheadB - s.claimB
 		c1 = min(c1, c0+max((room+bs-1)/bs*bs, bs))
 	}
-	j := pfJob{s: s, st: s.tab.st, b0: c0 / bs, b1: (c1 + bs - 1) / bs}
-	if s.mode == modeStreaming {
+	j := pfJob{s: s, st: s.tab.st, b0: c0 / bs, b1: (c1 + bs - 1) / bs, bytes: c1 - c0, seq: s.mode == modeStreaming}
+	if j.seq {
 		j.claim = c1 - s.next
 		s.claimB += j.claim
+	}
+	if r := p.set.rate; r > 0 {
+		p.rateAt = later(p.rateAt, now).Add(time.Duration(float64(j.bytes) / float64(r) * float64(time.Second)))
 	}
 	s.next = c1
 	s.inflight++
@@ -946,7 +987,14 @@ func (p *prefetcher) run(j pfJob) {
 	ok := fs.acquire(j.st)
 	if ok {
 		got, e = j.st.prefetchBlocks(j.b0, j.b1)
+		if j.seq && len(got) > 0 {
+			j.st.adviseSequential()
+		}
 		fs.putState(j.st)
+	}
+	var fetched int64
+	for _, r := range got {
+		fetched += r.b - r.a
 	}
 	now := time.Now()
 	var release *fileState
@@ -956,6 +1004,10 @@ func (p *prefetcher) run(j pfJob) {
 	s.inflight--
 	p.running--
 	s.claimB -= j.claim
+	if r := p.set.rate; r > 0 && fetched < j.bytes {
+		// Cached blocks were skipped: give their time back.
+		p.rateAt = p.rateAt.Add(-time.Duration(float64(j.bytes-fetched) / float64(r) * float64(time.Second)))
+	}
 	if s.mode == modeStreaming {
 		for _, r := range got {
 			s.addAhead(r.a, r.b)
@@ -964,11 +1016,12 @@ func (p *prefetcher) run(j pfJob) {
 	if !ok {
 		p.cancelLocked(s)
 	} else if e != 0 {
+		// The client reads report the error; the prefetch waits.
 		p.cancelLocked(s)
-		if !s.logged.IsZero() && now.Sub(s.logged) < logEvery {
-		} else {
+		s.errUntil = now.Add(errorPause)
+		if s.logged.IsZero() || now.Sub(s.logged) >= logEvery {
 			s.logged = now
-			msg = fmt.Sprintf("prefetch %s: %v; dropped", s.name(), e)
+			msg = fmt.Sprintf("prefetch %s: %v; paused for %v", s.name(), e, errorPause)
 		}
 	}
 	p.scheduleLocked(s, now)

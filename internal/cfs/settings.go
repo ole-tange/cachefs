@@ -22,11 +22,12 @@ type pfSettings struct {
 	maxAhead   int64         // max_ahead: largest window of one stream
 	jobs       int           // jobs: prefetch reads at a time
 	coldInsert float64       // cold_insert: LRU insertion point, 0..1
+	rate       int64         // rate: cap of all prefetch, bytes/s; 0 = none
 	closeGrace time.Duration // close_grace: 0 = max(5s, 20 × latency)
 }
 
 // pfKeys lists the keys in the order they are shown.
-var pfKeys = []string{"enabled", "stream", "read_ahead", "lead", "max_ahead", "jobs", "cold_insert", "close_grace"}
+var pfKeys = []string{"enabled", "stream", "read_ahead", "lead", "max_ahead", "jobs", "cold_insert", "rate", "close_grace"}
 
 const (
 	defaultLead       = 30 * time.Second
@@ -43,6 +44,7 @@ func settingsFromConfig(c *Config) pfSettings {
 		maxAhead:   c.StreamMaxAhead,
 		jobs:       c.PrefetchJobs,
 		coldInsert: c.ColdInsert,
+		rate:       max(c.PrefetchRate, 0),
 		closeGrace: c.CloseGrace,
 	}
 	switch {
@@ -100,6 +102,8 @@ func (s *pfSettings) get(k string) string {
 		return strconv.Itoa(s.jobs)
 	case "cold_insert":
 		return strconv.FormatFloat(s.coldInsert, 'g', -1, 64)
+	case "rate":
+		return FormatSize(s.rate)
 	case "close_grace":
 		if s.closeGrace == 0 {
 			return "auto"
@@ -166,6 +170,11 @@ func (s *pfSettings) set(k, v string) error {
 		}
 		if err == nil {
 			s.coldInsert = f
+		}
+	case "rate":
+		var n int64
+		if n, err = ParseSize(v); err == nil {
+			s.rate = n
 		}
 	case "close_grace":
 		if v == "auto" || v == "0" {

@@ -456,8 +456,20 @@ func (st *fileState) backingFdLog(logErr bool) (int, syscall.Errno) {
 		unix.Close(fd)
 		return st.bfd, 0
 	}
-	st.bfd = fd
+	st.bfd, st.bfdSeq = fd, false
 	return fd, 0
+}
+
+// adviseSequential tells the kernel, once per backing fd, that the
+// backing file is read sequentially (a stream): over NFS or sshfs it
+// then reads further ahead on the backing file.
+func (st *fileState) adviseSequential() {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if st.bfd >= 0 && !st.bfdSeq {
+		st.bfdSeq = true
+		backingFadvise(st.bfd, 0, 0, unix.FADV_SEQUENTIAL)
+	}
 }
 
 // write writes data at off into the cache and marks the blocks dirty.

@@ -214,7 +214,7 @@ func TestPrefetchControl(t *testing.T) {
 	e := newEnv(t, Config{ReadAhead: 3, StreamMaxAhead: 64 << 20})
 	e.mount()
 	got := e.ctl("prefetch")
-	for _, want := range []string{"enabled=1\n", "stream=1\n", "read_ahead=3\n", "max_ahead=64M\n", "jobs=4\n", "close_grace=auto\n"} {
+	for _, want := range []string{"enabled=1\n", "stream=1\n", "read_ahead=3\n", "max_ahead=64M\n", "jobs=4\n", "cold_insert=0.9\n", "rate=0\n", "close_grace=auto\n"} {
 		if !strings.Contains(got, want) {
 			t.Fatalf("prefetch shows %q, missing %q", got, want)
 		}
@@ -224,7 +224,7 @@ func TestPrefetchControl(t *testing.T) {
 	if got := e.ctl("prefetch"); !strings.Contains(got, "max_ahead=128M\n") || !strings.Contains(got, "jobs=2\n") {
 		t.Fatalf("after write: %q", got)
 	}
-	for _, bad := range []string{"jobs=3\nfoo=1\n", "jobs=0\n", "jobs=3\nmax_ahead=lots\n", "enabled=maybe\n", "nonsense\n"} {
+	for _, bad := range []string{"jobs=3\nfoo=1\n", "jobs=0\n", "jobs=3\nmax_ahead=lots\n", "enabled=maybe\n", "nonsense\n", "rate=-1M\n", "cold_insert=1.5\n"} {
 		err := write(bad)
 		if !errors.Is(err, syscall.EINVAL) {
 			t.Fatalf("write %q: %v, want EINVAL", bad, err)
@@ -233,8 +233,8 @@ func TestPrefetchControl(t *testing.T) {
 	if got := e.ctl("prefetch"); !strings.Contains(got, "jobs=2\n") {
 		t.Fatalf("a bad write changed the settings: %q", got)
 	}
-	must(t, write("enabled=0\nclose_grace=2s\n"))
-	if got := e.ctl("prefetch"); !strings.Contains(got, "enabled=0\n") || !strings.Contains(got, "close_grace=2s\n") {
+	must(t, write("enabled=0\nclose_grace=2s\nrate=512K\n"))
+	if got := e.ctl("prefetch"); !strings.Contains(got, "enabled=0\n") || !strings.Contains(got, "close_grace=2s\n") || !strings.Contains(got, "rate=512K\n") {
 		t.Fatalf("after write: %q", got)
 	}
 	// Other control files cannot be written.
@@ -740,5 +740,43 @@ func TestWriteAheadOfStream(t *testing.T) {
 	must(t, err)
 	if !bytes.Equal(got, want) {
 		t.Fatal("cache differs after remount")
+	}
+}
+
+// Phase 5: the rate setting caps the bandwidth of all prefetch, and a
+// stream gets FADV_SEQUENTIAL on its backing fd once.
+func TestPrefetchRate(t *testing.T) {
+	throttleBacking(t, time.Millisecond, 200e6)
+	var seq atomic.Int64
+	oldF := backingFadvise
+	backingFadvise = func(fd int, off, n int64, advice int) error {
+		if advice == unix.FADV_SEQUENTIAL {
+			seq.Add(1)
+		}
+		return oldF(fd, off, n, advice)
+	}
+	t.Cleanup(func() { backingFadvise = oldF }) // after the unmount
+	const rate = 2 << 20
+	e := newEnv(t, Config{BlockSize: 64 << 10, ReadAhead: 2, PrefetchRate: rate})
+	data := randBytes(rand.New(rand.NewSource(21)), 24<<20)
+	must(t, os.WriteFile(e.b("f"), data, 0644))
+	e.mount()
+	if got := e.ctl("prefetch"); !strings.Contains(got, "rate=2M\n") {
+		t.Fatalf("prefetch shows %q", got)
+	}
+	start := time.Now()
+	pacedRead(t, e.m("f"), data, 0, 16<<20, 128<<10, 8e6, 0)
+	d := time.Since(start)
+	p := e.fs.prefetchByte.Load()
+	t.Logf("prefetched %.1f MiB in %v with a cap of 2 MiB/s", float64(p)/(1<<20), d)
+	// One chunk (1 MiB) may start at once.
+	if lim := int64(d.Seconds()*rate) + 1<<20; p > lim {
+		t.Fatalf("prefetched %d bytes in %v, the cap allows %d", p, d, lim)
+	}
+	if p < 1<<20 {
+		t.Fatalf("prefetched only %d bytes", p)
+	}
+	if n := seq.Load(); n != 1 {
+		t.Fatalf("FADV_SEQUENTIAL given %d times", n)
 	}
 }

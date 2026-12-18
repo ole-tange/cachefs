@@ -35,6 +35,7 @@ func main() {
 		pfJobs     = flag.Int("prefetch-jobs", 4, "prefetch reads from BACKING at a time")
 		closeGrace = flag.Duration("prefetch-close-grace", 0, "how long prefetch goes on after the last close (0 = max(5s, 20 × backing latency))")
 		coldInsert = flag.Float64("prefetch-cold-insert", 0.9, "where prefetched data enters the LRU, 0 (front) to 1 (back)")
+		pfRate     = flag.String("prefetch-rate", "0", "cap of the bandwidth of all prefetch, bytes per second (0 = no cap)")
 		flushDelay = flag.Duration("flush-delay", 5*time.Second, "how long changes wait before they are written to BACKING")
 		flushJobs  = flag.Int("flush-jobs", 8, "independent operations written to BACKING at the same time")
 		ttl        = flag.Duration("ttl", time.Hour, "kernel cache time for names and attributes")
@@ -79,6 +80,10 @@ func main() {
 	if !(*coldInsert >= 0 && *coldInsert <= 1) {
 		log.Fatalf("bad -prefetch-cold-insert %v (0..1)", *coldInsert)
 	}
+	rate, err := cfs.ParseSize(*pfRate)
+	if err != nil {
+		log.Fatalf("bad -prefetch-rate %q", *pfRate)
+	}
 	ci := *coldInsert
 	if ci == 0 {
 		ci = -1 // Config: 0 is the default, negative is 0
@@ -96,6 +101,7 @@ func main() {
 		PrefetchJobs:   *pfJobs,
 		CloseGrace:     *closeGrace,
 		ColdInsert:     ci,
+		PrefetchRate:   rate,
 		FlushDelay:     *flushDelay,
 		FlushJobs:      *flushJobs,
 		SlowFlush:      *slowFlush,

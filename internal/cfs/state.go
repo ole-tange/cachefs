@@ -35,8 +35,9 @@ type fileState struct {
 	mu   sync.Mutex
 	refs int // guarded by fs.statesMu
 
-	fd  int // O_RDWR fd of the cache data file
-	bfd int // O_RDONLY fd of the backing file, -1 if not open
+	fd     int  // O_RDWR fd of the cache data file
+	bfd    int  // O_RDONLY fd of the backing file, -1 if not open
+	bfdSeq bool // FADV_SEQUENTIAL given on bfd
 
 	metaHdr
 	bitmap []byte
