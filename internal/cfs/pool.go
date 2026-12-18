@@ -118,8 +118,10 @@ type prefetcher struct {
 	recent map[uint64]recentTable     // streams of closed files
 	held   map[uint64]heldFd          // backing fds of closed files
 
-	link   linkParams // cached for linkTTL
-	linkAt time.Time
+	link     linkParams // cached for linkTTL
+	linkAt   time.Time
+	active   int // streams in streaming mode, cached for linkTTL
+	activeAt time.Time
 
 	overSince  time.Time // streams read faster than backing since
 	overLogged time.Time
@@ -180,6 +182,9 @@ func (fs *FS) SetPrefetch(text string) error {
 	}
 	old := p.set
 	p.set = ns
+	if ns.coldInsert != old.coldInsert {
+		fs.lru.setColdInsert(ns.coldInsert)
+	}
 	if !ns.enabled || !ns.stream {
 		for t := range p.tables {
 			for _, s := range t.s {
@@ -234,9 +239,85 @@ func (p *prefetcher) wminLocked() int64 {
 	return max(int64(p.set.readAhead), 2) * p.fs.bs
 }
 
-// capLocked is the largest window of s.
+// coldInsert returns the LRU insertion point of prefetched data.
+func (p *prefetcher) coldInsert() float64 {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.set.coldInsert
+}
+
+// capLocked is the largest window of s: max_ahead, and the active
+// streams share half the cold segment of the LRU, so a stream's unread
+// prefetch stays in front of what the evicter takes (lru.go, evict.go).
+// After prefetch of s was evicted unread, its cap was halved.
 func (p *prefetcher) capLocked(s *stream) int64 {
-	return max(p.set.maxAhead, p.wminLocked())
+	c := p.set.maxAhead
+	n := max(p.activeLocked(time.Now()), 1)
+	c = min(c, int64((1-p.set.coldInsert)*float64(p.fs.capacity)/2)/int64(n))
+	if s.wasteCap > 0 {
+		c = min(c, s.wasteCap)
+	}
+	return max(c, p.wminLocked())
+}
+
+// activeLocked returns the number of streams in streaming mode that are
+// not idle, counted at most linkTTL ago.
+func (p *prefetcher) activeLocked(now time.Time) int {
+	if !p.activeAt.IsZero() && now.Sub(p.activeAt) < linkTTL {
+		return p.active
+	}
+	n := 0
+	for t := range p.tables {
+		for _, s := range t.s {
+			if s.mode == modeStreaming && !s.isIdle(now) {
+				n++
+			}
+		}
+	}
+	p.active, p.activeAt = n, now
+	return n
+}
+
+// wasted is called when the evicter dropped prefetched blocks of
+// [a, b) of file ino that were never read: the stream they were
+// prefetched for gets half the cap, so it fits in the cold segment.
+func (p *prefetcher) wasted(ino uint64, a, b int64) {
+	var msg string
+	now := time.Now()
+	p.mu.Lock()
+	for t := range p.tables {
+		if t.st == nil || t.st.ino != ino {
+			continue
+		}
+		for _, s := range t.s {
+			if s.mode != modeStreaming || b <= s.pos || a >= max(s.next, s.pos+s.window) {
+				continue
+			}
+			c := max(min(p.capLocked(s), s.window)/2, p.wminLocked())
+			if s.wasteCap == 0 || c < s.wasteCap {
+				s.wasteCap = c
+				s.window = min(s.window, c)
+				if m := p.logLineLocked(s, now, "prefetch evicted unread; window cap"); m != "" {
+					msg = m
+				}
+			}
+			// The ranges are gone; the reader will need them.
+			k := 0
+			for _, r := range s.ahead {
+				if r.b <= a || r.a >= b {
+					s.ahead[k] = r
+					k++
+				} else {
+					s.aheadB -= r.b - r.a
+				}
+			}
+			s.ahead = s.ahead[:k]
+		}
+	}
+	p.mu.Unlock()
+	if msg != "" {
+		p.fs.log.Print(msg)
+	}
 }
 
 // goalLocked is the window s should grow to.
@@ -819,6 +900,12 @@ func (p *prefetcher) claimLocked(now time.Time) (pfJob, bool, time.Duration) {
 	if p.running >= p.inflightLocked() {
 		return pfJob{}, false, 0
 	}
+	if fs := p.fs; fs.cachedBlocks.Load()*fs.bs > fs.capacity {
+		// The evicter has not caught up: no new prefetch until it
+		// has made room.
+		fs.kickEvict()
+		return pfJob{}, false, 20 * time.Millisecond
+	}
 	s := p.queue[0]
 	if p.fs.demandInflight.Load() > 0 {
 		// A client is fetching: it goes first, unless the chunk is
@@ -833,6 +920,11 @@ func (p *prefetcher) claimLocked(now time.Time) (pfJob, bool, time.Duration) {
 	c1 := min((c0/chunk+1)*chunk, (s.size+bs-1)/bs*bs)
 	if s.mode == modeCandidate {
 		c1 = min(c1, s.limit)
+	} else {
+		// Not beyond the window: the unread prefetch has to fit
+		// in its share of the LRU's cold segment.
+		room := s.window - s.aheadB - s.claimB
+		c1 = min(c1, c0+max((room+bs-1)/bs*bs, bs))
 	}
 	j := pfJob{s: s, st: s.tab.st, b0: c0 / bs, b1: (c1 + bs - 1) / bs}
 	if s.mode == modeStreaming {

@@ -159,10 +159,20 @@ func (fs *FS) demandWaited(d time.Duration) {
 	fs.demandStallNs.Add(int64(d))
 }
 
+// touch records that a client read [off, end): its extents go to the
+// front of the LRU.
 func (st *fileState) touch(off, end int64) {
-	bs := st.fs.bs
-	for b := off / bs; b*bs < end; b += st.fs.lru.extBlocks {
-		st.fs.lru.touch(st.ino, b)
+	fs := st.fs
+	if end <= off {
+		return
+	}
+	eb := fs.lru.extBlocks
+	used := 0
+	for x := off / fs.bs / eb; x <= (end-1)/fs.bs/eb; x++ {
+		used += fs.lru.touchRead(st.ino, x*eb)
+	}
+	if used > 0 {
+		fs.prefetchUsedByte.Add(int64(used) * fs.bs)
 	}
 	st.mu.Lock()
 	st.atime = time.Now().UnixNano()
@@ -354,8 +364,14 @@ func (st *fileState) fetch(b0, b1 int64, prefetch bool) syscall.Errno {
 		}
 		st.setBits(b, bClean)
 		st.dataDirty = true
-		fs.lru.touch(st.ino, b)
+		if prefetch {
+			// Not read yet: further back in the LRU (lru.go).
+			fs.lru.insertCold(st.ino, b)
+		} else {
+			fs.lru.touch(st.ino, b)
+		}
 	}
+	fs.kickEvict()
 	return 0
 }
 
@@ -491,8 +507,9 @@ func (st *fileState) write(data []byte, off int64) (int, syscall.Errno) {
 		if queue {
 			st.queueData()
 		}
-		for b := first; b*bs < end; b += st.fs.lru.extBlocks {
-			st.fs.lru.touch(st.ino, b)
+		eb := st.fs.lru.extBlocks
+		for x := first / eb; x <= (end-1)/bs/eb; x++ {
+			st.fs.lru.touch(st.ino, x*eb)
 		}
 		return n, 0
 	}

@@ -249,6 +249,8 @@ func (cfs *FS) Status() string {
 	p("fetched_bytes", cfs.fetchedByte.Load())
 	p("demand_fetch_bytes", cfs.demandFetchByte.Load())
 	p("prefetch_bytes", cfs.prefetchByte.Load())
+	p("prefetch_used_bytes", cfs.prefetchUsedByte.Load())
+	p("prefetch_wasted_bytes", cfs.prefetchWastedByte.Load())
 	p("demand_stalls", cfs.demandStalls.Load())
 	p("demand_stall_s", fmt.Sprintf("%.3f", float64(cfs.demandStallNs.Load())/1e9))
 	lat, _ := cfs.bstats.latency()

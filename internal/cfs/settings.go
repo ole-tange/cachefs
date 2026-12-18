@@ -21,11 +21,12 @@ type pfSettings struct {
 	readAhead  int           // read_ahead: blocks after a sequential read
 	maxAhead   int64         // max_ahead: largest window of one stream
 	jobs       int           // jobs: prefetch reads at a time
+	coldInsert float64       // cold_insert: LRU insertion point, 0..1
 	closeGrace time.Duration // close_grace: 0 = max(5s, 20 × latency)
 }
 
 // pfKeys lists the keys in the order they are shown.
-var pfKeys = []string{"enabled", "stream", "read_ahead", "lead", "max_ahead", "jobs", "close_grace"}
+var pfKeys = []string{"enabled", "stream", "read_ahead", "lead", "max_ahead", "jobs", "cold_insert", "close_grace"}
 
 const (
 	defaultLead       = 30 * time.Second
@@ -41,7 +42,16 @@ func settingsFromConfig(c *Config) pfSettings {
 		readAhead:  c.ReadAhead,
 		maxAhead:   c.StreamMaxAhead,
 		jobs:       c.PrefetchJobs,
+		coldInsert: c.ColdInsert,
 		closeGrace: c.CloseGrace,
+	}
+	switch {
+	case s.coldInsert == 0:
+		s.coldInsert = defaultColdInsert
+	case s.coldInsert < 0:
+		s.coldInsert = 0
+	case s.coldInsert > 1:
+		s.coldInsert = 1
 	}
 	if s.lead <= 0 {
 		s.lead = defaultLead
@@ -88,6 +98,8 @@ func (s *pfSettings) get(k string) string {
 		return FormatSize(s.maxAhead)
 	case "jobs":
 		return strconv.Itoa(s.jobs)
+	case "cold_insert":
+		return strconv.FormatFloat(s.coldInsert, 'g', -1, 64)
 	case "close_grace":
 		if s.closeGrace == 0 {
 			return "auto"
@@ -146,6 +158,14 @@ func (s *pfSettings) set(k, v string) error {
 		}
 		if err == nil {
 			s.jobs = n
+		}
+	case "cold_insert":
+		var f float64
+		if f, err = strconv.ParseFloat(v, 64); err == nil && !(f >= 0 && f <= 1) {
+			err = fmt.Errorf("cold_insert must be 0..1")
+		}
+		if err == nil {
+			s.coldInsert = f
 		}
 	case "close_grace":
 		if v == "auto" || v == "0" {

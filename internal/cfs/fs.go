@@ -5,7 +5,6 @@
 package cfs
 
 import (
-	"container/list"
 	"fmt"
 	"log"
 	"os"
@@ -61,6 +60,9 @@ type Config struct {
 	// CloseGrace is how long prefetch goes on after the last close of
 	// a file; 0 means max(5s, 20 × the backing latency).
 	CloseGrace time.Duration
+	// ColdInsert is where in the LRU prefetched data is inserted, from
+	// the front (0) to the back (1); 0 means 0.9, a negative value 0.
+	ColdInsert float64
 	// ExtentBlocks is the LRU granularity in blocks.
 	ExtentBlocks int64
 	// CtlName is the name of the hidden control directory in the root.
@@ -156,6 +158,10 @@ type FS struct {
 	demandStallNs   atomic.Int64
 	demandInflight  atomic.Int32 // client fetches running
 	readRetries     atomic.Int64 // reads redone after an eviction
+	// Prefetched bytes later read by a client, and evicted unread.
+	prefetchUsedByte   atomic.Int64
+	prefetchWastedByte atomic.Int64
+	evictKick          chan struct{}
 
 	validMu   sync.Mutex
 	validated map[uint64]bool
@@ -220,8 +226,10 @@ func New(cfg Config) (*FS, error) {
 		lru:         newLRU(cfg.ExtentBlocks),
 		stop:        make(chan struct{}),
 		bstats:      newBackingStats(),
+		evictKick:   make(chan struct{}, 1),
 	}
 	fs.pf = newPrefetcher(fs)
+	fs.lru.setColdInsert(fs.pf.coldInsert())
 	for _, d := range []string{fs.dataDir, fs.metaDir, fs.linksDir} {
 		if err := os.MkdirAll(d, 0700); err != nil {
 			return nil, err
@@ -520,96 +528,6 @@ func (fs *FS) checkpoint(syncAll bool) {
 	if err := fs.j.Sync(); err != nil {
 		fs.log.Printf("journal sync: %v", err)
 	}
-}
-
-// lru tracks extents (ExtentBlocks consecutive blocks of one file) in
-// least recently used order.
-type lruKey struct {
-	ino uint64
-	ext int64
-}
-
-type lru struct {
-	mu        sync.Mutex
-	extBlocks int64
-	l         *list.List
-	m         map[lruKey]*list.Element
-	byIno     map[uint64]map[int64]*list.Element
-}
-
-func newLRU(extBlocks int64) *lru {
-	return &lru{
-		extBlocks: extBlocks,
-		l:         list.New(),
-		m:         map[lruKey]*list.Element{},
-		byIno:     map[uint64]map[int64]*list.Element{},
-	}
-}
-
-func (l *lru) touch(ino uint64, block int64) {
-	k := lruKey{ino, block / l.extBlocks}
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	if e := l.m[k]; e != nil {
-		l.l.MoveToFront(e)
-		return
-	}
-	e := l.l.PushFront(k)
-	l.m[k] = e
-	bi := l.byIno[ino]
-	if bi == nil {
-		bi = map[int64]*list.Element{}
-		l.byIno[ino] = bi
-	}
-	bi[k.ext] = e
-}
-
-// blockGone is a hook for when a block leaves the cache. Extents are
-// removed lazily by the evicter.
-func (l *lru) blockGone(ino uint64, block int64) {}
-
-func (l *lru) remove(k lruKey) {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	l.removeLocked(k)
-}
-
-func (l *lru) removeLocked(k lruKey) {
-	if e := l.m[k]; e != nil {
-		l.l.Remove(e)
-		delete(l.m, k)
-		if bi := l.byIno[k.ino]; bi != nil {
-			delete(bi, k.ext)
-			if len(bi) == 0 {
-				delete(l.byIno, k.ino)
-			}
-		}
-	}
-}
-
-func (l *lru) removeIno(ino uint64) {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	for ext := range l.byIno[ino] {
-		l.removeLocked(lruKey{ino, ext})
-	}
-}
-
-// oldest returns the least recently used extent.
-func (l *lru) oldest() (lruKey, bool) {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	e := l.l.Back()
-	if e == nil {
-		return lruKey{}, false
-	}
-	return e.Value.(lruKey), true
-}
-
-func (l *lru) len() int {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	return l.l.Len()
 }
 
 func errnoOf(err error) syscall.Errno {

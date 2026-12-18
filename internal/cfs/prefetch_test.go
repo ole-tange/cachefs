@@ -559,3 +559,186 @@ func TestMultipleStreams(t *testing.T) {
 		t.Errorf("unfair: the streams took %v", took)
 	}
 }
+
+// pfIdle reports whether no prefetch is queued or running.
+func (e *env) pfIdle() bool {
+	p := e.fs.pf
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.running == 0 && p.queue.Len() == 0
+}
+
+// setPrefetch writes lines to /.cachefs/prefetch.
+func (e *env) setPrefetch(s string) {
+	e.t.Helper()
+	must(e.t, os.WriteFile(e.m(".cachefs/prefetch"), []byte(s), 0644))
+}
+
+// §7 test 7, with no protection of the window: a stream through a
+// cache of 32 MiB at a tempo below the backing's bandwidth reads all it
+// prefetched (nothing is evicted unread), and what it read stays in the
+// cache like any data read: the end of the film is there after a
+// remount.
+func TestStreamThroughSmallCache(t *testing.T) {
+	if testing.Short() {
+		t.Skip("slow")
+	}
+	throttleBacking(t, 5*time.Millisecond, 40e6)
+	e := newEnv(t, Config{BlockSize: 64 << 10, ReadAhead: 2, CacheSize: 32 << 20})
+	film := randBytes(rand.New(rand.NewSource(17)), 96<<20)
+	must(t, os.WriteFile(e.b("film"), film, 0644))
+	e.mount()
+	pacedRead(t, e.m("film"), film, 0, int64(len(film)), 128<<10, 20e6, 0)
+	pf, wasted := e.fs.prefetchByte.Load(), e.fs.prefetchWastedByte.Load()
+	t.Logf("prefetched %d MiB, %d bytes of it evicted unread", pf>>20, wasted)
+	if pf < int64(len(film))/2 {
+		t.Fatalf("prefetched only %d bytes", pf)
+	}
+	if wasted != 0 {
+		t.Fatalf("%d prefetched bytes evicted unread", wasted)
+	}
+	if st := e.ctl("status"); !strings.Contains(st, "prefetch_wasted_bytes 0\n") {
+		t.Fatalf("status:\n%s", st)
+	}
+	if c := e.fs.cachedBlocks.Load() * e.fs.bs; c > 32<<20 {
+		t.Fatalf("cache holds %d bytes", c)
+	}
+	e.unmount()
+	e.mount()
+	f0 := e.fetched()
+	f := openRandom(t, e.m("film"))
+	defer f.Close()
+	for off := int64(len(film)) - 16<<20; off < int64(len(film)); off += 128 << 10 {
+		readAt(t, f, film, off, 128<<10)
+	}
+	if n := e.fetched() - f0; n != 0 {
+		t.Fatalf("the last 16 MiB of the film read: %d bytes fetched again", n)
+	}
+}
+
+// §7 test 7, second half: prefetch that is never read goes before data
+// that was read. Read-ahead after a few short reads (files given up)
+// is evicted before a file that was read before them.
+func TestAbandonedPrefetchEvictedFirst(t *testing.T) {
+	e := newEnv(t, Config{BlockSize: 64 << 10, ReadAhead: 2, CacheSize: 32 << 20})
+	r := rand.New(rand.NewSource(18))
+	old := randBytes(r, 16<<20)
+	warm := randBytes(r, 4<<20)
+	push := randBytes(r, 32<<20)
+	must(t, os.WriteFile(e.b("old"), old, 0644))
+	must(t, os.WriteFile(e.b("warm"), warm, 0644))
+	must(t, os.WriteFile(e.b("push"), push, 0644))
+	var given [][]byte
+	for i := 0; i < 4; i++ {
+		d := randBytes(r, 8<<20)
+		given = append(given, d)
+		must(t, os.WriteFile(e.b(fmt.Sprint("given", i)), d, 0644))
+	}
+	e.mount()
+	ext := e.fs.lru.extBlocks * e.fs.bs
+	read := func(name string, data []byte) *os.File {
+		f := openRandom(t, e.m(name))
+		t.Cleanup(func() { f.Close() })
+		for off := int64(0); off < int64(len(data)); off += 128 << 10 {
+			readAt(t, f, data, off, 128<<10)
+		}
+		return f
+	}
+	read("old", old)
+	read("warm", warm)
+	// Two short reads at the start of each file, and its read-ahead
+	// of 2 MiB is never read.
+	e.setPrefetch("read_ahead=32\n")
+	for i, d := range given {
+		f := openRandom(t, e.m(fmt.Sprint("given", i)))
+		defer f.Close()
+		readAt(t, f, d, 0, 64<<10)
+		readAt(t, f, d, 64<<10, 64<<10)
+	}
+	waitFor(t, e.pfIdle)
+	// The read-ahead beyond the first extent (that one was read
+	// from, so it is in use).
+	cold := func() int64 {
+		var n int64
+		for i := range given {
+			n += e.cachedIn(fmt.Sprint("given", i), ext, 8<<20)
+		}
+		return n
+	}
+	if c := cold(); c < 4<<20 {
+		t.Fatalf("read-ahead: %d bytes", c)
+	}
+	// Read more than the cache holds, with no prefetch of its own.
+	e.setPrefetch("enabled=0\n")
+	f := openRandom(t, e.m("push"))
+	defer f.Close()
+	for off := int64(0); ; off += 64 << 10 {
+		if off >= int64(len(push)) {
+			t.Fatal("warm was never evicted")
+		}
+		readAt(t, f, push, off, 64<<10)
+		e.fs.evictIfNeeded()
+		if e.cachedIn("warm", 0, int64(len(warm))) < int64(len(warm)) {
+			if c := cold(); c != 0 {
+				t.Fatalf("warm evicted while %d bytes of read-ahead never read were cached", c)
+			}
+			break
+		}
+	}
+	if w := e.fs.prefetchWastedByte.Load(); w < 4<<20 {
+		t.Fatalf("prefetch_wasted_bytes %d", w)
+	}
+}
+
+// §7 test 8: data written ahead of a stream, where the prefetch is or
+// soon will be, is never overwritten by the prefetch.
+func TestWriteAheadOfStream(t *testing.T) {
+	throttleBacking(t, 10*time.Millisecond, 20e6)
+	e := newEnv(t, Config{BlockSize: 64 << 10, ReadAhead: 2})
+	data := randBytes(rand.New(rand.NewSource(19)), 16<<20)
+	must(t, os.WriteFile(e.b("f"), data, 0644))
+	want := append([]byte(nil), data...)
+	e.mount()
+	f, err := os.OpenFile(e.m("f"), os.O_RDWR, 0)
+	must(t, err)
+	r := rand.New(rand.NewSource(20))
+	const piece = 128 << 10
+	buf := make([]byte, piece)
+	for pos := int64(0); pos < int64(len(data)); pos += piece {
+		n, err := f.ReadAt(buf, pos)
+		if err != nil && err != io.EOF {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(buf[:n], want[pos:pos+int64(n)]) {
+			t.Fatalf("content differs at %d", pos)
+		}
+		// A small write somewhere in the next 3 MiB: in the
+		// window, in a chunk being fetched, or beyond.
+		w := pos + piece + r.Int63n(3<<20)
+		p := randBytes(r, 1+r.Intn(5000))
+		if w+int64(len(p)) > int64(len(data)) {
+			continue
+		}
+		if _, err := f.WriteAt(p, w); err != nil {
+			t.Fatal(err)
+		}
+		copy(want[w:], p)
+	}
+	must(t, f.Close())
+	if e.fs.prefetchByte.Load() == 0 {
+		t.Fatal("nothing prefetched")
+	}
+	e.sync()
+	got, err := os.ReadFile(e.b("f"))
+	must(t, err)
+	if !bytes.Equal(got, want) {
+		t.Fatal("backing differs after sync")
+	}
+	e.unmount()
+	e.mount()
+	got, err = os.ReadFile(e.m("f"))
+	must(t, err)
+	if !bytes.Equal(got, want) {
+		t.Fatal("cache differs after remount")
+	}
+}

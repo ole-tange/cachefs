@@ -91,6 +91,7 @@ type stream struct {
 	// Prefetch state, owned by the prefetcher (under its mu).
 	window   int64  // streaming: prefetch distance in bytes
 	growMark int64  // streaming: the window doubles when pos gets here
+	wasteCap int64  // streaming: cap after prefetch was evicted unread
 	refill   bool   // streaming: filling the window up (hysteresis)
 	ahead    []span // streaming: prefetched ranges at or after pos
 	aheadB   int64  // bytes in ahead
