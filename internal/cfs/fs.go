@@ -101,6 +101,10 @@ func (c *Config) setDefaults() {
 	}
 }
 
+// testHookLRUSnapTaken, if set (tests), is called at mount right after
+// the clean marker was removed.
+var testHookLRUSnapTaken func(*FS)
+
 // FS is the cache file system.
 type FS struct {
 	cfg      Config
@@ -136,6 +140,10 @@ type FS struct {
 	dirtyBlocks  atomic.Int64
 	capacity     int64
 	lru          *lru
+	// cacheID is the random id in CACHE/cacheid; lruFrom says how the
+	// LRU was built at mount: "snapshot" (lru.snap) or "scan".
+	cacheID uint64
+	lruFrom string
 
 	dirLocks [256]sync.Mutex
 	listMu   sync.Mutex
@@ -246,6 +254,19 @@ func New(cfg Config) (*FS, error) {
 	if err := fs.checkBlockSize(); err != nil {
 		return nil, err
 	}
+	// Before anything in the cache changes: take the LRU snapshot of
+	// a clean unmount, and remove the clean marker.
+	fs.cacheID = fs.readCacheID()
+	snap, err := fs.takeLRUSnap()
+	if err != nil {
+		return nil, fmt.Errorf("clean marker: %w", err)
+	}
+	if err := fs.ensureCacheID(); err != nil {
+		return nil, fmt.Errorf("cache id: %w", err)
+	}
+	if testHookLRUSnapTaken != nil {
+		testHookLRUSnapTaken(fs)
+	}
 
 	if _, err := os.Stat(fs.pausePath()); err == nil {
 		fs.paused.Store(true)
@@ -280,8 +301,15 @@ func New(cfg Config) (*FS, error) {
 	if err := fs.migrateMetaDirs(); err != nil {
 		return nil, fmt.Errorf("migrate meta: %w", err)
 	}
-	if err := fs.scanMeta(); err != nil {
-		return nil, err
+	if snap != nil {
+		fs.useLRUSnap(snap)
+	} else {
+		t0 := time.Now()
+		if err := fs.scanMeta(); err != nil {
+			return nil, err
+		}
+		fs.lruFrom = "scan"
+		fs.log.Printf("LRU built from the meta files: %d extents in %v", fs.lru.len(), time.Since(t0).Round(time.Millisecond))
 	}
 	fs.capacity = cfg.CacheSize
 	if fs.capacity == 0 {
@@ -482,6 +510,7 @@ func (fs *FS) Stop() {
 		fs.wg.Wait()
 		close(waited)
 	}()
+	abandoned := false
 	select {
 	case <-waited:
 	case <-time.After(15 * time.Second):
@@ -490,11 +519,27 @@ func (fs *FS) Stop() {
 		// stays in the journal and is redone at the next mount.
 		op, _ := fs.currentOp()
 		fs.log.Printf("giving up waiting for the flusher (%s); it is redone at the next mount", op)
+		abandoned = true
 	}
 	close(done)
 	fs.pf.shutdown()
-	fs.checkpoint(true)
-	fs.j.Close()
+	ok := fs.checkpoint(true)
+	if err := fs.j.Close(); err != nil {
+		fs.log.Printf("journal close: %v", err)
+		ok = false
+	}
+	switch {
+	case abandoned:
+		// It may still change the cache: no clean marker, so the
+		// next mount reads all meta files.
+		fs.log.Printf("no lru.snap: the flusher was abandoned")
+	case !ok:
+		fs.log.Printf("no lru.snap: the meta files or the journal could not be written")
+	default:
+		if err := fs.writeLRUSnap(); err != nil {
+			fs.log.Printf("lru.snap: %v; the next mount reads all meta files", err)
+		}
+	}
 }
 
 func (fs *FS) checkpointLoop() {
@@ -511,8 +556,10 @@ func (fs *FS) checkpointLoop() {
 	}
 }
 
-// checkpoint persists all dirty meta files and syncs the journal.
-func (fs *FS) checkpoint(syncAll bool) {
+// checkpoint persists all dirty meta files and syncs the journal. It
+// returns false if something could not be written.
+func (fs *FS) checkpoint(syncAll bool) bool {
+	ok := true
 	fs.statesMu.Lock()
 	var sts []*fileState
 	for _, st := range fs.states {
@@ -524,13 +571,16 @@ func (fs *FS) checkpoint(syncAll bool) {
 		st.mu.Lock()
 		if err := st.persistLocked(syncAll); err != nil {
 			fs.log.Printf("persist meta of ino %d: %v", st.ino, err)
+			ok = false
 		}
 		st.mu.Unlock()
 		fs.putState(st)
 	}
 	if err := fs.j.Sync(); err != nil {
 		fs.log.Printf("journal sync: %v", err)
+		ok = false
 	}
+	return ok
 }
 
 func errnoOf(err error) syscall.Errno {

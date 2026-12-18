@@ -14,6 +14,9 @@ const prefetchJobs = 4
 // prefetchParents lists the directories above n, top down, in the
 // background. Directories already listed are skipped.
 func (fs *FS) prefetchParents(n *Node) {
+	if fs.stopping() {
+		return
+	}
 	var chain []*Node
 	for p := n; ; {
 		_, parent := p.Parent()
@@ -44,7 +47,11 @@ func (fs *FS) prefetchParents(n *Node) {
 	if len(todo) == 0 {
 		return
 	}
+	// Stop waits for it: a merge with backing may drop cached files,
+	// which must happen before the LRU snapshot is written.
+	fs.wg.Add(1)
 	go func() {
+		defer fs.wg.Done()
 		defer func() {
 			for _, d := range todo {
 				fs.prefetch.Delete(d.ino())
