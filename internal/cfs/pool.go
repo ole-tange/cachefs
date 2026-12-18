@@ -53,7 +53,7 @@ import (
 // time the reader gets to the next chunk at its rate), so concurrent
 // streams share the backing by need and slow down alike when it is too
 // slow. A chunk is clamp(BW × 2 s, block, 1 MiB): on a slow link (500
-// kbit/s) a seek waits at most about 2 s for the chunk in flight (but at
+// KB/s, or slower) a seek waits at most about 2 s for the chunk in flight (but at
 // least one block: use a small -block-size there). Prefetch reads at a
 // time, per stream and in all: 1 + ceil(BW × L / chunk − 1/4), 1 to 4,
 // at most jobs: enough to cover the bandwidth-delay product, and a

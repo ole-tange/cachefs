@@ -42,6 +42,9 @@ func TestLinkParams(t *testing.T) {
 		{"500 kbit/s, 300 ms, 128K blocks", 128 << 10, 62.5e3, 300 * time.Millisecond, 128 << 10, 1},
 		{"500 kbit/s, 300 ms, 1M blocks", 1 << 20, 62.5e3, 300 * time.Millisecond, 1 << 20, 1},
 		{"500 kbit/s, 300 ms, 16K blocks", 16 << 10, 62.5e3, 300 * time.Millisecond, 112 << 10, 1},
+		// Ole's link: sshfs at 500 KB/s and 300 ms: 1 MiB chunks
+		// (about 2 s), one read at a time.
+		{"500 KB/s, 300 ms, 1M blocks", 1 << 20, 500e3, 300 * time.Millisecond, 1 << 20, 1},
 		// §2.2: 50 Mbit/s and 300 ms: 3 chunks in flight.
 		{"50 Mbit/s, 300 ms", 1 << 20, 6.25e6, 300 * time.Millisecond, 1 << 20, 3},
 		// The tests' throttle: 20 MB/s, 20 ms.

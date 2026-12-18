@@ -63,9 +63,10 @@ cachefs [flags] BACKING CACHE MOUNTPOINT
 Stop with `fusermount3 -u MOUNTPOINT` (or Ctrl-C). Unwritten changes stay in
 CACHE and are written out at the next mount.
 
-On a slow BACKING (say sshfs at 500 kbit/s) a smaller block size, e.g.
-`-block-size 128K`, makes reads that are not cached wait less: a block of
-1 MiB takes about 17 s at that speed.
+The default block of 1 MiB takes about 2 s on a BACKING at 500 KB/s
+(e.g. sshfs over a long link), which works well. On a much slower
+BACKING (say 500 kbit/s, where 1 MiB takes about 17 s) a smaller block
+size, e.g. `-block-size 128K`, makes reads that are not cached wait less.
 
 ## Control
 

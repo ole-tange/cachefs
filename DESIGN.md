@@ -209,7 +209,7 @@ chunks, not single blocks, and a read never goes beyond the window.
   slow down alike when it is too slow.
 * A chunk is clamp(bandwidth × 2 s, block, 1 MiB); reads in flight per stream
   and in all are 1 + ceil(bandwidth × latency / chunk − 1/4), 1 to 4, at most
-  `jobs`. On a slow link (500 kbit/s, 300 ms) that is one read of one block at
+  `jobs`. On a slow link (500 KB/s or less, 300 ms) that is one read of one block at
   a time: more reads do not add bandwidth there, but would delay the next
   client read, and a seek waits for at most one block (hence the advice of a
   small `-block-size` on such mounts).
