@@ -29,10 +29,9 @@ import (
 // bytes that moved its front forward (counted in bytes, not reads: the
 // kernel reads 128 KiB at a time; gaps do not count, so random reads
 // that happen to land a bit ahead of a stream do not make one). The
-// threshold is lower
-// when nothing else on the file competes, and right after a seek in a
-// file that was streamed (warm start) or when the blocks just before
-// the new position are cached (a resumed film). A stream that sees no
+// threshold is lower when nothing else on the file competes, and right
+// after a seek in a file that was streamed (warm start) or when the
+// blocks just before the new position are cached (a resumed film). A stream that sees no
 // reads for streamIdle is idle: nothing more is prefetched for it.
 //
 // The table is bookkeeping only; the prefetcher (pool.go) decides what

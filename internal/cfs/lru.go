@@ -204,13 +204,6 @@ func (l *lru) insertCold(ino uint64, block int64) {
 // removed lazily by the evicter.
 func (l *lru) blockGone(ino uint64, block int64) {}
 
-func (l *lru) remove(k lruKey) {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	l.removeLocked(k)
-	l.rebalanceLocked()
-}
-
 func (l *lru) removeLocked(k lruKey) {
 	if e := l.m[k]; e != nil {
 		en := e.Value.(*lruEnt)
