@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -275,9 +276,42 @@ func (fs *FS) placeholder(rel, brel, name string) syscall.Errno {
 }
 
 // placeholderStat is placeholder with the backing entry's stat known.
+//
+// The entry is made in cache/tmp and renamed into place only when it
+// is complete (size, owner, mode, xattrs, meta file, times): lookups
+// do not take the directory lock when the entry already exists, so an
+// entry made in place could be seen, opened and read half made – empty
+// before its size is set, or "changed in backing" before its meta file
+// and times are written, which dropped its cached data.
 func (fs *FS) placeholderStat(rel, brel, name string, bst *unix.Stat_t) syscall.Errno {
 	bp := fs.bpath(joinPath(brel, name))
-	cp := fs.cpath(joinPath(rel, name))
+	final := fs.cpath(joinPath(rel, name))
+	if typ := bst.Mode & unix.S_IFMT; typ == unix.S_IFREG && bst.Nlink > 1 {
+		// Another name of an already cached file: one name less to
+		// come. A hard link is made in one step.
+		bino := fmt.Sprintf("%x-%x", bst.Dev, bst.Ino)
+		if err := unix.Link(filepath.Join(fs.linksDir, bino), final); err == nil {
+			fs.updateMetaPath(final, func(h *metaHdr) {
+				if h.unseen > 0 {
+					h.unseen--
+				}
+			})
+			return 0
+		} else if err == unix.EEXIST {
+			return syscall.EEXIST
+		}
+	}
+	cp := filepath.Join(fs.tmpDir, strconv.FormatUint(fs.tmpSeq.Add(1), 36))
+	made := false
+	defer func() {
+		if !made {
+			var st unix.Stat_t
+			if unix.Lstat(cp, &st) == nil {
+				fs.dropMeta(st.Ino)
+				os.RemoveAll(cp)
+			}
+		}
+	}()
 	st := *bst
 	mode := st.Mode & 07777
 	typ := st.Mode & unix.S_IFMT
@@ -291,19 +325,8 @@ func (fs *FS) placeholderStat(rel, brel, name string, bst *unix.Stat_t) syscall.
 		}
 	case unix.S_IFREG:
 		var e syscall.Errno
-		var linked bool
-		if bino, linked, e = fs.placeholderFile(cp, &st); e != 0 {
+		if bino, e = fs.placeholderFile(cp, &st); e != 0 {
 			return e
-		}
-		if linked {
-			// Another name of an already cached file: one name less
-			// to come.
-			fs.updateMetaPath(cp, func(h *metaHdr) {
-				if h.unseen > 0 {
-					h.unseen--
-				}
-			})
-			return 0
 		}
 		if st.Blocks != defaultBlocks(st.Size) {
 			blocks = st.Blocks
@@ -381,42 +404,59 @@ func (fs *FS) placeholderStat(rel, brel, name string, bst *unix.Stat_t) syscall.
 			}
 		})
 		if err != nil {
-			unix.Unlink(cp)
-			unix.Rmdir(cp)
+			fs.dropBino(bino, cp)
 			return errnoOf(err)
 		}
 	}
 	ts := []unix.Timespec{st.Atim, st.Mtim}
 	unix.UtimesNanoAt(unix.AT_FDCWD, cp, ts, unix.AT_SYMLINK_NOFOLLOW)
+	if err := unix.Renameat2(unix.AT_FDCWD, cp, unix.AT_FDCWD, final, unix.RENAME_NOREPLACE); err != nil {
+		fs.dropBino(bino, cp)
+		return errnoOf(err)
+	}
+	made = true
+	if typ == unix.S_IFDIR {
+		// Moving a directory to another parent may touch its times.
+		unix.UtimesNanoAt(unix.AT_FDCWD, final, ts, unix.AT_SYMLINK_NOFOLLOW)
+	}
 	return 0
+}
+
+// dropBino removes the hard link index entry bino if it is the file
+// at cp (a placeholder that is given up).
+func (fs *FS) dropBino(bino, cp string) {
+	if bino == "" {
+		return
+	}
+	var a, b unix.Stat_t
+	lp := filepath.Join(fs.linksDir, bino)
+	if unix.Lstat(cp, &a) == nil && unix.Lstat(lp, &b) == nil && a.Ino == b.Ino {
+		unix.Unlink(lp)
+	}
 }
 
 // placeholderFile creates a sparse file of the right size. For files
 // with several names in backing, all names share one cache file via
-// the index in cache/links; linked reports that an existing cache file
-// got a new name.
-func (fs *FS) placeholderFile(cp string, st *unix.Stat_t) (bino string, linked bool, errno syscall.Errno) {
+// the index in cache/links (placeholderStat links further names).
+func (fs *FS) placeholderFile(cp string, st *unix.Stat_t) (bino string, errno syscall.Errno) {
 	if st.Nlink > 1 {
 		bino = fmt.Sprintf("%x-%x", st.Dev, st.Ino)
-		if err := unix.Link(filepath.Join(fs.linksDir, bino), cp); err == nil {
-			return bino, true, 0
-		}
 	}
 	f, err := os.OpenFile(cp, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
 	if err != nil {
-		return "", false, errnoOf(err)
+		return "", errnoOf(err)
 	}
 	defer f.Close()
 	if err := f.Truncate(st.Size); err != nil {
 		os.Remove(cp)
-		return "", false, errnoOf(err)
+		return "", errnoOf(err)
 	}
 	if bino != "" {
 		if err := unix.Link(cp, filepath.Join(fs.linksDir, bino)); err != nil {
 			bino = ""
 		}
 	}
-	return bino, false, 0
+	return bino, 0
 }
 
 func (fs *FS) copyXattrs(from, to string) {

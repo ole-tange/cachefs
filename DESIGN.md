@@ -41,6 +41,7 @@ CACHE/
   meta/xxx/<ino>     meta file for the data entry with inode <ino> (hex; xxx = ino & 0xfff)
   meta/xxx/<ino>.d   hard link to the data file (only files with cached data)
   links/<dev>-<ino>  index of hard links in backing (hex)
+  tmp/               placeholders while they are made (emptied at mount)
   journal            pending operations (JSON lines)
   journal.pos        sequence number: this and all older operations are done
   journal.done       operations done out of order (see *Parallel flush*)
@@ -60,6 +61,33 @@ Each entry in the frontend exists as a real entry in `cache/data` with the
 correct type, size, mode, owner (as root) and times. Entries fetched from
 backing are called *placeholders*: regular files are created as sparse files
 with the right size, and the contents are fetched block by block as needed.
+
+A placeholder is made in `cache/tmp` – size, owner, mode, xattrs, meta file and
+times – and renamed into place with `RENAME_NOREPLACE` only when complete (a
+further name of a file with hard links in backing is one `link`). Lookups do
+not take the directory lock when the entry already exists, so an entry made in
+place could be opened half made: read as empty before its size was set, or
+seen as changed in backing (and its cached data dropped) before its meta file
+and times were written.
+
+### Open files
+
+cachefs holds one fd per open file (the cache file; the backing file only while
+fetching or uploading), and keeps it a while after the last close: until the
+checkpointer has written the meta file, and during the prefetch grace. Both
+are bounded, so reading many files quickly does not use up the open files:
+
+* at most 512 closed files wait for the checkpointer; beyond that the closer
+  writes the meta file itself (each needs an fdatasync, which the checkpointer
+  alone cannot keep up with when many clients read at once), and the
+  checkpointer is started at once;
+* at most 64 closed files get a prefetch grace.
+
+At start, cachefs raises its limit of open files as far as allowed: the hard
+limit up to `fs.nr_open` (root, or `CAP_SYS_RESOURCE`), the soft limit to the
+hard one. It logs a warning when the limit is below 262,144. 150,000 files open
+at once therefore need a hard limit above 150,000 (as root this is automatic;
+otherwise e.g. `LimitNOFILE=` in a systemd unit, or `ulimit -Hn`).
 
 A directory is *listed* when all its entries exist in the cache. Then the cache
 is authoritative for it, and a missing name means `ENOENT` without asking

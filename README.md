@@ -82,6 +82,14 @@ The default block of 1 MiB takes about 2 s on a BACKING at 500 KB/s
 BACKING (say 500 kbit/s, where 1 MiB takes about 17 s) a smaller block
 size, e.g. `-block-size 128K`, makes reads that are not cached wait less.
 
+## Many open files
+
+cachefs needs one open file of its own for every file that is open through
+the mount. At start it raises its limit of open files as far as it is allowed
+(as root up to `fs.nr_open`, normally 1,048,576) and warns if the limit is
+below 262,144. Running as another user, raise the hard limit first (e.g.
+`LimitNOFILE=1048576` in a systemd unit, or `ulimit -Hn`).
+
 ## Control
 
 ```
