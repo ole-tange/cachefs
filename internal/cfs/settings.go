@@ -256,15 +256,41 @@ func FormatSize(n int64) string {
 	return strconv.FormatInt(n, 10)
 }
 
-// humanSize shows a size rounded, for status and log lines.
+// humanSize shows a size (binary units) with 3-4 significant digits, for
+// status and log lines: 1234, 12.3K, 123K, 1234K, 12.3M.
 func humanSize(n float64) string {
-	for _, u := range []struct {
-		suf string
-		m   float64
-	}{{"T", 1 << 40}, {"G", 1 << 30}, {"M", 1 << 20}, {"K", 1 << 10}} {
-		if n >= u.m {
-			return fmt.Sprintf("%.1f%s", n/u.m, u.suf)
-		}
+	return sig4(n, 1<<10, "")
+}
+
+// humanRate shows bytes per second (decimal units) with 3-4 significant
+// digits: 1234B/s, 12.3KB/s, 123KB/s, 1234KB/s, 12.3MB/s.
+func humanRate(r float64) string {
+	return sig4(r, 1e3, "B") + "/s"
+}
+
+// humanBytes shows a byte count (decimal units) like humanRate: 12.3MB.
+func humanBytes(n float64) string {
+	return sig4(n, 1e3, "B")
+}
+
+// sig4 writes v with up to 4 digits before the point: an integer below
+// 10000 in the smallest unit, else 10.0-99.9 with one decimal or 100-9999
+// as an integer in the largest unit that keeps it below 10000. The
+// thresholds are checked after rounding, so 9999.7 becomes 10.0K, not 10000.
+func sig4(v float64, base float64, suf string) string {
+	neg := ""
+	if v < 0 {
+		neg, v = "-", -v
 	}
-	return fmt.Sprintf("%.0f", n)
+	units := []string{"", "K", "M", "G", "T", "P"}
+	for i, u := range units {
+		if v < 9999.5 || i == len(units)-1 {
+			if i > 0 && v < 99.95 {
+				return fmt.Sprintf("%s%.1f%s%s", neg, v, u, suf)
+			}
+			return fmt.Sprintf("%s%.0f%s%s", neg, v, u, suf)
+		}
+		v /= base
+	}
+	panic("unreachable")
 }
