@@ -540,6 +540,12 @@ meta files and the journal are written and fsynced, and the LRU snapshot and
 `clean` are written (see *LRU snapshot*). If the flusher had to be abandoned,
 or a meta file or the journal could not be written, `clean` is not written.
 
+If Ctrl-C or SIGTERM cannot unmount because the mount is busy, cachefs logs
+who keeps it busy, read from `/proc` like `fuser -vm`: each process (pid,
+command line, user) whose working directory, root, executable, open files or
+memory maps are under the mount point, and any mount inside it. Without root,
+other users' processes cannot be read; their number is logged.
+
 ## Check after remount
 
 While the file system is not mounted, others may have changed backing. The meta

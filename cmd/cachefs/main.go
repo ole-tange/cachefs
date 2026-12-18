@@ -135,6 +135,7 @@ func main() {
 		},
 		NullPermissions: true,
 	}
+	mnt := absMount(flag.Arg(2))
 	server, err := fs.Mount(flag.Arg(2), c.Root(), opts)
 	if err != nil {
 		log.Fatalf("mount: %v", err)
@@ -163,6 +164,9 @@ func main() {
 		c.Interrupt()
 		if err := server.Unmount(); err != nil {
 			log.Printf("unmount: %v", err)
+			if isBusy(err) {
+				logBusy(log.Printf, mnt)
+			}
 		}
 		<-sig
 		// The journal and cache are crash safe, so nothing is lost
