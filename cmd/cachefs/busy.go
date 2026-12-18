@@ -7,7 +7,6 @@ package main
 import (
 	"bufio"
 	"errors"
-	"fmt"
 	"os"
 	"os/user"
 	"path/filepath"
@@ -143,8 +142,29 @@ func isBusy(err error) bool {
 	return errors.Is(err, syscall.EBUSY) || strings.Contains(strings.ToLower(err.Error()), "resource busy")
 }
 
+// busyHint is the command that runs the control file "busy" as root.
+// Without allow_other root cannot open files in the mount, but the
+// user's shell can feed the script to a root perl.
+func busyHint(mnt, ctlName string, allowOther bool) string {
+	p := shellQuote(mnt + "/" + ctlName + "/busy")
+	if allowOther {
+		return "sudo " + p
+	}
+	return "sudo perl < " + p
+}
+
+// shellQuote quotes s for sh if it needs it.
+func shellQuote(s string) string {
+	if strings.Trim(s, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789/._-+,:@%=") == "" {
+		return s
+	}
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+}
+
 // logBusy logs who keeps mnt busy, one line per process and hold.
-func logBusy(logf func(string, ...any), mnt string) {
+// Unless cachefs runs as root, it also logs hint: the command that
+// lists the processes of all users.
+func logBusy(logf func(string, ...any), mnt, hint string) {
 	users, subs, skipped := busyReport(mnt)
 	for _, u := range users {
 		cmd := u.cmd
@@ -156,14 +176,16 @@ func logBusy(logf func(string, ...any), mnt string) {
 	for _, s := range subs {
 		logf("unmount: busy: %s is mounted inside the mount point", s)
 	}
-	if len(users) == 0 && len(subs) == 0 {
-		msg := "unmount: busy, but no process found that uses " + mnt
-		if skipped > 0 {
-			msg += fmt.Sprintf(" (%d processes could not be checked; try as root: fuser -vm %s)", skipped, mnt)
-		}
-		logf("%s", msg)
-	} else if skipped > 0 {
+	switch {
+	case len(users) == 0 && len(subs) == 0 && skipped > 0:
+		logf("unmount: busy, but no process of this user uses %s (%d other processes could not be checked)", mnt, skipped)
+	case len(users) == 0 && len(subs) == 0:
+		logf("unmount: busy, but no process found that uses %s", mnt)
+	case skipped > 0:
 		logf("unmount: %d other processes could not be checked (permission denied)", skipped)
+	}
+	if os.Geteuid() != 0 || skipped > 0 {
+		logf("unmount: to see the processes of all users run: %s", hint)
 	}
 }
 

@@ -544,7 +544,12 @@ If Ctrl-C or SIGTERM cannot unmount because the mount is busy, cachefs logs
 who keeps it busy, read from `/proc` like `fuser -vm`: each process (pid,
 command line, user) whose working directory, root, executable, open files or
 memory maps are under the mount point, and any mount inside it. Without root,
-other users' processes cannot be read; their number is logged.
+other users' processes cannot be read: their number is logged, with the
+command that lists them all. That command runs the control file `busy`, a Perl
+program that does the same scan, as root: `sudo MOUNT/.cachefs/busy`. Root
+cannot open files in a mount without `-allow-other`, so then the user's shell
+reads the program and root's perl runs it: `sudo perl < MOUNT/.cachefs/busy`.
+The program exits 1 if something keeps the mount busy, else 0.
 
 ## Check after remount
 
@@ -639,6 +644,7 @@ with `cat`:
 | `prefetch` | Prefetch settings, `key=value`; writable (see *Streaming and prefetch*) |
 | `version` | Version of the running cachefs |
 | `stacks` | Goroutine dump (for bug reports) |
+| `busy` | Executable Perl program that lists who keeps the mount busy (see *Shutdown*) |
 
 The contents are made at `open` and read with direct I/O. Some kernels and
 tools still trust the size, so `status`, `version` and `stacks` show their real

@@ -90,6 +90,7 @@ func main() {
 		ci = -1 // Config: 0 is the default, negative is 0
 	}
 
+	mnt := absMount(flag.Arg(2))
 	c, err := cfs.New(cfs.Config{
 		Backing:        flag.Arg(0),
 		CacheDir:       flag.Arg(1),
@@ -107,6 +108,7 @@ func main() {
 		FlushJobs:      *flushJobs,
 		SlowFlush:      *slowFlush,
 		CtlName:        *ctlName,
+		MountPoint:     mnt,
 		Offline:        *offline,
 		NoCopyXattrs:   !*copyXattr,
 	})
@@ -135,7 +137,6 @@ func main() {
 		},
 		NullPermissions: true,
 	}
-	mnt := absMount(flag.Arg(2))
 	server, err := fs.Mount(flag.Arg(2), c.Root(), opts)
 	if err != nil {
 		log.Fatalf("mount: %v", err)
@@ -165,7 +166,7 @@ func main() {
 		if err := server.Unmount(); err != nil {
 			log.Printf("unmount: %v", err)
 			if isBusy(err) {
-				logBusy(log.Printf, mnt)
+				logBusy(log.Printf, mnt, busyHint(mnt, *ctlName, *allowOther))
 			}
 		}
 		<-sig

@@ -107,6 +107,8 @@ make bump                        # next version number in VERSION (YYYYMMDD, els
 make reuse                       # add missing REUSE license headers and lint
 cat MOUNTPOINT/.cachefs/stacks   # goroutine dump if flush hangs (for bug reports)
 kill -USR1 PID                   # same dump in the log, without stopping cachefs
+sudo MOUNTPOINT/.cachefs/busy    # who keeps the mount busy (pid, files); -allow-other
+sudo perl < MOUNTPOINT/.cachefs/busy  # the same without -allow-other
 scripts/cachefs-ino CACHE INO -m MOUNTPOINT -b BACKING
                                  # or: scripts/cachefs-ino CACHE/meta/xxx/INO
                                  # file behind an inode number from the log
