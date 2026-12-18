@@ -1171,3 +1171,49 @@ func TestCreateThenRemoveIsNotFlushed(t *testing.T) {
 		})
 	}
 }
+
+// A read is redone only if the blocks it read were evicted meanwhile,
+// not when other parts of the file were (a stream evicting its own old
+// blocks while it reads on).
+func TestReadRetriesOnlyForOwnRange(t *testing.T) {
+	e := newEnv(t, Config{BlockSize: 64 << 10, ExtentBlocks: 2, NoStream: true})
+	data := randBytes(rand.New(rand.NewSource(17)), 2<<20)
+	must(t, os.WriteFile(e.b("f"), data, 0644))
+	e.mount()
+	f, err := os.Open(e.m("f"))
+	must(t, err)
+	defer f.Close()
+	must(t, unix.Fadvise(int(f.Fd()), 0, 0, unix.FADV_RANDOM))
+	read := func(off int64, n int) {
+		t.Helper()
+		buf := make([]byte, n)
+		_, err := f.ReadAt(buf, off)
+		must(t, err)
+		if !bytes.Equal(buf, data[off:off+int64(n)]) {
+			t.Fatalf("read at %d differs", off)
+		}
+	}
+	read(0, 256<<10) // extents 0 and 1
+	var target int64
+	once := false
+	afterReadHook = func(st *fileState) {
+		if !once {
+			once = true
+			e.fs.evictExtent(lruKey{st.ino, target})
+		}
+	}
+	defer func() { afterReadHook = nil }()
+	// Extent 0 goes while extent 8 is read: no reason to read again.
+	target = 0
+	read(1<<20, 128<<10)
+	if r := e.fs.readRetries.Load(); r != 0 || e.fs.evictions.Load() == 0 {
+		t.Fatalf("%d retries, %d evictions", r, e.fs.evictions.Load())
+	}
+	// The extent being read goes: read again (and get the data).
+	once = false
+	target = 10
+	read(10*128<<10, 64<<10)
+	if r := e.fs.readRetries.Load(); r != 1 {
+		t.Fatalf("%d retries after evicting the extent read", r)
+	}
+}

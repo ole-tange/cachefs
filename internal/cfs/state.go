@@ -46,7 +46,13 @@ type fileState struct {
 	queued    bool // a data record for this file is pending in the journal
 	uploading int  // uploads of this file running right now
 	truncGen  uint64
+	// evictGen counts evictions in the file; evictedAt holds, per
+	// LRU extent, the evictGen of its last eviction, and invalGen the
+	// evictGen when all cached data was dropped. A read checks them
+	// for the range it read.
 	evictGen  uint64
+	evictedAt map[int64]uint64
+	invalGen  uint64
 	blockVer  map[int64]uint64
 	fetching  map[int64]chan struct{}
 	removed   bool          // the file is gone, meta deleted
@@ -177,14 +183,15 @@ func (fs *FS) getStateHint(ino uint64, openFn func() (int, error), hint func() s
 		return nil, syscall.ESTALE
 	}
 	st := &fileState{
-		fs:       fs,
-		ino:      ino,
-		refs:     1,
-		fd:       fd,
-		bfd:      -1,
-		blockVer: map[int64]uint64{},
-		fetching: map[int64]chan struct{}{},
-		hint:     hint,
+		fs:        fs,
+		ino:       ino,
+		refs:      1,
+		fd:        fd,
+		bfd:       -1,
+		blockVer:  map[int64]uint64{},
+		evictedAt: map[int64]uint64{},
+		fetching:  map[int64]chan struct{}{},
+		hint:      hint,
 	}
 	h, bm, err := fs.readMetaFile(ino)
 	if err == nil && h.bt == bt {

@@ -155,6 +155,7 @@ type FS struct {
 	demandStalls    atomic.Int64
 	demandStallNs   atomic.Int64
 	demandInflight  atomic.Int32 // client fetches running
+	readRetries     atomic.Int64 // reads redone after an eviction
 
 	validMu   sync.Mutex
 	validated map[uint64]bool

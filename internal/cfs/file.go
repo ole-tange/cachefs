@@ -58,15 +58,50 @@ func (h *fileHandle) Read(ctx context.Context, dest []byte, off int64) (fuse.Rea
 		if err != nil {
 			return nil, errnoOf(err)
 		}
+		if afterReadHook != nil {
+			afterReadHook(st)
+		}
+		// Only an eviction of the blocks just read means they may
+		// have been holes: evictions elsewhere in the file (the old
+		// part of a stream) do not.
 		st.mu.Lock()
-		ok := st.evictGen == gen
+		ok := !st.evictedSinceLocked(gen, off, off+int64(n))
 		st.mu.Unlock()
+		if !ok {
+			st.fs.readRetries.Add(1)
+			if attempt == 10 {
+				st.fs.log.Printf("read ino %d [%d,%d): evicted while read 11 times; returning it anyway", st.ino, off, off+int64(n))
+			}
+		}
 		if ok || attempt > 10 {
 			st.touch(off, off+int64(n))
 			st.fs.pf.observe(st, off, off+int64(n), waited)
 			return fuse.ReadResultData(dest[:n]), 0
 		}
 	}
+}
+
+// afterReadHook, if set (tests), runs between reading the cache file
+// and checking that nothing read was evicted meanwhile.
+var afterReadHook func(st *fileState)
+
+// evictedSinceLocked reports whether blocks of [off, end) may have
+// been evicted since the eviction generation was gen. Caller holds
+// st.mu.
+func (st *fileState) evictedSinceLocked(gen uint64, off, end int64) bool {
+	if st.evictGen == gen {
+		return false
+	}
+	if st.invalGen > gen {
+		return true
+	}
+	ext := st.fs.lru.extBlocks * st.fs.bs
+	for x := off / ext; x*ext < end; x++ {
+		if st.evictedAt[x] > gen {
+			return true
+		}
+	}
+	return false
 }
 
 func (h *fileHandle) Write(ctx context.Context, data []byte, off int64) (uint32, syscall.Errno) {

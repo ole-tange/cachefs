@@ -88,6 +88,7 @@ func (fs *FS) evictExtent(k lruKey) bool {
 		st.setBits(b, bNone)
 	}
 	st.evictGen++
+	st.evictedAt[k.ext] = st.evictGen
 	if err := st.persistLocked(true); err != nil {
 		fs.log.Printf("evict ino %d: %v", st.ino, err)
 		for _, b := range clean {
