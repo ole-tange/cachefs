@@ -279,7 +279,7 @@ has used half of it, and at once when a read had to wait for backing, up to
 the goal:
 
 * paced: rate × (`lead` + chunk time) + chunk × reads in flight – a lead in
-  time (30 s), not in bytes;
+  time (65 s), not in bytes;
 * bulk: enough to keep the backing busy, max(2 × bandwidth × latency, 4
   chunks), at most 32 MiB, so a copy of 50 GB does not fill the cache with
   prefetch;
@@ -332,7 +332,7 @@ values are not kept across mounts.
 | `enabled` | | `1` | prefetch at all (also the read-ahead) |
 | `stream` | `-stream` | `1` | stream detection and windows; `0` leaves only the read-ahead |
 | `read_ahead` | `-read-ahead` | `2` | blocks after a sequential read; smallest window |
-| `lead` | `-stream-lead` | `30s` | lead in time of a paced stream |
+| `lead` | `-stream-lead` | `65s` | lead in time of a paced stream |
 | `max_ahead` | `-stream-max-ahead` | `256M` | largest window of one stream |
 | `jobs` | `-prefetch-jobs` | `4` | prefetch reads at a time, all streams |
 | `cold_insert` | `-prefetch-cold-insert` | `0.9` | where prefetched data enters the LRU |

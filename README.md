@@ -52,7 +52,7 @@ cachefs [flags] BACKING CACHE MOUNTPOINT
 | `-cache-size` | `0` | max cached data; 0 = 50 % of the free space in CACHE |
 | `-read-ahead` | `2` | blocks prefetched in the background after a sequential read; also the smallest stream window |
 | `-stream` | `true` | detect streaming readers (players, copies) and prefetch ahead of them |
-| `-stream-lead` | `30s` | wanted lead in time for a stream that reads at a tempo of its own (a player) |
+| `-stream-lead` | `65s` | wanted lead in time for a stream that reads at a tempo of its own (a player) |
 | `-stream-max-ahead` | `256M` | largest prefetch window of one stream |
 | `-prefetch-jobs` | `4` | prefetch reads from BACKING at a time, for all streams |
 | `-prefetch-cold-insert` | `0.9` | where prefetched, unread data enters the LRU: 0 = front, 1 = back |

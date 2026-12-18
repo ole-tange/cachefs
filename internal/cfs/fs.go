@@ -49,7 +49,7 @@ type Config struct {
 	// the read-ahead stays.
 	NoStream bool
 	// StreamLead is the lead in time that is wanted for a stream that
-	// reads at a tempo of its own, like a player (default 30s).
+	// reads at a tempo of its own, like a player (default 65s).
 	StreamLead time.Duration
 	// StreamMaxAhead is the largest prefetch window of one stream
 	// (default 256 MiB).
