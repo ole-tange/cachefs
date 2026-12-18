@@ -5,7 +5,6 @@
 package cfs
 
 import (
-	"container/list"
 	"fmt"
 	"log"
 	"os"
@@ -42,6 +41,31 @@ type Config struct {
 	// CheckpointInterval is how often bitmaps are written to the meta
 	// files and the journal is fsynced.
 	CheckpointInterval time.Duration
+	// Prefetch of file data (pool.go); the zero values mean the
+	// defaults. All can be changed while mounted through
+	// /.cachefs/prefetch.
+	//
+	// NoStream turns off stream detection and the adaptive window;
+	// the read-ahead stays.
+	NoStream bool
+	// StreamLead is the lead in time that is wanted for a stream that
+	// reads at a tempo of its own, like a player (default 30s).
+	StreamLead time.Duration
+	// StreamMaxAhead is the largest prefetch window of one stream
+	// (default 256 MiB).
+	StreamMaxAhead int64
+	// PrefetchJobs is the largest number of reads from the backing
+	// directory that prefetch file data at a time (default 4).
+	PrefetchJobs int
+	// CloseGrace is how long prefetch goes on after the last close of
+	// a file; 0 means max(5s, 20 × the backing latency).
+	CloseGrace time.Duration
+	// ColdInsert is where in the LRU prefetched data is inserted, from
+	// the front (0) to the back (1); 0 means 0.9, a negative value 0.
+	ColdInsert float64
+	// PrefetchRate caps the bandwidth of all prefetch, in bytes per
+	// second; 0 means no cap. Client reads are not capped.
+	PrefetchRate int64
 	// ExtentBlocks is the LRU granularity in blocks.
 	ExtentBlocks int64
 	// CtlName is the name of the hidden control directory in the root.
@@ -127,6 +151,21 @@ type FS struct {
 	evictions   atomic.Int64
 	fetchedByte atomic.Int64
 
+	// Reading: bytes fetched for clients (demand) and in advance
+	// (prefetch); reads that had to wait for backing, and how long.
+	bstats          *backingStats
+	pf              *prefetcher
+	demandFetchByte atomic.Int64
+	prefetchByte    atomic.Int64
+	demandStalls    atomic.Int64
+	demandStallNs   atomic.Int64
+	demandInflight  atomic.Int32 // client fetches running
+	readRetries     atomic.Int64 // reads redone after an eviction
+	// Prefetched bytes later read by a client, and evicted unread.
+	prefetchUsedByte   atomic.Int64
+	prefetchWastedByte atomic.Int64
+	evictKick          chan struct{}
+
 	validMu   sync.Mutex
 	validated map[uint64]bool
 
@@ -189,7 +228,11 @@ func New(cfg Config) (*FS, error) {
 		validated:   map[uint64]bool{},
 		lru:         newLRU(cfg.ExtentBlocks),
 		stop:        make(chan struct{}),
+		bstats:      newBackingStats(),
+		evictKick:   make(chan struct{}, 1),
 	}
+	fs.pf = newPrefetcher(fs)
+	fs.lru.setColdInsert(fs.pf.coldInsert())
 	for _, d := range []string{fs.dataDir, fs.metaDir, fs.linksDir} {
 		if err := os.MkdirAll(d, 0700); err != nil {
 			return nil, err
@@ -394,11 +437,12 @@ func (fs *FS) setFlushErr(s string) {
 
 // Start runs the background workers: flusher, checkpointer, evicter.
 func (fs *FS) Start() {
-	fs.wg.Add(4)
+	fs.wg.Add(5)
 	go fs.flushLoop()
 	go fs.progressLoop()
 	go fs.checkpointLoop()
 	go fs.evictLoop()
+	go fs.pf.janitor()
 }
 
 // Stop flushes local state (not the backing directory) and stops the
@@ -408,6 +452,7 @@ func (fs *FS) Start() {
 // the next mount. It may be called before the file system is unmounted.
 func (fs *FS) Interrupt() {
 	fs.stopOnce.Do(func() {
+		fs.pf.close()
 		close(fs.stop)
 		fs.j.Shutdown()
 	})
@@ -447,6 +492,7 @@ func (fs *FS) Stop() {
 		fs.log.Printf("giving up waiting for the flusher (%s); it is redone at the next mount", op)
 	}
 	close(done)
+	fs.pf.shutdown()
 	fs.checkpoint(true)
 	fs.j.Close()
 }
@@ -485,96 +531,6 @@ func (fs *FS) checkpoint(syncAll bool) {
 	if err := fs.j.Sync(); err != nil {
 		fs.log.Printf("journal sync: %v", err)
 	}
-}
-
-// lru tracks extents (ExtentBlocks consecutive blocks of one file) in
-// least recently used order.
-type lruKey struct {
-	ino uint64
-	ext int64
-}
-
-type lru struct {
-	mu        sync.Mutex
-	extBlocks int64
-	l         *list.List
-	m         map[lruKey]*list.Element
-	byIno     map[uint64]map[int64]*list.Element
-}
-
-func newLRU(extBlocks int64) *lru {
-	return &lru{
-		extBlocks: extBlocks,
-		l:         list.New(),
-		m:         map[lruKey]*list.Element{},
-		byIno:     map[uint64]map[int64]*list.Element{},
-	}
-}
-
-func (l *lru) touch(ino uint64, block int64) {
-	k := lruKey{ino, block / l.extBlocks}
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	if e := l.m[k]; e != nil {
-		l.l.MoveToFront(e)
-		return
-	}
-	e := l.l.PushFront(k)
-	l.m[k] = e
-	bi := l.byIno[ino]
-	if bi == nil {
-		bi = map[int64]*list.Element{}
-		l.byIno[ino] = bi
-	}
-	bi[k.ext] = e
-}
-
-// blockGone is a hook for when a block leaves the cache. Extents are
-// removed lazily by the evicter.
-func (l *lru) blockGone(ino uint64, block int64) {}
-
-func (l *lru) remove(k lruKey) {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	l.removeLocked(k)
-}
-
-func (l *lru) removeLocked(k lruKey) {
-	if e := l.m[k]; e != nil {
-		l.l.Remove(e)
-		delete(l.m, k)
-		if bi := l.byIno[k.ino]; bi != nil {
-			delete(bi, k.ext)
-			if len(bi) == 0 {
-				delete(l.byIno, k.ino)
-			}
-		}
-	}
-}
-
-func (l *lru) removeIno(ino uint64) {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	for ext := range l.byIno[ino] {
-		l.removeLocked(lruKey{ino, ext})
-	}
-}
-
-// oldest returns the least recently used extent.
-func (l *lru) oldest() (lruKey, bool) {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	e := l.l.Back()
-	if e == nil {
-		return lruKey{}, false
-	}
-	return e.Value.(lruKey), true
-}
-
-func (l *lru) len() int {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	return l.l.Len()
 }
 
 func errnoOf(err error) syscall.Errno {

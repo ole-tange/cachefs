@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -34,8 +35,9 @@ type fileState struct {
 	mu   sync.Mutex
 	refs int // guarded by fs.statesMu
 
-	fd  int // O_RDWR fd of the cache data file
-	bfd int // O_RDONLY fd of the backing file, -1 if not open
+	fd     int  // O_RDWR fd of the cache data file
+	bfd    int  // O_RDONLY fd of the backing file, -1 if not open
+	bfdSeq bool // FADV_SEQUENTIAL given on bfd
 
 	metaHdr
 	bitmap []byte
@@ -45,12 +47,21 @@ type fileState struct {
 	queued    bool // a data record for this file is pending in the journal
 	uploading int  // uploads of this file running right now
 	truncGen  uint64
+	// evictGen counts evictions in the file; evictedAt holds, per
+	// LRU extent, the evictGen of its last eviction, and invalGen the
+	// evictGen when all cached data was dropped. A read checks them
+	// for the range it read.
 	evictGen  uint64
+	evictedAt map[int64]uint64
+	invalGen  uint64
 	blockVer  map[int64]uint64
 	fetching  map[int64]chan struct{}
 	removed   bool          // the file is gone, meta deleted
 	gonePend  bool          // file lost its last name while open
 	hint      func() string // path of the file from the FUSE tree
+
+	streams *streamTable // sequential readers; guarded by fs.pf.mu
+	opens   atomic.Int32 // open file handles
 }
 
 func (st *fileState) hasData() bool { return st.flags&fData != 0 }
@@ -173,14 +184,15 @@ func (fs *FS) getStateHint(ino uint64, openFn func() (int, error), hint func() s
 		return nil, syscall.ESTALE
 	}
 	st := &fileState{
-		fs:       fs,
-		ino:      ino,
-		refs:     1,
-		fd:       fd,
-		bfd:      -1,
-		blockVer: map[int64]uint64{},
-		fetching: map[int64]chan struct{}{},
-		hint:     hint,
+		fs:        fs,
+		ino:       ino,
+		refs:      1,
+		fd:        fd,
+		bfd:       -1,
+		blockVer:  map[int64]uint64{},
+		evictedAt: map[int64]uint64{},
+		fetching:  map[int64]chan struct{}{},
+		hint:      hint,
 	}
 	h, bm, err := fs.readMetaFile(ino)
 	if err == nil && h.bt == bt {
@@ -211,6 +223,7 @@ func (fs *FS) getStateHint(ino uint64, openFn func() (int, error), hint func() s
 	if st.atime == 0 {
 		st.atime = time.Now().UnixNano()
 	}
+	fs.pf.adopt(st)
 	fs.states[ino] = st
 	return st, nil
 }
@@ -284,6 +297,7 @@ func (fs *FS) freeStateLocked(st *fileState) {
 	if fs.states[st.ino] == st {
 		delete(fs.states, st.ino)
 	}
+	fs.pf.detach(st)
 	if st.fd >= 0 {
 		unix.Close(st.fd)
 		st.fd = -1
@@ -363,7 +377,12 @@ func (fs *FS) removeStateLocked(st *fileState) {
 func (fs *FS) entryGone(ino uint64) {
 	fs.statesMu.Lock()
 	defer fs.statesMu.Unlock()
+	fs.pf.forgetIno(ino)
 	if st := fs.states[ino]; st != nil {
+		if st.refs > 0 && fs.pf.unpinGone(st) {
+			// Only prefetch after the last close held it.
+			st.refs--
+		}
 		if st.refs > 0 {
 			st.mu.Lock()
 			st.gonePend = true

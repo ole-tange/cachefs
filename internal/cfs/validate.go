@@ -128,6 +128,7 @@ func (st *fileState) invalidate(b *unix.Stat_t) {
 		}
 	}
 	st.evictGen++
+	st.invalGen = st.evictGen
 	st.backingSize = b.Size
 	st.setSnap(b, fs.mountID)
 	st.flags |= fBlocks

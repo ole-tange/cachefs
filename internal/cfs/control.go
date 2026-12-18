@@ -29,6 +29,10 @@ import (
 //	resume  reading it resumes writing
 //	status  counters
 //	version version of the running binary
+//	stacks  goroutine dump
+//	prefetch
+//	        prefetch settings as key=value lines; writing key=value
+//	        lines changes them (EINVAL and no change on a bad line)
 const ctlIno = 1<<63 - 2
 
 type ctlDir struct {
@@ -54,7 +58,21 @@ func (cfs *FS) ctlInode(ctx context.Context, parent *Node, out *fuse.EntryOut) *
 	return parent.NewInode(ctx, &ctlDir{cfs: cfs}, fs.StableAttr{Mode: syscall.S_IFDIR, Ino: ctlIno})
 }
 
-var ctlFiles = []string{"sync", "flush", "pause", "resume", "status", "version", "stacks"}
+var ctlFiles = []string{"sync", "flush", "pause", "resume", "status", "version", "stacks", "prefetch"}
+
+// ctlWritable reports whether a control file can be written.
+func ctlWritable(name string) bool { return name == "prefetch" }
+
+// ctlAttr fills in the attributes of a control file.
+func (cfs *FS) ctlAttr(name string, a *fuse.Attr) {
+	a.Mode = syscall.S_IFREG | 0444
+	if ctlWritable(name) {
+		// The user who mounted may change it.
+		a.Mode = syscall.S_IFREG | 0644
+		a.Uid, a.Gid = uint32(cfs.euid), uint32(cfs.egid)
+	}
+	a.Nlink = 1
+}
 
 func (d *ctlDir) Getattr(ctx context.Context, f fs.FileHandle, out *fuse.AttrOut) syscall.Errno {
 	out.Mode = syscall.S_IFDIR | 0555
@@ -67,9 +85,8 @@ func (d *ctlDir) Lookup(ctx context.Context, name string, out *fuse.EntryOut) (*
 	for i, n := range ctlFiles {
 		if n == name {
 			ino := uint64(ctlIno + 1 + i)
-			out.Attr.Mode = syscall.S_IFREG | 0444
+			d.cfs.ctlAttr(name, &out.Attr)
 			out.Attr.Ino = ino
-			out.Attr.Nlink = 1
 			out.Attr.Size = d.cfs.ctlSize(name)
 			out.SetEntryTimeout(0)
 			out.SetAttrTimeout(0)
@@ -88,8 +105,7 @@ func (d *ctlDir) Readdir(ctx context.Context) (fs.DirStream, syscall.Errno) {
 }
 
 func (f *ctlFile) Getattr(ctx context.Context, fh fs.FileHandle, out *fuse.AttrOut) syscall.Errno {
-	out.Mode = syscall.S_IFREG | 0444
-	out.Nlink = 1
+	f.cfs.ctlAttr(f.name, &out.Attr)
 	if h, ok := fh.(*ctlHandle); ok {
 		out.Size = uint64(len(h.data))
 	} else {
@@ -110,13 +126,29 @@ func (cfs *FS) ctlSize(name string) uint64 {
 		return uint64(len(VersionString()) + 1)
 	case "stacks":
 		return uint64(len(cfs.stackSnapshot(true)))
+	case "prefetch":
+		return uint64(len(cfs.PrefetchSettings()))
 	}
 	return 0
+}
+
+var _ = (fs.NodeSetattrer)((*ctlFile)(nil))
+
+// Setattr lets "echo key=value > prefetch" truncate the file first; it
+// changes nothing.
+func (f *ctlFile) Setattr(ctx context.Context, fh fs.FileHandle, in *fuse.SetAttrIn, out *fuse.AttrOut) syscall.Errno {
+	if !ctlWritable(f.name) {
+		return syscall.EPERM
+	}
+	return f.Getattr(ctx, fh, out)
 }
 
 // The content is produced at open; reads are direct I/O so size 0 in
 // stat does not matter.
 func (f *ctlFile) Open(ctx context.Context, flags uint32) (fs.FileHandle, uint32, syscall.Errno) {
+	if flags&syscall.O_ACCMODE != syscall.O_RDONLY && !ctlWritable(f.name) {
+		return nil, 0, syscall.EACCES
+	}
 	var content string
 	switch f.name {
 	case "sync":
@@ -143,13 +175,38 @@ func (f *ctlFile) Open(ctx context.Context, flags uint32) (fs.FileHandle, uint32
 		content = VersionString() + "\n"
 	case "stacks":
 		content = f.cfs.stackSnapshot(false)
+	case "prefetch":
+		h := &ctlHandle{data: []byte(f.cfs.PrefetchSettings())}
+		h.write = func(b []byte) syscall.Errno {
+			if err := f.cfs.SetPrefetch(string(b)); err != nil {
+				f.cfs.log.Printf("prefetch settings: %v", err)
+				return syscall.EINVAL
+			}
+			return 0
+		}
+		return h, fuse.FOPEN_DIRECT_IO, 0
 	}
 	return &ctlHandle{data: []byte(content)}, fuse.FOPEN_DIRECT_IO, 0
 }
 
-type ctlHandle struct{ data []byte }
+type ctlHandle struct {
+	data  []byte
+	write func([]byte) syscall.Errno // nil: read only
+}
 
 var _ = (fs.FileReader)((*ctlHandle)(nil))
+var _ = (fs.FileWriter)((*ctlHandle)(nil))
+
+// Write applies the key=value lines of one write call at once.
+func (h *ctlHandle) Write(ctx context.Context, data []byte, off int64) (uint32, syscall.Errno) {
+	if h.write == nil {
+		return 0, syscall.EBADF
+	}
+	if e := h.write(data); e != 0 {
+		return 0, e
+	}
+	return uint32(len(data)), 0
+}
 
 func (h *ctlHandle) Read(ctx context.Context, dest []byte, off int64) (fuse.ReadResult, syscall.Errno) {
 	if off >= int64(len(h.data)) {
@@ -190,6 +247,20 @@ func (cfs *FS) Status() string {
 	p("cached_bytes", cfs.cachedBlocks.Load()*cfs.bs)
 	p("capacity_bytes", cfs.capacity)
 	p("fetched_bytes", cfs.fetchedByte.Load())
+	p("demand_fetch_bytes", cfs.demandFetchByte.Load())
+	p("prefetch_bytes", cfs.prefetchByte.Load())
+	p("prefetch_used_bytes", cfs.prefetchUsedByte.Load())
+	p("prefetch_wasted_bytes", cfs.prefetchWastedByte.Load())
+	p("demand_stalls", cfs.demandStalls.Load())
+	p("demand_stall_s", fmt.Sprintf("%.3f", float64(cfs.demandStallNs.Load())/1e9))
+	lat, _ := cfs.bstats.latency()
+	p("backing_read_mbps", fmt.Sprintf("%.2f", cfs.bstats.bandwidth()/1e6))
+	p("backing_read_latency_ms", fmt.Sprintf("%.1f", float64(lat)/1e6))
+	active, streams := cfs.pf.streamStatus()
+	p("streams_active", active)
+	for _, l := range streams {
+		p("stream", l)
+	}
 	p("uploaded_bytes", cfs.uploaded.Load())
 	p("evicted_blocks", cfs.evictions.Load())
 	p("loaded_files", nstates)

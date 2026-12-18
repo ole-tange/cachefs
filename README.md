@@ -50,7 +50,14 @@ cachefs [flags] BACKING CACHE MOUNTPOINT
 |---|---|---|
 | `-block-size` | `1M` | block size (cannot be changed for an existing cache) |
 | `-cache-size` | `0` | max cached data; 0 = 50 % of the free space in CACHE |
-| `-read-ahead` | `2` | extra blocks on sequential reads |
+| `-read-ahead` | `2` | blocks prefetched in the background after a sequential read; also the smallest stream window |
+| `-stream` | `true` | detect streaming readers (players, copies) and prefetch ahead of them |
+| `-stream-lead` | `30s` | wanted lead in time for a stream that reads at a tempo of its own (a player) |
+| `-stream-max-ahead` | `256M` | largest prefetch window of one stream |
+| `-prefetch-jobs` | `4` | prefetch reads from BACKING at a time, for all streams |
+| `-prefetch-cold-insert` | `0.9` | where prefetched, unread data enters the LRU: 0 = front, 1 = back |
+| `-prefetch-rate` | `0` | cap of the bandwidth of all prefetch in bytes per second, e.g. `2M`; 0 = no cap |
+| `-prefetch-close-grace` | `0` | how long prefetch goes on after the last close; 0 = max(5 s, 20 × backing latency) |
 | `-flush-delay` | `5s` | how long changes wait before they are written to BACKING |
 | `-flush-jobs` | `8` | how many independent operations are written to BACKING at a time |
 | `-debug-slow-flush` | `false` | debug: sleep 1/30 s before each operation, so the flusher lags behind |
@@ -64,6 +71,11 @@ cachefs [flags] BACKING CACHE MOUNTPOINT
 Stop with `fusermount3 -u MOUNTPOINT` (or Ctrl-C). Unwritten changes stay in
 CACHE and are written out at the next mount.
 
+The default block of 1 MiB takes about 2 s on a BACKING at 500 KB/s
+(e.g. sshfs over a long link), which works well. On a much slower
+BACKING (say 500 kbit/s, where 1 MiB takes about 17 s) a smaller block
+size, e.g. `-block-size 128K`, makes reads that are not cached wait less.
+
 ## Control
 
 ```
@@ -73,6 +85,9 @@ cat MOUNTPOINT/.cachefs/flush    # write everything in the background
 cat MOUNTPOINT/.cachefs/pause    # stop writing to BACKING
 cat MOUNTPOINT/.cachefs/resume   # resume
 cat MOUNTPOINT/.cachefs/version  # version of the running cachefs
+cat MOUNTPOINT/.cachefs/prefetch # prefetch settings, key=value
+echo rate=2M > MOUNTPOINT/.cachefs/prefetch    # cap prefetch on an expensive link
+echo enabled=0 > MOUNTPOINT/.cachefs/prefetch  # no prefetch at all
 cachefs -version                 # version of the binary (YYYYMMDD)
 make bump                        # next version number in VERSION (YYYYMMDD, else +1)
 make reuse                       # add missing REUSE license headers and lint
@@ -83,6 +98,12 @@ scripts/cachefs-ino CACHE INO -m MOUNTPOINT -b BACKING
                                  # file behind an inode number from the log
                                  # (decimal, 0xhex, hex as in meta/, or meta path)
 ```
+
+`prefetch` takes one or more `key=value` lines (`enabled`, `stream`,
+`read_ahead`, `lead`, `max_ahead`, `jobs`, `cold_insert`, `rate`,
+`close_grace`). An unknown key or a bad value gives `EINVAL` and changes
+nothing. The values start from the flags and last until unmount. `pause` only
+stops writing; it does not stop reading or prefetch.
 
 During a flush, progress is logged every 30 seconds. If a single operation
 against backing hangs for more than 30 seconds, that is logged too.
@@ -95,7 +116,11 @@ the next mount. A second Ctrl-C exits immediately. The journal is crash safe.
 sudo make test                                     # backing on the same fs
 sudo CFS_TEST_BACKING=/mnt/sshfs go test ./internal/cfs/
 CFS_TEST_SEEDS=40 sudo go test -run TestRandomOps ./internal/cfs/
+sudo go test -run 'Prefetch|Stream|Throttled|ReadAhead|Jump|Paced|Bulk|Seek|Scrub|LRU|Detect|LinkParams|BackingStats' -v ./internal/cfs/
 ```
+
+The prefetch tests make BACKING slow inside the test (latency and bandwidth),
+so they need no slow network; `-v` logs the measured throughput and waits.
 
 Stress test of the flusher (also needs GNU parallel and shuf). It is part of
 `make test` (`go test ./test/`, about 25 seconds, skipped with `-short` or if

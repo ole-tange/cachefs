@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -1169,5 +1170,54 @@ func TestCreateThenRemoveIsNotFlushed(t *testing.T) {
 				t.Fatalf("keep: %q", b)
 			}
 		})
+	}
+}
+
+// A read is redone only if the blocks it read were evicted meanwhile,
+// not when other parts of the file were (a stream evicting its own old
+// blocks while it reads on).
+func TestReadRetriesOnlyForOwnRange(t *testing.T) {
+	e := newEnv(t, Config{BlockSize: 64 << 10, ExtentBlocks: 2, NoStream: true})
+	data := randBytes(rand.New(rand.NewSource(17)), 2<<20)
+	must(t, os.WriteFile(e.b("f"), data, 0644))
+	// The hook is set before the mount and cleared after the
+	// unmount, so the FUSE goroutines see it without a race.
+	var target atomic.Int64
+	target.Store(-1)
+	afterReadHook = func(st *fileState) {
+		if x := target.Swap(-1); x >= 0 {
+			e.fs.evictExtent(lruKey{st.ino, x})
+		}
+	}
+	e.mount()
+	defer func() {
+		e.unmount()
+		afterReadHook = nil
+	}()
+	f, err := os.Open(e.m("f"))
+	must(t, err)
+	defer f.Close()
+	must(t, unix.Fadvise(int(f.Fd()), 0, 0, unix.FADV_RANDOM))
+	read := func(off int64, n int) {
+		t.Helper()
+		buf := make([]byte, n)
+		_, err := f.ReadAt(buf, off)
+		must(t, err)
+		if !bytes.Equal(buf, data[off:off+int64(n)]) {
+			t.Fatalf("read at %d differs", off)
+		}
+	}
+	read(0, 256<<10) // extents 0 and 1
+	// Extent 0 goes while extent 8 is read: no reason to read again.
+	target.Store(0)
+	read(1<<20, 128<<10)
+	if r := e.fs.readRetries.Load(); r != 0 || e.fs.evictions.Load() == 0 {
+		t.Fatalf("%d retries, %d evictions", r, e.fs.evictions.Load())
+	}
+	// The extent being read goes: read again (and get the data).
+	target.Store(10)
+	read(10*128<<10, 64<<10)
+	if r := e.fs.readRetries.Load(); r != 1 {
+		t.Fatalf("%d retries after evicting the extent read", r)
 	}
 }

@@ -8,7 +8,6 @@ import (
 	"context"
 	"fmt"
 	"io"
-	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -25,7 +24,6 @@ type fileHandle struct {
 	// offset from the kernel, whose idea of the size can be stale when
 	// the file changed in backing before the open.
 	appendMode bool
-	lastEnd    atomic.Int64 // end of the previous read, for sequential detection
 }
 
 var _ = (fs.FileReader)((*fileHandle)(nil))
@@ -35,12 +33,10 @@ var _ = (fs.FileFsyncer)((*fileHandle)(nil))
 var _ = (fs.FileFlusher)((*fileHandle)(nil))
 var _ = (fs.FileGetattrer)((*fileHandle)(nil))
 
+// Read fetches only the blocks it needs; the read-ahead after them is
+// fetched in the background (pool.go).
 func (h *fileHandle) Read(ctx context.Context, dest []byte, off int64) (fuse.ReadResult, syscall.Errno) {
 	st := h.st
-	ra := 0
-	if off == h.lastEnd.Load() && off > 0 {
-		ra = st.fs.cfg.ReadAhead
-	}
 	for attempt := 0; ; attempt++ {
 		st.mu.Lock()
 		size := st.sizeLocked()
@@ -53,22 +49,59 @@ func (h *fileHandle) Read(ctx context.Context, dest []byte, off int64) (fuse.Rea
 		if end > size {
 			end = size
 		}
-		if e := st.ensure(off, end, ra); e != 0 {
+		waited, e := st.ensure(off, end)
+		st.fs.demandWaited(waited)
+		if e != 0 {
 			return nil, e
 		}
 		n, err := unix.Pread(st.fd, dest[:end-off], off)
 		if err != nil {
 			return nil, errnoOf(err)
 		}
+		if afterReadHook != nil {
+			afterReadHook(st)
+		}
+		// Only an eviction of the blocks just read means they may
+		// have been holes: evictions elsewhere in the file (the old
+		// part of a stream) do not.
 		st.mu.Lock()
-		ok := st.evictGen == gen
+		ok := !st.evictedSinceLocked(gen, off, off+int64(n))
 		st.mu.Unlock()
+		if !ok {
+			st.fs.readRetries.Add(1)
+			if attempt == 10 {
+				st.fs.log.Printf("read ino %d [%d,%d): evicted while read 11 times; returning it anyway", st.ino, off, off+int64(n))
+			}
+		}
 		if ok || attempt > 10 {
-			h.lastEnd.Store(off + int64(n))
 			st.touch(off, off+int64(n))
+			st.fs.pf.observe(st, off, off+int64(n), waited)
 			return fuse.ReadResultData(dest[:n]), 0
 		}
 	}
+}
+
+// afterReadHook, if set (tests), runs between reading the cache file
+// and checking that nothing read was evicted meanwhile.
+var afterReadHook func(st *fileState)
+
+// evictedSinceLocked reports whether blocks of [off, end) may have
+// been evicted since the eviction generation was gen. Caller holds
+// st.mu.
+func (st *fileState) evictedSinceLocked(gen uint64, off, end int64) bool {
+	if st.evictGen == gen {
+		return false
+	}
+	if st.invalGen > gen {
+		return true
+	}
+	ext := st.fs.lru.extBlocks * st.fs.bs
+	for x := off / ext; x*ext < end; x++ {
+		if st.evictedAt[x] > gen {
+			return true
+		}
+	}
+	return false
 }
 
 func (h *fileHandle) Write(ctx context.Context, data []byte, off int64) (uint32, syscall.Errno) {
@@ -87,8 +120,21 @@ func (h *fileHandle) Fsync(ctx context.Context, flags uint32) syscall.Errno {
 	return h.st.fsync()
 }
 
+// newHandle returns a handle of the loaded file st, taking over the
+// caller's reference to st.
+func newHandle(st *fileState, writable, appendMode bool) *fileHandle {
+	st.opens.Add(1)
+	return &fileHandle{st: st, writable: writable, appendMode: appendMode}
+}
+
 func (h *fileHandle) Release(ctx context.Context) syscall.Errno {
-	h.st.fs.putState(h.st)
+	st := h.st
+	if st.opens.Add(-1) == 0 && st.fs.pf.lastClose(st) {
+		// Prefetch goes on for a while; the reference is released
+		// when it ends.
+		return 0
+	}
+	st.fs.putState(st)
 	return 0
 }
 
@@ -104,10 +150,29 @@ func (h *fileHandle) Getattr(ctx context.Context, out *fuse.AttrOut) syscall.Err
 	return 0
 }
 
+// demandWaited records that a client read waited d for backing.
+func (fs *FS) demandWaited(d time.Duration) {
+	if d <= 0 {
+		return
+	}
+	fs.demandStalls.Add(1)
+	fs.demandStallNs.Add(int64(d))
+}
+
+// touch records that a client read [off, end): its extents go to the
+// front of the LRU.
 func (st *fileState) touch(off, end int64) {
-	bs := st.fs.bs
-	for b := off / bs; b*bs < end; b += st.fs.lru.extBlocks {
-		st.fs.lru.touch(st.ino, b)
+	fs := st.fs
+	if end <= off {
+		return
+	}
+	eb := fs.lru.extBlocks
+	used := 0
+	for x := off / fs.bs / eb; x <= (end-1)/fs.bs/eb; x++ {
+		used += fs.lru.touchRead(st.ino, x*eb)
+	}
+	if used > 0 {
+		fs.prefetchUsedByte.Add(int64(used) * fs.bs)
 	}
 	st.mu.Lock()
 	st.atime = time.Now().UnixNano()
@@ -116,20 +181,27 @@ func (st *fileState) touch(off, end int64) {
 
 // ensure makes sure the bytes [off, end) can be read from the cache
 // file: every block that is not cached and lies (partly) below
-// backingSize is fetched from the backing file. ra extra blocks after
-// the range are fetched too, if missing.
-func (st *fileState) ensure(off, end int64, ra int) syscall.Errno {
+// backingSize is fetched from the backing file. It returns how long it
+// waited for the backing file (its own fetches and fetches by others,
+// such as a prefetch of the same blocks).
+func (st *fileState) ensure(off, end int64) (waited time.Duration, errno syscall.Errno) {
 	bs := st.fs.bs
 	if end <= off {
-		return 0
+		return 0, 0
 	}
 	first := off / bs
 	last := (end - 1) / bs
+	var t0 time.Time
+	defer func() {
+		if !t0.IsZero() {
+			waited = time.Since(t0)
+		}
+	}()
 	for {
 		st.mu.Lock()
 		if st.removed {
 			st.mu.Unlock()
-			return 0
+			return 0, 0
 		}
 		var wait chan struct{}
 		runStart, runEnd := int64(-1), int64(-1)
@@ -155,16 +227,13 @@ func (st *fileState) ensure(off, end int64, ra int) syscall.Errno {
 		if runStart < 0 {
 			st.mu.Unlock()
 			if wait == nil {
-				return 0
+				return 0, 0
+			}
+			if t0.IsZero() {
+				t0 = time.Now()
 			}
 			<-wait
 			continue
-		}
-		// Extend with read-ahead (and to the end of the requested
-		// range) while the blocks are missing.
-		limit := last + 1 + int64(ra)
-		for runEnd < limit && runEnd*bs < st.backingSize && st.bits(runEnd) == bNone && st.fetching[runEnd] == nil {
-			runEnd++
 		}
 		c := make(chan struct{})
 		for b := runStart; b < runEnd; b++ {
@@ -172,7 +241,15 @@ func (st *fileState) ensure(off, end int64, ra int) syscall.Errno {
 		}
 		st.mu.Unlock()
 
-		e := st.fetch(runStart, runEnd)
+		if t0.IsZero() {
+			t0 = time.Now()
+		}
+		st.fs.demandInflight.Add(1)
+		e := st.fetch(runStart, runEnd, false)
+		if st.fs.demandInflight.Add(-1) == 0 {
+			// Prefetch that gave way may go on.
+			st.fs.pf.wakeOne()
+		}
 
 		st.mu.Lock()
 		for b := runStart; b < runEnd; b++ {
@@ -181,14 +258,16 @@ func (st *fileState) ensure(off, end int64, ra int) syscall.Errno {
 		close(c)
 		st.mu.Unlock()
 		if e != 0 {
-			return e
+			return 0, e
 		}
 	}
 }
 
 // fetch copies blocks [b0, b1) from the backing file into the cache.
 // Blocks that changed state while the data was read are left alone.
-func (st *fileState) fetch(b0, b1 int64) syscall.Errno {
+// prefetch tells that no client is waiting for the blocks: such a fetch
+// is not retried after an error.
+func (st *fileState) fetch(b0, b1 int64, prefetch bool) syscall.Errno {
 	fs := st.fs
 	bs := fs.bs
 	st.mu.Lock()
@@ -210,12 +289,17 @@ func (st *fileState) fetch(b0, b1 int64) syscall.Errno {
 	n := 0
 	tries := 0
 	for n < len(buf) {
-		m, err := unix.Pread(bfd, buf[n:], start+int64(n))
+		t0 := fs.bstats.begin()
+		m, err := backingPread(bfd, buf[n:], start+int64(n))
+		fs.bstats.end(t0, int64(max(m, 0)), prefetch)
 		if err == unix.EINTR {
 			continue
 		}
 		if err != nil {
 			tries++
+			if prefetch {
+				return errnoOf(err)
+			}
 			rel, _ := st.rel()
 			var bst unix.Stat_t
 			bsz := "?"
@@ -239,6 +323,11 @@ func (st *fileState) fetch(b0, b1 int64) syscall.Errno {
 		buf[i] = 0
 	}
 	fs.fetchedByte.Add(int64(n))
+	if prefetch {
+		fs.prefetchByte.Add(int64(n))
+	} else {
+		fs.demandFetchByte.Add(int64(n))
+	}
 
 	var bst unix.Stat_t
 	bstErr := unix.Fstat(bfd, &bst)
@@ -275,8 +364,14 @@ func (st *fileState) fetch(b0, b1 int64) syscall.Errno {
 		}
 		st.setBits(b, bClean)
 		st.dataDirty = true
-		fs.lru.touch(st.ino, b)
+		if prefetch {
+			// Not read yet: further back in the LRU (lru.go).
+			fs.lru.insertCold(st.ino, b)
+		} else {
+			fs.lru.touch(st.ino, b)
+		}
 	}
+	fs.kickEvict()
 	return 0
 }
 
@@ -339,7 +434,11 @@ func (st *fileState) backingFdLog(logErr bool) (int, syscall.Errno) {
 		}
 		return -1, syscall.EIO
 	}
-	fd, err := unix.Open(fs.bpath(brel), unix.O_RDONLY|unix.O_CLOEXEC|unix.O_NOFOLLOW, 0)
+	t0 := time.Now()
+	fd, err := backingOpen(fs.bpath(brel), unix.O_RDONLY|unix.O_CLOEXEC|unix.O_NOFOLLOW, 0)
+	if err == nil {
+		fs.bstats.openDone(time.Since(t0))
+	}
 	fs.j.Release(brel)
 	if err != nil {
 		if logErr {
@@ -357,8 +456,20 @@ func (st *fileState) backingFdLog(logErr bool) (int, syscall.Errno) {
 		unix.Close(fd)
 		return st.bfd, 0
 	}
-	st.bfd = fd
+	st.bfd, st.bfdSeq = fd, false
 	return fd, 0
+}
+
+// adviseSequential tells the kernel, once per backing fd, that the
+// backing file is read sequentially (a stream): over NFS or sshfs it
+// then reads further ahead on the backing file.
+func (st *fileState) adviseSequential() {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if st.bfd >= 0 && !st.bfdSeq {
+		st.bfdSeq = true
+		backingFadvise(st.bfd, 0, 0, unix.FADV_SEQUENTIAL)
+	}
 }
 
 // write writes data at off into the cache and marks the blocks dirty.
@@ -373,12 +484,12 @@ func (st *fileState) write(data []byte, off int64) (int, syscall.Errno) {
 	for {
 		// Blocks only partly overwritten must hold their old content.
 		if off%bs != 0 {
-			if e := st.ensure(first*bs, first*bs+1, 0); e != 0 {
+			if _, e := st.ensure(first*bs, first*bs+1); e != 0 {
 				return 0, e
 			}
 		}
 		if end%bs != 0 {
-			if e := st.ensure(last*bs, last*bs+1, 0); e != 0 {
+			if _, e := st.ensure(last*bs, last*bs+1); e != 0 {
 				return 0, e
 			}
 		}
@@ -408,8 +519,9 @@ func (st *fileState) write(data []byte, off int64) (int, syscall.Errno) {
 		if queue {
 			st.queueData()
 		}
-		for b := first; b*bs < end; b += st.fs.lru.extBlocks {
-			st.fs.lru.touch(st.ino, b)
+		eb := st.fs.lru.extBlocks
+		for x := first / eb; x <= (end-1)/bs/eb; x++ {
+			st.fs.lru.touch(st.ino, x*eb)
 		}
 		return n, 0
 	}

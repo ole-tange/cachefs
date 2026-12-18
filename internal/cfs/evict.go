@@ -12,7 +12,14 @@ import (
 
 // The evicter keeps the cached data below the capacity by punching
 // holes into the least recently used extents. Dirty blocks are never
-// evicted.
+// evicted. It runs every half second, and at once when a fetch takes
+// the cache over the capacity (the prefetch waits for it then).
+//
+// It evicts down to 95 % of the capacity (with the default cold_insert
+// of 0.9: 1 − (1 − cold_insert)/2, kept within 90–99 %). One round then
+// takes about half of the hot extents behind the LRU's insertion point,
+// not all of them, so prefetched data waiting there for its reader
+// survives a round (see lru.go).
 
 func (fs *FS) evictLoop() {
 	defer fs.wg.Done()
@@ -23,8 +30,20 @@ func (fs *FS) evictLoop() {
 		case <-fs.stop:
 			return
 		case <-t.C:
-			fs.evictIfNeeded()
+		case <-fs.evictKick:
 		}
+		fs.evictIfNeeded()
+	}
+}
+
+// kickEvict makes the evicter run now if the cache is over capacity.
+func (fs *FS) kickEvict() {
+	if fs.cachedBlocks.Load()*fs.bs <= fs.capacity {
+		return
+	}
+	select {
+	case fs.evictKick <- struct{}{}:
+	default:
 	}
 }
 
@@ -32,30 +51,42 @@ func (fs *FS) evictIfNeeded() {
 	if fs.cachedBlocks.Load()*fs.bs <= fs.capacity {
 		return
 	}
-	low := fs.capacity / 10 * 9
+	low := fs.lowWater()
 	// Each extent is tried at most once per round, so a cache full of
 	// dirty data does not spin.
 	tries := fs.lru.len()
 	for fs.cachedBlocks.Load()*fs.bs > low && tries > 0 {
 		tries--
-		k, ok := fs.lru.oldest()
+		k, pf, ok := fs.lru.popOldest()
 		if !ok {
 			return
 		}
-		fs.lru.remove(k)
-		if fs.evictExtent(k) {
+		dirty, n := fs.evictExtent(k)
+		if w := min(n, pf); w > 0 {
+			// Prefetched and never read: wasted.
+			fs.prefetchWastedByte.Add(int64(w) * fs.bs)
+			fs.pf.wasted(k.ino, k.ext*fs.lru.extBlocks*fs.bs, (k.ext+1)*fs.lru.extBlocks*fs.bs)
+		}
+		if dirty {
 			// Still holds dirty blocks: keep it around.
 			fs.lru.touch(k.ino, k.ext*fs.lru.extBlocks)
 		}
 	}
 }
 
+// lowWater is what the evicter evicts down to.
+func (fs *FS) lowWater() int64 {
+	f := 1 - (1-fs.pf.coldInsert())/2
+	f = min(max(f, 0.9), 0.99)
+	return int64(float64(fs.capacity) * f)
+}
+
 // evictExtent drops the clean blocks of one extent. It returns true if
-// the extent still has dirty blocks.
-func (fs *FS) evictExtent(k lruKey) bool {
+// the extent still has dirty blocks, and the number of blocks evicted.
+func (fs *FS) evictExtent(k lruKey) (bool, int) {
 	st := fs.stateByIno(k.ino, 0)
 	if st == nil {
-		return false
+		return false, 0
 	}
 	defer fs.putState(st)
 	bs := fs.bs
@@ -81,19 +112,20 @@ func (fs *FS) evictExtent(k lruKey) bool {
 		}
 	}
 	if len(clean) == 0 {
-		return hasDirty
+		return hasDirty, 0
 	}
 	// The meta file must say "not cached" before the data is gone.
 	for _, b := range clean {
 		st.setBits(b, bNone)
 	}
 	st.evictGen++
+	st.evictedAt[k.ext] = st.evictGen
 	if err := st.persistLocked(true); err != nil {
 		fs.log.Printf("evict ino %d: %v", st.ino, err)
 		for _, b := range clean {
 			st.setBits(b, bClean)
 		}
-		return true
+		return true, 0
 	}
 	defer st.keepMtimeLocked()()
 	for _, b := range clean {
@@ -102,5 +134,5 @@ func (fs *FS) evictExtent(k lruKey) bool {
 		}
 	}
 	fs.evictions.Add(int64(len(clean)))
-	return hasDirty
+	return hasDirty, len(clean)
 }

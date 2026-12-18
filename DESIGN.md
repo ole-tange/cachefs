@@ -24,7 +24,8 @@ cachefs [flags] BACKING CACHE MOUNTPOINT
 | Write-behind | Journal of operations, replayed after `-flush-delay`. Operations on related paths run in order, independent ones in parallel (`-flush-jobs`) |
 | Only user of backing (v1) | The cache is authoritative while mounted; no invalidation along the way. Outside changes are only detected on first access after a remount (see *Check after remount*) |
 | Fast listings and stat | `readdir` and `stat` are answered from `cache/data` + meta header; the kernel caches listings (`FOPEN_CACHE_DIR`), names and attributes (`-ttl`) |
-| May read a bit too much | Whole blocks are fetched, plus `-read-ahead` blocks on sequential reads. When a file is opened, the directories above it are listed in the background |
+| May read a bit too much | Whole blocks are fetched. Sequential reads get `-read-ahead` blocks in the background, streams a window that follows their tempo (see *Streaming and prefetch*). When a file is opened, the directories above it are listed in the background |
+| Films and copies over a slow link | Streams are detected by their access pattern only and prefetched in the background, a lead in time ahead of the reader; client reads go first. Prefetched data that is not read yet enters the LRU near its cold end |
 | Not root | Everything works without root; things that need root (chown, mknod) are stored in meta and shown correctly |
 | No xattrs on the cache file system | All internal information lives in `cache/meta` |
 | Generic backing | Backing is only used via ordinary POSIX calls |
@@ -111,11 +112,15 @@ that have no other names left are removed together with their meta file.
 
 1. Find the blocks in the requested range.
 2. Blocks in state `00` below `backingSize` are fetched from backing in one
-   contiguous call, extended by `-read-ahead` blocks on sequential reads. If
-   the backing file is shorter, the rest is filled with zeros.
+   contiguous call – only the blocks asked for; everything else is prefetched
+   in the background (see *Streaming and prefetch*). A block that a prefetch is
+   fetching already is waited for (one chunk at most). If the backing file is
+   shorter, the rest is filled with zeros.
 3. The data is written to the cache file, and the bitmap is set to `01` – only
    for blocks that are still `00` (a concurrent write wins).
-4. Read from the cache file. If blocks were evicted meanwhile, try again.
+4. Read from the cache file. If blocks of the range read were evicted
+   meanwhile, try again (evictions elsewhere in the file do not count).
+5. The read is passed to the stream detection, which plans the prefetch.
 
 The backing path is found by taking the file's current path and rolling
 pending renames in the journal backwards. So a file in a renamed directory can
@@ -136,6 +141,132 @@ there. So a listing (and check after remount) of `/`, `foo`, `foo/sub` and
 `foo/sub/sab` is started in the background, top down, without `open` waiting.
 Directories that are already listed and checked in this mount are skipped, and
 at most 4 such listings run at a time.
+
+## Streaming and prefetch
+
+A client read waits only for its own blocks. Everything fetched ahead of a
+reader is fetched by a pool of background workers, one chunk per backing read,
+so a player streaming a film over sshfs gets its data before it asks, and a
+copy keeps the link busy.
+
+### Detection
+
+Only the access pattern is used, never names or contents (cachefs may sit below
+encfs and see encrypted names). Each loaded file has a table of up to 4 streams
+(like ZFS' zfetch). A read that lands near the front of a stream continues it,
+also when the kernel sends its readahead out of order (up to 4 MiB behind the
+front) or skips pages it had (up to 2 MiB, or the window, beyond). Any other
+read starts a new stream, a *candidate*, which replaces the stream used least
+recently: a seek, or a second reader of the same file.
+
+A candidate enters *streaming mode* when 4 MiB that it read moved its front
+forward (bytes, not reads; gaps do not count, so random reads never make a
+stream). The threshold is 1 MiB (at least 2 blocks) when nothing else on the
+file competes, after a seek in a file that was streamed, and when the blocks
+just before the new position are cached. A candidate does not need to start at
+offset 0: a player that resumes a film reads the header, the index at the end,
+and then streams from the middle – the third candidate becomes a stream, with
+no history needed. A candidate that reads sequentially gets the ordinary
+`-read-ahead` (`read_ahead` blocks after its last read, in the background; one
+block on a link slower than 512 KiB/s). A stream without reads for 10 s is
+idle and gets nothing more; after 60 s it is forgotten.
+
+### Measurements
+
+* **Backing:** the bandwidth is the bytes fetched divided by the time at least
+  one fetch ran, over the last 10 s (or the last 4 fetches); the latency is
+  the smallest open or small read of the last 30 s. Both are shown in
+  `status`.
+* **Stream:** the rate is an average over 1 s intervals in which it read (a
+  pause does not count). A stream is *bulk* (a copy) when its reads waited for
+  backing more than half of the last 10 s, else *paced* (a player).
+
+### Window
+
+A stream in streaming mode gets a window: prefetch is kept up to that many
+bytes ahead of its position (cached blocks are skipped and do not count). The
+window starts at max(`read_ahead`, 2) blocks and doubles each time the reader
+has used half of it, and at once when a read had to wait for backing, up to
+the goal:
+
+* paced: rate × (`lead` + chunk time) + chunk × reads in flight – a lead in
+  time (30 s), not in bytes;
+* bulk: enough to keep the backing busy, max(2 × bandwidth × latency, 4
+  chunks), at most 32 MiB, so a copy of 50 GB does not fill the cache with
+  prefetch;
+* until the rate is known (3 s): the cap.
+
+The cap is `max_ahead`, and (1 − `cold_insert`) × capacity / 2 / active
+streams (see *Eviction*); it is halved for a stream whose prefetch was evicted
+unread. Prefetch follows the position: when the reader pauses, so does the
+prefetch. The window is refilled when it is down to 3/4, so backing sees
+chunks, not single blocks, and a read never goes beyond the window.
+
+### Scheduling
+
+* One queue for all streams, earliest deadline first: the time the reader
+  gets to the next chunk at its rate. Streams share the backing by need and
+  slow down alike when it is too slow.
+* A chunk is clamp(bandwidth × 2 s, block, 1 MiB); reads in flight per stream
+  and in all are 1 + ceil(bandwidth × latency / chunk − 1/4), 1 to 4, at most
+  `jobs`. On a slow link (500 KB/s or less, 300 ms) that is one read of one block at
+  a time: more reads do not add bandwidth there, but would delay the next
+  client read, and a seek waits for at most one block (hence the advice of a
+  small `-block-size` on such mounts).
+* Client reads go first: they never wait for a worker, and while one fetches,
+  workers hold back chunks whose deadline is more than 2 chunk times away.
+* Workers are started as needed, up to `jobs`, and exit after 5 s without
+  work. While the cache is over its capacity, prefetch waits for the evicter.
+* `rate` caps all prefetch (not client reads): each prefetch read reserves its
+  transfer time at the cap before it starts, and the window and chunks are
+  planned with the cap as the bandwidth.
+* A stream in streaming mode gives `FADV_SEQUENTIAL` on the backing fd once,
+  so NFS or sshfs below reads further ahead. A prefetch read that fails pauses
+  the stream's prefetch for 5 s; the client's own reads report the error.
+
+A seek (a new candidate) drops what was planned for the other streams of the
+file; reads in flight finish. After the last close, what is planned or running
+goes on for `close_grace` (default max(5 s, 20 × latency)), because players
+and file servers close and reopen. The stream table and the open backing fd
+(at most 16) are kept for 30 s, so a reopen continues where it was without a
+new open over a link where that can take a second.
+
+### Settings and messages
+
+`/.cachefs/prefetch` shows the settings as `key=value` lines and takes one or
+more such lines to change them while mounted. An unknown key or a bad value
+gives `EINVAL`, and nothing is changed. The flags give the start values; the
+values are not kept across mounts.
+
+| Key | Flag | Default | Meaning |
+|---|---|---|---|
+| `enabled` | | `1` | prefetch at all (also the read-ahead) |
+| `stream` | `-stream` | `1` | stream detection and windows; `0` leaves only the read-ahead |
+| `read_ahead` | `-read-ahead` | `2` | blocks after a sequential read; smallest window |
+| `lead` | `-stream-lead` | `30s` | lead in time of a paced stream |
+| `max_ahead` | `-stream-max-ahead` | `256M` | largest window of one stream |
+| `jobs` | `-prefetch-jobs` | `4` | prefetch reads at a time, all streams |
+| `cold_insert` | `-prefetch-cold-insert` | `0.9` | where prefetched data enters the LRU |
+| `rate` | `-prefetch-rate` | `0` | cap of all prefetch in bytes/s; 0 = none |
+| `close_grace` | `-prefetch-close-grace` | `auto` | prefetch after the last close; `auto` (0) = max(5 s, 20 × latency) |
+
+`status` shows `demand_fetch_bytes` and `prefetch_bytes` (what was fetched for
+clients and ahead of them), `prefetch_used_bytes` and `prefetch_wasted_bytes`
+(prefetched data later read, and evicted unread), `demand_stalls` and
+`demand_stall_s` (client reads that waited for backing),
+`backing_read_mbps`, `backing_read_latency_ms`, `streams_active`, and a line
+per stream in streaming mode (`mode` is `paced`, `bulk`, or `warming` while
+the rate is not known yet):
+
+```
+stream               "film.mkv" pos=1.2G rate=7.1MB/s lead=28s window=210.0M ahead=198.0M inflight=2 stalls=0 mode=paced
+```
+
+The log says when a stream enters streaming mode and when it goes idle (path,
+position, window, rate), when its prefetch was evicted unread, and warns when
+the streams have read faster than backing delivers for more than 10 s
+(`backing too slow: the streams read 9.0 MB/s, backing gives 6.0 MB/s`). At
+most one line per file per minute.
 
 ## Writing and write-behind
 
@@ -339,11 +470,32 @@ second as the cache last saw the file or directory, if the size is the same.
 ## Eviction
 
 The cache is kept below `-cache-size` (default: half the free space in CACHE
-at start plus what is already cached). It is checked every half second; if the
-limit is exceeded, data is removed until the cache is down to 90 %. LRU over
-extents (16 blocks). Clean blocks are removed with `FALLOC_FL_PUNCH_HOLE`, but
-only blocks that lie entirely below `backingSize` and can therefore be fetched
-again; dirty blocks are never touched.
+at start plus what is already cached). It is checked every half second, and at
+once when a fetch takes the cache over the limit; then data is removed until
+the cache is down to 95 % (1 − (1 − `cold_insert`)/2, kept within 90–99 %).
+LRU over extents (16 blocks). Clean blocks are removed with
+`FALLOC_FL_PUNCH_HOLE`, but only blocks that lie entirely below `backingSize`
+and can therefore be fetched again, and not while they are being fetched;
+dirty blocks are never touched.
+
+Data that a client reads or writes, and blocks fetched because a client asked
+for them, go to the front of the LRU. Data that cachefs fetched on its own (the
+prefetch of streams and the ordinary read-ahead) is *cold*: it enters at the
+insertion point, a marker node with 10 % (1 − `cold_insert`) of the hot
+extents behind it, right after the marker, so newer prefetch lies in front of
+older. When a client reads it, it goes to the front like any data read: a film
+that was watched stays in the cache like any file that was read. Prefetch that
+is never read (a seek away, a film given up) is evicted after the oldest 10 %
+of the hot data, before everything else that was read. The marker moves one
+extent at a time as the number of hot extents changes (like InnoDB's
+`LRU_old`), so this is O(1) amortized.
+
+A stream's unread window is not protected. Instead the window cap keeps the
+unread prefetch of all streams within half of the hot extents behind the
+marker, and one round of the evicter takes about half of them (the 95 %), so a
+stream reads its prefetch before it would be evicted. Prefetched blocks evicted
+unread are counted in `prefetch_wasted_bytes` and halve the window cap of their
+stream.
 
 ## The control directory `/.cachefs`
 
@@ -356,7 +508,8 @@ with `cat`:
 | `flush` | Starts writing everything journalled so far, in the background; returns at once |
 | `pause` | Pauses writing to backing (kept across unmount/mount) |
 | `resume` | Resumes |
-| `status` | Version, pause, flushing, pending operations and files, age, dirty/cached/fetched/uploaded bytes, evicted blocks, errors, operation in progress with duration and upload progress, done/running/compacted operations, skipped uploads, inode changes in backing, operations per second |
+| `status` | Version, pause, flushing, pending operations and files, age, dirty/cached/fetched/uploaded bytes, prefetch counters, backing bandwidth and latency, active streams (one line each), evicted blocks, errors, operation in progress with duration and upload progress, done/running/compacted operations, skipped uploads, inode changes in backing, operations per second |
+| `prefetch` | Prefetch settings, `key=value`; writable (see *Streaming and prefetch*) |
 | `version` | Version of the running cachefs |
 | `stacks` | Goroutine dump (for bug reports) |
 
@@ -365,7 +518,8 @@ tools still trust the size, so `status`, `version` and `stacks` show their real
 size; the action files show 0, so `stat` does not trigger them.
 
 Pause only applies to writing. Reading blocks that are not cached still fetches
-from backing.
+from backing, and prefetch goes on; `echo enabled=0 > /.cachefs/prefetch` turns
+prefetch off, `rate=` caps it.
 
 ## Logging and version
 
@@ -417,6 +571,20 @@ that a replaced backing file is detected at upload, and background listing of
 the directories above an opened file. `make test-long` runs the random tests
 with 40 seeds.
 
+The prefetch tests replace the reads and opens of backing with a throttled
+version (a latency per call and one token bucket shared by all calls, so
+reading in parallel does not cheat). Unit tests feed the stream detection
+synthetic patterns with a clock of their own (sequential, reordered, gaps, the
+`moov` pattern, seeks, random seeks, two interleaved streams, pauses, a jump
+into the middle, rates, bursts, bulk), and simulate the LRU with streams. FUSE
+tests check that a reader at a steady tempo never waits after a warm-up and
+the prefetch does not run away, that a copy gets at least 80 % of the backing
+bandwidth, a seek, scrubbing, several streams (no waits when backing suffices,
+fair slowdown when not), closing mid-stream (no goroutines left, quick
+unmount, reopen without a new backing open), a stream through a 32 MiB cache
+with nothing evicted unread, that abandoned read-ahead is evicted before a file
+read earlier, writes ahead of a stream, the rate cap and the control file.
+
 | Backing | Root | Non-root |
 |---|---|---|
 | ext4 | green (40 random seeds) | green |
@@ -450,3 +618,13 @@ with 40 seeds.
   It requires CAP_SYS_ADMIN and can only be used for reading fully cached
   files.
 * **FUSE writeback cache** is not enabled (go-fuse does not expose it).
+* **Prefetch heuristics** (thresholds, tolerances, idle times, 4 streams per
+  file) are internal constants, guesses until measured with real players.
+* **The LRU counts extents, not bytes.** Prefetched blocks in an extent that a
+  client has read from are hot with it, and `prefetch_used_bytes` counts them
+  as used.
+* **Prefetch that is never read, more than the cold segment** (unusual: the
+  window cap, cancel on seek and the waste measurement keep it small) keeps
+  pushing out the oldest hot data, though slower than plain LRU would.
+* **Data is in RAM twice** while streaming: in the frontend's page cache and in
+  the cache file's.

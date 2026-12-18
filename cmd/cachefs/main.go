@@ -14,8 +14,6 @@ import (
 	"log"
 	"os"
 	"os/signal"
-	"strconv"
-	"strings"
 	"syscall"
 	"time"
 
@@ -24,33 +22,20 @@ import (
 	"ole.tange.dk/software/cachefs/internal/cfs"
 )
 
-func parseSize(s string) (int64, error) {
-	s = strings.TrimSpace(strings.ToUpper(s))
-	mult := int64(1)
-	for _, u := range []struct {
-		suf string
-		m   int64
-	}{{"T", 1 << 40}, {"G", 1 << 30}, {"M", 1 << 20}, {"K", 1 << 10}} {
-		if strings.HasSuffix(s, u.suf) || strings.HasSuffix(s, u.suf+"B") || strings.HasSuffix(s, u.suf+"IB") {
-			s = strings.TrimSuffix(strings.TrimSuffix(strings.TrimSuffix(s, "B"), "I"), u.suf)
-			mult = u.m
-			break
-		}
-	}
-	v, err := strconv.ParseFloat(s, 64)
-	if err != nil {
-		return 0, err
-	}
-	return int64(v * float64(mult)), nil
-}
-
 func main() {
 	log.SetFlags(0)
 	log.SetOutput(cfs.NewLogger(os.Stderr).Writer())
 	var (
 		blockSize  = flag.String("block-size", "1M", "cache block size")
 		cacheSize  = flag.String("cache-size", "0", "max cached data (0 = 50% of free space in CACHE)")
-		readAhead  = flag.Int("read-ahead", 2, "extra blocks fetched after a missing block on sequential reads")
+		readAhead  = flag.Int("read-ahead", 2, "blocks fetched in the background after a sequential read")
+		stream     = flag.Bool("stream", true, "detect streaming readers and prefetch ahead of them")
+		lead       = flag.Duration("stream-lead", 30*time.Second, "wanted lead in time for a stream with a tempo of its own")
+		maxAhead   = flag.String("stream-max-ahead", "256M", "largest prefetch window of one stream")
+		pfJobs     = flag.Int("prefetch-jobs", 4, "prefetch reads from BACKING at a time")
+		closeGrace = flag.Duration("prefetch-close-grace", 0, "how long prefetch goes on after the last close (0 = max(5s, 20 × backing latency))")
+		coldInsert = flag.Float64("prefetch-cold-insert", 0.9, "where prefetched data enters the LRU, 0 (front) to 1 (back)")
+		pfRate     = flag.String("prefetch-rate", "0", "cap of the bandwidth of all prefetch, bytes per second (0 = no cap)")
 		flushDelay = flag.Duration("flush-delay", 5*time.Second, "how long changes wait before they are written to BACKING")
 		flushJobs  = flag.Int("flush-jobs", 8, "independent operations written to BACKING at the same time")
 		ttl        = flag.Duration("ttl", time.Hour, "kernel cache time for names and attributes")
@@ -77,27 +62,52 @@ func main() {
 		flag.Usage()
 		os.Exit(2)
 	}
-	bs, err := parseSize(*blockSize)
+	bs, err := cfs.ParseSize(*blockSize)
 	if err != nil || bs < 4096 || bs%4096 != 0 {
 		log.Fatalf("bad -block-size %q", *blockSize)
 	}
-	cs, err := parseSize(*cacheSize)
+	cs, err := cfs.ParseSize(*cacheSize)
 	if err != nil {
 		log.Fatalf("bad -cache-size %q", *cacheSize)
 	}
+	ma, err := cfs.ParseSize(*maxAhead)
+	if err != nil || ma <= 0 {
+		log.Fatalf("bad -stream-max-ahead %q", *maxAhead)
+	}
+	if *pfJobs < 1 || *pfJobs > 64 {
+		log.Fatalf("bad -prefetch-jobs %d (1..64)", *pfJobs)
+	}
+	if !(*coldInsert >= 0 && *coldInsert <= 1) {
+		log.Fatalf("bad -prefetch-cold-insert %v (0..1)", *coldInsert)
+	}
+	rate, err := cfs.ParseSize(*pfRate)
+	if err != nil {
+		log.Fatalf("bad -prefetch-rate %q", *pfRate)
+	}
+	ci := *coldInsert
+	if ci == 0 {
+		ci = -1 // Config: 0 is the default, negative is 0
+	}
 
 	c, err := cfs.New(cfs.Config{
-		Backing:      flag.Arg(0),
-		CacheDir:     flag.Arg(1),
-		BlockSize:    bs,
-		CacheSize:    cs,
-		ReadAhead:    *readAhead,
-		FlushDelay:   *flushDelay,
-		FlushJobs:    *flushJobs,
-		SlowFlush:    *slowFlush,
-		CtlName:      *ctlName,
-		Offline:      *offline,
-		NoCopyXattrs: !*copyXattr,
+		Backing:        flag.Arg(0),
+		CacheDir:       flag.Arg(1),
+		BlockSize:      bs,
+		CacheSize:      cs,
+		ReadAhead:      *readAhead,
+		NoStream:       !*stream,
+		StreamLead:     *lead,
+		StreamMaxAhead: ma,
+		PrefetchJobs:   *pfJobs,
+		CloseGrace:     *closeGrace,
+		ColdInsert:     ci,
+		PrefetchRate:   rate,
+		FlushDelay:     *flushDelay,
+		FlushJobs:      *flushJobs,
+		SlowFlush:      *slowFlush,
+		CtlName:        *ctlName,
+		Offline:        *offline,
+		NoCopyXattrs:   !*copyXattr,
 	})
 	if err != nil {
 		log.Fatal(err)
