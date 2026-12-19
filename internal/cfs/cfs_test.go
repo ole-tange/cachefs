@@ -638,6 +638,36 @@ func (e *env) ctl(name string) string {
 	return string(b)
 }
 
+// TestCtlActionSize: stat of an action file shows a size that holds its
+// answer, since some kernels and tools read at most st_size bytes (cat
+// .cachefs/sync printed nothing), and stat does not trigger it.
+func TestCtlActionSize(t *testing.T) {
+	e := newEnv(t, Config{FlushDelay: time.Hour})
+	e.mount()
+	must(t, os.WriteFile(e.m("a"), []byte("a"), 0644))
+	for _, name := range []string{"pause", "resume", "flush", "sync"} {
+		fi, err := os.Stat(e.m(".cachefs/" + name))
+		must(t, err)
+		if fi.Size() != ctlActionSize {
+			t.Fatalf("%s: size %d, want %d", name, fi.Size(), ctlActionSize)
+		}
+	}
+	if _, err := os.Stat(e.b("a")); err == nil {
+		t.Fatal("stat of sync or flush wrote to backing")
+	}
+	f, err := os.Open(e.m(".cachefs/sync"))
+	must(t, err)
+	defer f.Close()
+	buf := make([]byte, ctlActionSize)
+	n, _ := io.ReadFull(f, buf)
+	if !strings.HasPrefix(string(buf[:n]), "ok ") {
+		t.Fatalf("sync: %q", buf[:n])
+	}
+	if _, err := os.Stat(e.b("a")); err != nil {
+		t.Fatalf("sync did not write to backing: %v", err)
+	}
+}
+
 func TestPauseFlushResume(t *testing.T) {
 	e := newEnv(t, Config{FlushDelay: 50 * time.Millisecond})
 	e.mount()
