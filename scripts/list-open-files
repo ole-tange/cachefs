@@ -10,14 +10,18 @@ list-open-files - list what keeps a file system busy, so umount fails
 
 =head1 SYNOPSIS
 
-B<list-open-files> I<path>
+B<list-open-files> [I<path>]
 
-B<sudo list-open-files> I<path>
+B<sudo list-open-files> [I<path>]
 
 =head1 DESCRIPTION
 
 B<list-open-files> lists everything that keeps the file system that
-I<path> resides on busy: why B<umount> says "device is busy". It
+I<path> resides on busy: why B<umount> says "device is busy". Without
+I<path> it is the file system that B<list-open-files> itself is on, so
+B<MOUNTPOINT/.cachefs/list-open-files> (or a copy of it moved to another
+file system) lists what keeps that one busy. Read from stdin (B<perl <
+list-open-files>) it uses the mount point cachefs put in it. It
 covers every mount of that file system (bind mounts too) and finds:
 
   mount   a file system mounted inside it (unmount that first)
@@ -74,10 +78,19 @@ use Cwd ();
 # cachefs puts the mount point here in the copy in .cachefs.
 my $default = '@MOUNT@';
 my $path = shift @ARGV;
-$path = $default if !defined $path && $default ne '@' . 'MOUNT@';
+if (!defined $path) {
+	if ($0 ne '-' && $0 ne '-e' && -e $0) {
+		# The file system this program is on.
+		$path = $0;
+	} elsif ($default ne '@' . 'MOUNT@') {
+		# Read from stdin: sudo perl < MOUNTPOINT/.cachefs/list-open-files
+		$path = $default;
+	}
+}
 if (!defined $path || $path eq '-h' || $path eq '--help' || @ARGV) {
-	print STDERR "Usage: list-open-files PATH\n",
-	    "Lists what keeps the file system that PATH resides on busy.\n";
+	print STDERR "Usage: list-open-files [PATH]\n",
+	    "Lists what keeps the file system that PATH resides on busy\n",
+	    "(default: the file system this program is on).\n";
 	exit 2;
 }
 

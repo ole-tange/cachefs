@@ -70,7 +70,7 @@ func TestCtlListOpenFiles(t *testing.T) {
 }
 
 // A mount point with quotes and backslashes is put in the program as a
-// valid Perl string, and is its default path.
+// valid Perl string, and is its default path when it is read from stdin.
 func TestListOpenFilesQuoting(t *testing.T) {
 	if _, err := exec.LookPath("perl"); err != nil {
 		t.Skip("no perl")
@@ -83,7 +83,13 @@ func TestListOpenFilesQuoting(t *testing.T) {
 	sl.Dir = mnt
 	must(t, sl.Start())
 	defer func() { sl.Process.Kill(); sl.Wait() }()
-	out, err := exec.Command("perl", p).CombinedOutput()
+	// Read from stdin, as with sudo perl < .cachefs/list-open-files.
+	f, err := os.Open(p)
+	must(t, err)
+	defer f.Close()
+	c := exec.Command("perl")
+	c.Stdin = f
+	out, err := c.CombinedOutput()
 	want := fmt.Sprintf("\ncwd\t%d\t", sl.Process.Pid)
 	if !strings.Contains(string(out), want) {
 		t.Errorf("err %v, output:\n%s", err, out)
