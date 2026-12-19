@@ -612,6 +612,13 @@ number at the check, which the flusher's inode check then uses. (An earlier
 version tried to detect the renumbering with a `backing-probe` file, but sshfs
 gave it the same number again. The file is now deleted at start.)
 
+sshfs also numbers an inode anew within one mount once the kernel has
+forgotten it (many entries, or a renamed directory). The flusher therefore
+checks the inode only when it uploads to a file, and a new number counts as
+"replaced behind our back" (`backing_ino_changes`) only when the size, mtime
+or ctime also differ from the snapshot. A new number with the same size and
+times is logged once as renumbering.
+
 Backings with 1-second timestamps (sshfs) cannot see a change made in the same
 second as the cache last saw the file or directory, if the size is the same.
 

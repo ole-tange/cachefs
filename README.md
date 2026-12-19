@@ -147,6 +147,8 @@ the tools are missing) and can also be run on its own:
 sudo make test-stress                              # only the stress test
 test/stress-race.sh                                # about 15 seconds
 FLUSH_JOBS=32 BLOCK_SIZE=4K PLAIN_RENAME=1 RESTART_EVERY=3 test/stress-race.sh
+FLAT=1000 test/stress-race.sh                      # files and dirs shuffled by mv
+FLAT=100 BACKING=/mnt/sshfs test/stress-race.sh    # backing on another file system
 ```
 
 The script builds cachefs, mounts with `-debug-slow-flush` and runs many `mv`
@@ -156,6 +158,9 @@ copies at a time. After `.cachefs/sync` the mount and BACKING must be the same
 a new mount, and no appended lines may be missing. The settings (`ROUNDS`,
 `COPIES`, `FLUSH_JOBS`, ...) are at the top of the script. On differences they
 are shown, the exit status is 1, and the work directory with the log is kept.
+`FLAT=N` instead puts N files and N directories in one directory and shuffles
+them with `ls | shuf | parallel -n2 mv` (files into directories, directories
+into directories, files over files). `BACKING=dir` puts BACKING under `dir`.
 
 ## License
 
