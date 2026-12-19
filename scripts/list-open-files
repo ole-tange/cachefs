@@ -1,0 +1,339 @@
+#!/usr/bin/perl
+
+# SPDX-FileCopyrightText: 2026 Ole Tange
+#
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+=head1 NAME
+
+list-open-files - list what keeps a file system busy, so umount fails
+
+=head1 SYNOPSIS
+
+B<list-open-files> I<path>
+
+B<sudo list-open-files> I<path>
+
+=head1 DESCRIPTION
+
+B<list-open-files> lists everything that keeps the file system that
+I<path> resides on busy: why B<umount> says "device is busy". It
+covers every mount of that file system (bind mounts too) and finds:
+
+  mount   a file system mounted inside it (unmount that first)
+  swap    a swap file on it (swapoff)
+  loop    a loop device backed by a file on it (losetup -d)
+  nfs     a directory on it exported by the NFS server (exportfs -u)
+  socket  a Unix socket bound on it, and the processes that have it open
+  cwd     a process with its working directory on it (also deleted ones)
+  root    a process chrooted into it
+  exe     a running program on it
+  mmap    a file on it mapped into the memory of a process
+  read    a file or directory open for reading
+  write   a file open for writing
+  rw      a file open for reading and writing
+
+One line for each, with the process id (0 for the kernel), the path
+relative to the root of the file system, and "(deleted)" if the file is
+deleted:
+
+  # Use   PID     file path       (deleted)
+  mount   0       sub/dir/mnt
+  swap    0       sub/myswap
+  loop    0       sub/disk.img
+  write   1234    my/tmp.12       (deleted)
+  read    1234    my/tmp.12       (deleted)
+
+Only B</proc>, B</sys> and the NFS export table are read; nothing on the
+file system is touched except finding the mount of I<path>.
+
+Without root only the processes of the calling user can be checked;
+how many others could not is said on stderr. Run it with B<sudo>.
+
+Root cannot open files in a FUSE mount that is not mounted with
+B<allow_other>. For the copy in a B<cachefs> mount use then:
+
+  sudo perl < MOUNTPOINT/.cachefs/list-open-files
+
+If nothing is found, the file system may still be busy because of a
+process in another mount namespace (a container, systemd
+PrivateTmp), or because the device has I/O errors (see B<dmesg>).
+B<umount -l> detaches it now and finishes when it is no longer used.
+
+=head1 EXIT STATUS
+
+0 if nothing was found, 1 if something keeps the file system busy,
+2 on error.
+
+=cut
+
+use strict;
+use warnings;
+use Cwd ();
+
+# cachefs puts the mount point here in the copy in .cachefs.
+my $default = '@MOUNT@';
+my $path = shift @ARGV;
+$path = $default if !defined $path && $default ne '@' . 'MOUNT@';
+if (!defined $path || $path eq '-h' || $path eq '--help' || @ARGV) {
+	print STDERR "Usage: list-open-files PATH\n",
+	    "Lists what keeps the file system that PATH resides on busy.\n";
+	exit 2;
+}
+
+sub unescape {
+	my $s = shift;
+	$s =~ s/\\([0-7]{3})/chr(oct($1))/ge;
+	return $s;
+}
+
+# All mounts in this mount namespace.
+my @mounts;
+{
+	open(my $mi, '<', '/proc/self/mountinfo') or die "/proc/self/mountinfo: $!\n";
+	while (<$mi>) {
+		my @f = split ' ';
+		my ($id, $dev, $root, $mp) = @f[0, 2, 3, 4];
+		my $i = 6;
+		$i++ while $i < @f && $f[$i] ne '-';
+		push @mounts, { id => $id, dev => $dev, root => unescape($root),
+				mp => unescape($mp), type => $f[$i + 1] // '?',
+				src => unescape($f[$i + 2] // '?') };
+	}
+}
+
+# Is $p equal to or below the directory $d?
+sub below {
+	my ($p, $d) = @_;
+	# Not a path: memfd:x, anon_inode:x, /memfd:x (deleted) of an exe.
+	return 0 unless $p =~ m{^/} && $p !~ m{^/memfd:};
+	return $p eq $d || $d eq '/' || index($p, "$d/") == 0;
+}
+
+# The mount that path $p is on: the one with the longest mount point
+# above it. Later mounts on the same point hide earlier ones.
+sub mount_of {
+	my $p = shift;
+	my $best;
+	for my $m (@mounts) {
+		$best = $m if below($p, $m->{mp}) && (!$best || length($m->{mp}) >= length($best->{mp}));
+	}
+	return $best;
+}
+
+# Absolute path without symlinks. abs_path stats each component; if
+# that fails (root in a FUSE mount without allow_other), fall back to
+# making it absolute by text.
+my $abs = Cwd::abs_path($path);
+if (!defined $abs) {
+	$abs = $path =~ m{^/} ? $path : Cwd::getcwd() . "/$path";
+	my @c;
+	for (split m{/+}, $abs) {
+		next if $_ eq '' || $_ eq '.';
+		if ($_ eq '..') { pop @c } else { push @c, $_ }
+	}
+	$abs = '/' . join('/', @c);
+}
+my $target = mount_of($abs) or die "$path: no mount found\n";
+my $dev = $target->{dev};
+# Every mount of the same file system.
+my %ours = map { $_->{id} => $_ } grep { $_->{dev} eq $dev } @mounts;
+my @ours = values %ours;
+
+# The path relative to the root of the file system, if it is on one of
+# our mounts (not on a mount inside it); else undef.
+sub rel {
+	my $p = shift;
+	my $m = mount_of($p);
+	return undef unless $m && $ours{$m->{id}};
+	return rel_in($m, $p);
+}
+
+sub rel_in {
+	my ($m, $p) = @_;
+	my $r = $m->{mp} eq '/' ? $p : substr($p, length $m->{mp});
+	$r = $m->{root} eq '/' ? $r : $m->{root} . $r;
+	$r =~ s{^/+}{};
+	return $r eq '' ? '.' : $r;
+}
+
+my @out;	# [use, pid, path, deleted]
+my %out;
+sub found {
+	my ($use, $pid, $p, $del) = @_;
+	my $l = [$use, $pid, $p, $del ? '(deleted)' : ''];
+	# Two fds of the same file with the same use give one line.
+	push @out, $l unless $out{join "\0", @$l}++;
+}
+
+sub strip_deleted {
+	my $p = shift;
+	my $d = $p =~ s/ \(deleted\)$//;
+	return ($p, $d);
+}
+
+# Mounts inside ours. The mount point is shown relative to our file
+# system.
+for my $m (@mounts) {
+	next if $ours{$m->{id}} || $m->{mp} eq '/';
+	for my $o (@ours) {
+		if ($m->{mp} ne $o->{mp} && below($m->{mp}, $o->{mp})) {
+			my $r = rel($m->{mp}) // rel_in($o, $m->{mp});
+			found('mount', 0, $r);
+			last;
+		}
+	}
+}
+
+# Swap files.
+if (open(my $sw, '<', '/proc/swaps')) {
+	<$sw>;
+	while (<$sw>) {
+		my ($f) = /^(.*?)\s+(?:file|partition)\s/ or next;
+		my ($p, $d) = strip_deleted(unescape($f));
+		my $r = rel($p);
+		found('swap', 0, $r, $d) if defined $r;
+	}
+}
+
+# Loop devices.
+for my $bf (glob '/sys/block/loop*/loop/backing_file') {
+	open(my $f, '<', $bf) or next;
+	my $l = <$f> // next;
+	chomp $l;
+	my ($p, $d) = strip_deleted($l);
+	my $r = rel($p);
+	found('loop', 0, $r, $d) if defined $r;
+}
+
+# NFS exports.
+{
+	my %seen;
+	for my $t ('/var/lib/nfs/etab', '/proc/fs/nfsd/exports', '/proc/fs/nfs/exports') {
+		open(my $f, '<', $t) or next;
+		while (<$f>) {
+			next if /^#/;
+			my ($p) = split /\s+/ or next;
+			$p = unescape($p);
+			my $r = rel($p);
+			found('nfs', 0, $r) if defined $r && !$seen{$r}++;
+		}
+	}
+}
+
+# Unix sockets bound on our file system: socket inode -> path.
+my %sock;
+if (open(my $u, '<', '/proc/net/unix')) {
+	<$u>;
+	while (<$u>) {
+		my @f = split ' ', $_, 8;
+		next unless @f == 8;
+		chomp(my $p = $f[7]);
+		next unless $p =~ m{^/};
+		my $r = rel($p);
+		$sock{$f[6]} = $r if defined $r;
+	}
+}
+
+# Our devices as maps shows them: hex major:minor.
+my %mapdev;
+{
+	my ($ma, $mi) = split /:/, $dev;
+	$mapdev{sprintf('%02x:%02x', $ma, $mi)} = 1;
+}
+
+# Leave out this program and the sudo that started it.
+my %self = ($$ => 1);
+{
+	my $pp = getppid();
+	if (open(my $c, '<', "/proc/$pp/comm")) {
+		my $n = <$c> // '';
+		chomp $n;
+		$self{$pp} = 1 if $n eq 'sudo';
+	}
+}
+
+my $denied = 0;
+opendir(my $pd, '/proc') or die "/proc: $!\n";
+for my $pid (sort { $a <=> $b } grep { /^\d+$/ } readdir $pd) {
+	next if $self{$pid};
+	my $d = "/proc/$pid";
+	my $deny = 0;
+	my $n = @out;
+	my %exe;
+	for my $l (qw(cwd root exe)) {
+		my $t = readlink "$d/$l";
+		if (!defined $t) {
+			$deny = 1 if $!{EACCES};
+			next;
+		}
+		my ($p, $del) = strip_deleted($t);
+		next if $l eq 'root' && $p eq '/';
+		my $r = rel($p);
+		next unless defined $r;
+		found($l, $pid, $r, $del);
+		$exe{$p} = 1 if $l eq 'exe';
+	}
+	if (opendir(my $fdd, "$d/fd")) {
+		for my $fd (sort { $a <=> $b } grep { /^\d+$/ } readdir $fdd) {
+			my $t = readlink "$d/fd/$fd";
+			next unless defined $t;
+			if ($t =~ /^socket:\[(\d+)\]$/) {
+				found('socket', $pid, $sock{$1}) if defined $sock{$1};
+				next;
+			}
+			my ($mnt, $flags);
+			if (open(my $fi, '<', "$d/fdinfo/$fd")) {
+				while (<$fi>) {
+					$flags = oct($1) if /^flags:\s+(\d+)/;
+					$mnt = $1 if /^mnt_id:\s+(\d+)/;
+				}
+			}
+			my ($p, $del) = strip_deleted($t);
+			my $r;
+			if (defined $mnt) {
+				# Exact: the mount the file was opened on.
+				next unless $ours{$mnt};
+				$r = $p =~ m{^/} ? rel_in($ours{$mnt}, $p) : $p;
+			} else {
+				# Old kernel without mnt_id.
+				$r = rel($p);
+				next unless defined $r;
+			}
+			my $acc = ($flags // 0) & 3;
+			found($acc == 1 ? 'write' : $acc == 2 ? 'rw' : 'read', $pid, $r, $del);
+		}
+	} elsif ($!{EACCES}) {
+		$deny = 1;
+	}
+	if (open(my $m, '<', "$d/maps")) {
+		my %seen;
+		while (<$m>) {
+			# addr perms offset dev inode path
+			my ($mdev, $ino, $p) = m{^\S+\s+\S+\s+\S+\s+(\S+)\s+(\d+)\s+(/.*)$} or next;
+			next unless $mapdev{$mdev} && $ino;
+			my ($q, $del) = strip_deleted($p);
+			next if $exe{$q} || $seen{$q}++;
+			my $r = rel($q) // next;
+			found('mmap', $pid, $r, $del);
+		}
+	}
+	$denied++ if $deny && @out == $n;
+}
+
+print "# Mount point: $target->{mp} ($target->{src}, $target->{type})\n";
+print join("\t", '# Use', 'PID', 'file path', '(deleted)'), "\n";
+for (@out) {
+	my @f = @$_;
+	pop @f if $f[3] eq '';
+	print join("\t", @f), "\n";
+}
+if ($denied) {
+	print STDERR "list-open-files: $denied processes could not be checked: run as root (sudo)\n";
+}
+if (!@out) {
+	print STDERR "list-open-files: nothing found. Other causes: a process in another ",
+	    "mount namespace (container, PrivateTmp), or I/O errors on the device (dmesg). ",
+	    "umount -l detaches it now and finishes when it is no longer used.\n";
+}
+exit(@out ? 1 : 0);

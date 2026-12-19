@@ -15,17 +15,18 @@ import (
 	"time"
 )
 
-// The control file busy is an executable Perl program that lists a
-// process with its working directory in the mount, and says nothing
-// is found once it is gone.
-func TestCtlBusy(t *testing.T) {
+// The control file list-open-files is an executable Perl program that
+// lists a process with its working directory in the mount, and finds
+// nothing once it is gone.
+func TestCtlListOpenFiles(t *testing.T) {
 	if _, err := exec.LookPath("perl"); err != nil {
 		t.Skip("no perl")
 	}
 	e := newEnv(t, Config{})
+	e.cfg.MountPoint = e.mnt
 	e.mount()
 	must(t, os.Mkdir(e.m("d"), 0o755))
-	script := e.m(".cachefs/busy")
+	script := e.m(".cachefs/list-open-files")
 	st, err := os.Stat(script)
 	must(t, err)
 	if st.Mode().Perm() != 0o555 {
@@ -47,31 +48,36 @@ func TestCtlBusy(t *testing.T) {
 	must(t, sl.Start())
 	defer func() { sl.Process.Kill(); sl.Wait() }()
 	out, code := run()
-	want := fmt.Sprintf("pid %d (sleep 60) user ", sl.Process.Pid)
-	if code != 1 || !strings.Contains(out, want) || !strings.Contains(out, "cwd "+e.m("d")+"\n") {
+	want := fmt.Sprintf("\ncwd\t%d\td\n", sl.Process.Pid)
+	if code != 1 || !strings.Contains(out, want) || !strings.Contains(out, "# Mount point: "+e.mnt+" ") {
 		t.Errorf("exit %d, output:\n%s", code, out)
 	}
 
 	sl.Process.Kill()
 	sl.Wait()
 	time.Sleep(50 * time.Millisecond)
-	if out, code := run(); code != 0 || !strings.Contains(out, "nothing found that keeps "+e.mnt+" busy") {
+	if out, code := run(); code != 0 || !strings.Contains(out, "nothing found") {
 		t.Errorf("after kill: exit %d, output:\n%s", code, out)
 	}
 }
 
-// A mount point with quotes and backslashes is put in the script as a
-// valid Perl string.
-func TestBusyScriptQuoting(t *testing.T) {
+// A mount point with quotes and backslashes is put in the program as a
+// valid Perl string, and is its default path.
+func TestListOpenFilesQuoting(t *testing.T) {
 	if _, err := exec.LookPath("perl"); err != nil {
 		t.Skip("no perl")
 	}
 	mnt := filepath.Join(t.TempDir(), `it's a \ dir`)
 	must(t, os.Mkdir(mnt, 0o755))
-	p := filepath.Join(t.TempDir(), "busy")
-	must(t, os.WriteFile(p, []byte(busyScriptFor(mnt)), 0o755))
+	p := filepath.Join(t.TempDir(), "list-open-files")
+	must(t, os.WriteFile(p, []byte(ListOpenFilesFor(mnt)), 0o755))
+	sl := exec.Command("sleep", "60")
+	sl.Dir = mnt
+	must(t, sl.Start())
+	defer func() { sl.Process.Kill(); sl.Wait() }()
 	out, err := exec.Command("perl", p).CombinedOutput()
-	if err != nil || !strings.Contains(string(out), "nothing found that keeps "+mnt+" busy") {
+	want := fmt.Sprintf("\ncwd\t%d\t", sl.Process.Pid)
+	if !strings.Contains(string(out), want) {
 		t.Errorf("err %v, output:\n%s", err, out)
 	}
 }

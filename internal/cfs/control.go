@@ -33,8 +33,10 @@ import (
 //	prefetch
 //	        prefetch settings as key=value lines; writing key=value
 //	        lines changes them (EINVAL and no change on a bad line)
-//	busy    a Perl program that lists the processes that keep the
-//	        mount busy; run it with sudo to see those of all users
+//	list-open-files
+//	        a Perl program that lists what keeps the mount busy (see
+//	        scripts/list-open-files); run it with sudo to see the
+//	        processes of all users
 const ctlIno = 1<<63 - 2
 
 type ctlDir struct {
@@ -60,7 +62,7 @@ func (cfs *FS) ctlInode(ctx context.Context, parent *Node, out *fuse.EntryOut) *
 	return parent.NewInode(ctx, &ctlDir{cfs: cfs}, fs.StableAttr{Mode: syscall.S_IFDIR, Ino: ctlIno})
 }
 
-var ctlFiles = []string{"sync", "flush", "pause", "resume", "status", "version", "stacks", "prefetch", "busy"}
+var ctlFiles = []string{"sync", "flush", "pause", "resume", "status", "version", "stacks", "prefetch", "list-open-files"}
 
 // ctlWritable reports whether a control file can be written.
 func ctlWritable(name string) bool { return name == "prefetch" }
@@ -68,7 +70,7 @@ func ctlWritable(name string) bool { return name == "prefetch" }
 // ctlAttr fills in the attributes of a control file.
 func (cfs *FS) ctlAttr(name string, a *fuse.Attr) {
 	a.Mode = syscall.S_IFREG | 0444
-	if name == "busy" {
+	if name == "list-open-files" {
 		a.Mode = syscall.S_IFREG | 0555
 	}
 	if ctlWritable(name) {
@@ -133,8 +135,8 @@ func (cfs *FS) ctlSize(name string) uint64 {
 		return uint64(len(cfs.stackSnapshot(true)))
 	case "prefetch":
 		return uint64(len(cfs.PrefetchSettings()))
-	case "busy":
-		return uint64(len(busyScriptFor(cfs.cfg.MountPoint)))
+	case "list-open-files":
+		return uint64(len(ListOpenFilesFor(cfs.cfg.MountPoint)))
 	}
 	return 0
 }
@@ -182,8 +184,8 @@ func (f *ctlFile) Open(ctx context.Context, flags uint32) (fs.FileHandle, uint32
 		content = VersionString() + "\n"
 	case "stacks":
 		content = f.cfs.stackSnapshot(false)
-	case "busy":
-		content = busyScriptFor(f.cfs.cfg.MountPoint)
+	case "list-open-files":
+		content = ListOpenFilesFor(f.cfs.cfg.MountPoint)
 	case "prefetch":
 		h := &ctlHandle{data: []byte(f.cfs.PrefetchSettings())}
 		h.write = func(b []byte) syscall.Errno {

@@ -63,9 +63,10 @@ reuse-lint:
 install: build
 	install -D -m 0755 cachefs $(DESTDIR)$(BINDIR)/cachefs
 	install -D -m 0755 scripts/cachefs-ino $(DESTDIR)$(BINDIR)/cachefs-ino
+	install -D -m 0755 scripts/list-open-files $(DESTDIR)$(BINDIR)/list-open-files
 
 uninstall:
-	rm -f $(DESTDIR)$(BINDIR)/cachefs $(DESTDIR)$(BINDIR)/cachefs-ino
+	rm -f $(DESTDIR)$(BINDIR)/cachefs $(DESTDIR)$(BINDIR)/cachefs-ino $(DESTDIR)$(BINDIR)/list-open-files
 
 clean:
 	rm -f cachefs
