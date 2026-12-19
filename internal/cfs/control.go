@@ -115,11 +115,21 @@ func (f *ctlFile) Getattr(ctx context.Context, fh fs.FileHandle, out *fuse.AttrO
 	return 0
 }
 
+// ctlActionSize is the size shown for the action files (sync, flush,
+// pause, resume). Their answer is made at open, so stat cannot know its
+// length, and stat must not trigger them. Some kernels and tools trust
+// st_size even with direct I/O and read nothing from a file of size 0,
+// so they show this upper bound; a shorter answer ends with a short
+// read, and a longer one is cut to it.
+const ctlActionSize = 4096
+
 // ctlSize is the size shown for a control file. Reads are direct I/O,
-// but some kernels and tools trust the size, so status reports its
-// real length. The action files show 0: stat must not trigger them.
+// but some kernels and tools trust the size, so the others report their
+// real length.
 func (cfs *FS) ctlSize(name string) uint64 {
 	switch name {
+	case "sync", "flush", "pause", "resume":
+		return ctlActionSize
 	case "status":
 		return uint64(len(cfs.Status()))
 	case "version":
@@ -185,6 +195,9 @@ func (f *ctlFile) Open(ctx context.Context, flags uint32) (fs.FileHandle, uint32
 			return 0
 		}
 		return h, fuse.FOPEN_DIRECT_IO, 0
+	}
+	if len(content) > ctlActionSize {
+		content = content[:ctlActionSize-1] + "\n"
 	}
 	return &ctlHandle{data: []byte(content)}, fuse.FOPEN_DIRECT_IO, 0
 }
