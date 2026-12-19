@@ -130,13 +130,23 @@ func (f *ctlFile) Getattr(ctx context.Context, fh fs.FileHandle, out *fuse.AttrO
 // read, and a longer one is cut to it.
 const ctlActionSize = 4096
 
+// ctlIsAction reports whether name is an action file.
+func ctlIsAction(name string) bool {
+	switch name {
+	case "sync", "flush", "pause", "resume":
+		return true
+	}
+	return false
+}
+
 // ctlSize is the size shown for a control file. Reads are direct I/O,
 // but some kernels and tools trust the size, so the others report their
 // real length.
 func (cfs *FS) ctlSize(name string) uint64 {
-	switch name {
-	case "sync", "flush", "pause", "resume":
+	if ctlIsAction(name) {
 		return ctlActionSize
+	}
+	switch name {
 	case "status":
 		return uint64(len(cfs.Status()))
 	case "version":
@@ -207,7 +217,9 @@ func (f *ctlFile) Open(ctx context.Context, flags uint32) (fs.FileHandle, uint32
 		}
 		return h, fuse.FOPEN_DIRECT_IO, 0
 	}
-	if len(content) > ctlActionSize {
+	// Only the action files show ctlActionSize; the others show their
+	// real length and must not be cut.
+	if ctlIsAction(f.name) && len(content) > ctlActionSize {
 		content = content[:ctlActionSize-1] + "\n"
 	}
 	return &ctlHandle{data: []byte(content)}, fuse.FOPEN_DIRECT_IO, 0

@@ -32,6 +32,14 @@ func TestCtlListOpenFiles(t *testing.T) {
 	if st.Mode().Perm() != 0o555 {
 		t.Errorf("mode %v", st.Mode())
 	}
+	// Whole, though longer than the size of the action files.
+	want := ListOpenFilesFor(e.mnt)
+	if st.Size() != int64(len(want)) || len(want) <= ctlActionSize {
+		t.Errorf("size %d, want %d (> %d)", st.Size(), len(want), ctlActionSize)
+	}
+	if b, err := os.ReadFile(script); err != nil || string(b) != want {
+		t.Errorf("content: %d bytes, err %v; want %d bytes", len(b), err, len(want))
+	}
 	run := func() (string, int) {
 		out, err := exec.Command("perl", script).CombinedOutput()
 		var ee *exec.ExitError
@@ -48,7 +56,7 @@ func TestCtlListOpenFiles(t *testing.T) {
 	must(t, sl.Start())
 	defer func() { sl.Process.Kill(); sl.Wait() }()
 	out, code := run()
-	want := fmt.Sprintf("\ncwd\t%d\td\n", sl.Process.Pid)
+	want = fmt.Sprintf("\ncwd\t%d\td\n", sl.Process.Pid)
 	if code != 1 || !strings.Contains(out, want) || !strings.Contains(out, "# Mount point: "+e.mnt+" ") {
 		t.Errorf("exit %d, output:\n%s", code, out)
 	}
