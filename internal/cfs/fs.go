@@ -70,6 +70,9 @@ type Config struct {
 	ExtentBlocks int64
 	// CtlName is the name of the hidden control directory in the root.
 	CtlName string
+	// MountPoint is the absolute mount point, put in the control file
+	// "busy"; empty: the script finds it from its own path.
+	MountPoint string
 	// Offline: do not compare cached files with the backing directory
 	// at the first open after a mount.
 	Offline      bool

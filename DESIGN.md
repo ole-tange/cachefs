@@ -540,6 +540,35 @@ meta files and the journal are written and fsynced, and the LRU snapshot and
 `clean` are written (see *LRU snapshot*). If the flusher had to be abandoned,
 or a meta file or the journal could not be written, `clean` is not written.
 
+If Ctrl-C or SIGTERM cannot unmount because the mount is busy, cachefs runs
+`scripts/list-open-files` (a Perl program, built into the binary) on the mount
+point and logs its output: one line per thing that keeps the file system busy,
+with its use, pid (0 for the kernel), path relative to the root of the file
+system and whether it is deleted:
+
+    # Use   PID     file path       (deleted)
+    mount   0       sub/dir/mnt
+    swap    0       sub/myswap
+    loop    0       sub/disk.img
+    write   1234    my/tmp.12       (deleted)
+    read    1234    my/tmp.12       (deleted)
+
+The uses are `mount` (a mount inside), `swap`, `loop`, `nfs` (exported),
+`socket` (a bound Unix socket and who has it open), `cwd`, `root` (chroot),
+`exe`, `mmap`, `read`, `write` and `rw`. It reads only `/proc`, `/sys` and the
+NFS export table, never the files: open files are matched by the mount id in
+`/proc/PID/fdinfo`, maps by the device. It covers every mount of the file
+system (bind mounts too).
+
+Without root only the processes of the user can be read; their number is
+logged with the command that lists them all. That runs the control file
+`list-open-files` (the same program with the mount point as default path) as
+root: `sudo MOUNT/.cachefs/list-open-files`. Root cannot open files in a mount
+without `-allow-other`, so then the user's shell reads the program and root's
+perl runs it: `sudo perl < MOUNT/.cachefs/list-open-files`. `make install`
+installs it as `list-open-files PATH`, for any file system. It exits 1 if
+something keeps the file system busy, else 0.
+
 ## Check after remount
 
 While the file system is not mounted, others may have changed backing. The meta
@@ -633,6 +662,7 @@ with `cat`:
 | `prefetch` | Prefetch settings, `key=value`; writable (see *Streaming and prefetch*) |
 | `version` | Version of the running cachefs |
 | `stacks` | Goroutine dump (for bug reports) |
+| `list-open-files` | `scripts/list-open-files` with the mount point as default path: lists what keeps the mount busy (see *Shutdown*) |
 
 The contents are made at `open` and read with direct I/O. Some kernels and
 tools still trust the size, so `status`, `version` and `stacks` show their real
