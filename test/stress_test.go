@@ -52,3 +52,10 @@ func TestStressRace(t *testing.T) {
 func TestStressRaceRestart(t *testing.T) {
 	runStress(t, "FLUSH_JOBS=32", "BLOCK_SIZE=4K", "PLAIN_RENAME=1", "RESTART_EVERY=3")
 }
+
+// TestStressFlatMv: 100 files and 100 directories in one directory,
+// shuffled by parallel "ls | shuf | parallel -n2 mv": files into
+// directories, directories into directories and files over files.
+func TestStressFlatMv(t *testing.T) {
+	runStress(t, "FLAT=100", "ROUNDS=3", "COPIES=5")
+}

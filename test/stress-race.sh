@@ -17,6 +17,8 @@
 # successful append), and the flusher logged no errors.
 #
 #   test/stress-race.sh                     # defaults, about 15 s
+#   FLAT=100 test/stress-race.sh            # files and dirs shuffled by mv
+#   FLAT=100 BACKING=/mnt/sshfs test/stress-race.sh
 #   FLUSH_JOBS=32 BLOCK_SIZE=4K PLAIN_RENAME=1 RESTART_EVERY=3 test/stress-race.sh
 #
 # Needs Go, FUSE (/dev/fuse; fusermount3 when not root), GNU parallel,
@@ -43,6 +45,14 @@
 #   RESTART_EVERY=0   N > 0: unmount and mount again after every N-th round,
 #                     without a sync, so the journal is replayed after a
 #                     restart in the middle of flushing
+#   FLAT=0            N > 0: instead of the tree, BACKING gets the files
+#                     1..N ("seq i > i") and the directories a1..aN, and
+#                     each round runs COPIES of "ls | shuf | parallel -n2
+#                     mv" in the top directory: files into directories,
+#                     directories into directories and files over files
+#                     (no appends; the line count is then not checked)
+#   BACKING=          put BACKING in a new directory under this one (e.g.
+#                     on sshfs or encfs) instead of in the work directory
 #   KEEP=0            1: keep the work directory also when the test passes
 #   WORK=             work directory (default: a new one under /tmp)
 #   CACHEFS=          test this binary instead of building ./cmd/cachefs
@@ -64,6 +74,8 @@ KEEP=${KEEP:-0}
 CHECK_MTIME=${CHECK_MTIME:-1}
 RESTART_EVERY=${RESTART_EVERY:-0}
 PLAIN_RENAME=${PLAIN_RENAME:-0}
+FLAT=${FLAT:-0}
+BACKING=${BACKING:-}
 
 here=$(cd "$(dirname "$0")" && pwd)
 repo=$(cd "$here/.." && pwd)
@@ -86,6 +98,9 @@ work=${WORK:-$(mktemp -d /tmp/stress-race.XXXXXX)}
 mkdir -p "$work" || die "cannot create $work"
 work=$(cd "$work" && pwd)
 back=$work/back
+if [ -n "$BACKING" ]; then
+	back=$(mktemp -d "$BACKING/stress-race.XXXXXX") || die "cannot create a directory in $BACKING"
+fi
 cache=$work/cache
 mnt=$work/mnt
 log=$work/cachefs.log
@@ -138,6 +153,7 @@ cleanup() {
 	unmount_fs
 	if [ "$result" = 0 ] && [ "$KEEP" != 1 ]; then
 		rm -rf "$work"
+		[ -n "$BACKING" ] && rm -rf "$back"
 	else
 		say "work directory kept: $work (log: $log)"
 	fi
@@ -275,15 +291,29 @@ compare() {
 
 check_log() {
 	# Errors of the flusher, or uploads that found no file at their path.
-	if grep -E 'flush: |journal: ' "$log" | grep -vE 'operations done in|has run for|operations waiting while|pending operations from last run' >"$work/flush-errors"; then
+	if grep -E 'flush: |journal: ' "$log" | grep -vE 'operations done in|has run for|operations waiting while|pending operations from last run|backing renumbers inodes' >"$work/flush-errors"; then
 		fail "the flusher logged errors:"
 		head -n 20 "$work/flush-errors" >&2
 	fi
 }
 
-populate "$back" 0
+# populate_flat N: files 1..N with "seq i" and empty directories a1..aN.
+populate_flat() {
+	local i
+	for ((i = 1; i <= $1; i++)); do
+		seq "$i" >"$back/$i"
+		mkdir "$back/a$i"
+	done
+	nfiles=$1 ndirs=$1
+}
+
+if ((FLAT > 0)); then
+	populate_flat "$FLAT"
+else
+	populate "$back" 0
+fi
 init_lines=$(total_lines "$back")
-say "work $work"
+say "work $work${BACKING:+ (backing $back)}"
 say "backing: $ndirs dirs, $nfiles files, $init_lines lines"
 say "settings: ROUNDS=$ROUNDS COPIES=$COPIES JOBS=$JOBS FLUSH_JOBS=$FLUSH_JOBS FLUSH_DELAY=$FLUSH_DELAY SLOW=$SLOW BLOCK_SIZE=${BLOCK_SIZE:-default}"
 
@@ -298,6 +328,10 @@ for ((r = 1; r <= ROUNDS; r++)); do
 	(
 		cd "$mnt" || exit 1
 		for ((c = 1; c <= COPIES; c++)); do
+			if ((FLAT > 0)); then
+				ls | shuf | parallel --will-cite -j "$JOBS" -n2 --joblog "$work/mv.$r.$c" mv {} &
+				continue
+			fi
 			find . -type f | shuf | parallel --will-cite -j "$JOBS" --joblog "$work/append.$r.$c" "$append" &
 			find . -type d | shuf | parallel --will-cite -j "$JOBS" -n2 --joblog "$work/mv.$r.$c" mv {} &
 			if [ "$PLAIN_RENAME" = 1 ]; then
@@ -317,7 +351,7 @@ for ((r = 1; r <= ROUNDS; r++)); do
 	fi
 done
 
-appends=$(cat "$work"/append.* | awk 'FNR > 1 && $7 == 0' | wc -l)
+appends=$(cat "$work"/append.* 2>/dev/null | awk 'FNR > 1 && $7 == 0' | wc -l)
 moves=$(cat "$work"/mv.* | awk 'FNR > 1 && $7 == 0' | wc -l)
 tried=$(cat "$work"/mv.* | awk 'FNR > 1' | wc -l)
 say "$appends appends and $moves of $tried mv succeeded (failed ones are expected: stale paths, moves into own subdirectory)"
@@ -338,14 +372,14 @@ say "status: flushed_ops $(status_val flushed_ops), compacted_ops $(status_val c
 # Reading every file also fetches the blocks that are not cached yet.
 want=$((init_lines + 101 * appends))
 got=$(total_lines "$mnt")
-[ "$got" = "$want" ] || fail "mount has $got lines, want $want ($init_lines + 101 x $appends appends)"
+((FLAT > 0)) || [ "$got" = "$want" ] || fail "mount has $got lines, want $want ($init_lines + 101 x $appends appends)"
 compare mounted "$mnt" "$back"
 
 unmount_fs
 left=$(grep 'operations wait for the next mount' "$log" | tail -n 1)
 case $left in *"stopped; 0 operations"*) ;; *) fail "operations left at unmount: $left" ;; esac
 got=$(total_lines "$back")
-[ "$got" = "$want" ] || fail "backing has $got lines, want $want"
+((FLAT > 0)) || [ "$got" = "$want" ] || fail "backing has $got lines, want $want"
 
 mount_fs
 compare remounted "$mnt" "$back"

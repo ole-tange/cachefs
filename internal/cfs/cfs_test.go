@@ -1037,6 +1037,29 @@ func TestUploadNoticesReplacedBackingFile(t *testing.T) {
 	}
 }
 
+// An inode number that changed while size, mtime and ctime did not is
+// the backing renumbering (sshfs does that when the kernel forgot the
+// inode), not a replacement.
+func TestRenumberedBackingInoIsNotReplaced(t *testing.T) {
+	e := newEnv(t, Config{FlushDelay: time.Hour})
+	e.mount()
+	must(t, os.WriteFile(e.b("f"), []byte("one"), 0644))
+	var b unix.Stat_t
+	must(t, unix.Lstat(e.b("f"), &b))
+	var h metaHdr
+	h.setSnap(&b, e.fs.mountID)
+	h.snapIno = b.Ino + 1000
+	e.fs.checkBackingIno(&h, &b, "f")
+	if n := e.fs.inoChanges.Load(); n != 0 {
+		t.Fatalf("renumbering counted as replacement: %d", n)
+	}
+	h.snapSize++
+	e.fs.checkBackingIno(&h, &b, "f")
+	if n := e.fs.inoChanges.Load(); n != 1 {
+		t.Fatalf("replacement not counted: %d", n)
+	}
+}
+
 func TestOpenPrefetchesParentListings(t *testing.T) {
 	e := newEnv(t, Config{BlockSize: 16 << 10})
 	must(t, os.MkdirAll(e.b("foo/sub/sab"), 0755))

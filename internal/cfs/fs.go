@@ -198,13 +198,14 @@ type FS struct {
 	flushedOps atomic.Int64
 	// skippedUploads counts data records not uploaded because the file
 	// was deleted before the flush.
-	skippedUploads atomic.Int64
-	mountID        uint64       // random, identifies this mount in snapshots
-	inoChanges     atomic.Int64 // backing objects found replaced
-	upDone         atomic.Int64 // bytes of the current upload written
-	upTotal        atomic.Int64 // dirty bytes of the current upload
-	rateMu         sync.Mutex
-	rate           float64
+	skippedUploads    atomic.Int64
+	mountID           uint64       // random, identifies this mount in snapshots
+	inoChanges        atomic.Int64 // backing objects found replaced
+	inoRenumberLogged atomic.Bool  // the backing was seen renumbering an inode
+	upDone            atomic.Int64 // bytes of the current upload written
+	upTotal           atomic.Int64 // dirty bytes of the current upload
+	rateMu            sync.Mutex
+	rate              float64
 
 	stackMu sync.Mutex
 	stack   string

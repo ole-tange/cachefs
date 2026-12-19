@@ -312,7 +312,6 @@ func (fs *FS) refreshSnap(ino uint64, b *unix.Stat_t, p string) {
 	fs.statesMu.Unlock()
 	if st != nil {
 		st.mu.Lock()
-		fs.checkBackingIno(&st.metaHdr, b, p)
 		st.setSnap(b, fs.mountID)
 		st.metaDirty = true
 		st.mu.Unlock()
@@ -322,7 +321,6 @@ func (fs *FS) refreshSnap(ino uint64, b *unix.Stat_t, p string) {
 	if err != nil {
 		return
 	}
-	fs.checkBackingIno(h, b, p)
 	h.setSnap(b, fs.mountID)
 	fs.mcache.put(ino, h)
 	fs.writeMetaFile(ino, encodeMeta(fs.bs, h, bm), false)
@@ -351,19 +349,34 @@ func (fs *FS) dropSnap(ino uint64) {
 	fs.writeMetaFile(ino, encodeMeta(fs.bs, h, bm), false)
 }
 
-// checkBackingIno logs when an object we flushed to is not the backing
-// object we saw before: something else replaced it in between (or the
-// backing file system does not keep inode numbers stable).
+// checkBackingIno logs when the backing file we upload to is not the
+// one we saw before: something else replaced it in between. Only
+// uploads check this; the snapshots refreshed after our own namespace
+// changes do not, since a directory changes under our own hands and a
+// replaced directory loses no data.
+//
+// Some backings (sshfs without -o use_ino, encfs on top of it) number
+// an inode anew when the kernel has forgotten it, also within one
+// mount. A new inode number with the same size, mtime and ctime as the
+// snapshot is therefore taken as renumbering, not replacement (ctime
+// cannot be set back, so a replacing file shows).
 func (fs *FS) checkBackingIno(h *metaHdr, b *unix.Stat_t, p string) {
 	if h.snapMount != fs.mountID {
 		// From an earlier mount: many backings (sshfs, encfs on it)
 		// number inodes anew at each mount.
 		return
 	}
-	if h.flags&fSnap != 0 && h.snapIno != 0 && h.snapIno != b.Ino {
-		fs.inoChanges.Add(1)
-		fs.log.Printf("flush: backing is inode %d, expected %d: replaced behind our back?: %s", b.Ino, h.snapIno, logName(p))
+	if h.flags&fSnap == 0 || h.snapIno == 0 || h.snapIno == b.Ino {
+		return
 	}
+	if h.snapMatches(b, false) {
+		if fs.inoRenumberLogged.CompareAndSwap(false, true) {
+			fs.log.Printf("flush: backing is inode %d, was %d, with the same size and times: the backing renumbers inodes (sshfs?), so only a changed file counts as replaced: %s", b.Ino, h.snapIno, logName(p))
+		}
+		return
+	}
+	fs.inoChanges.Add(1)
+	fs.log.Printf("flush: backing is inode %d, expected %d, and changed: replaced behind our back?: %s", b.Ino, h.snapIno, logName(p))
 }
 
 func (fs *FS) applyNS(r *Record) error {

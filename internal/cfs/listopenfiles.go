@@ -11,7 +11,9 @@ import (
 )
 
 // ListOpenFilesFor is the program list-open-files (scripts/) with mnt
-// as the default path: the control file "list-open-files". cachefs
+// as the default path when it is read from stdin: the control file
+// "list-open-files". Run as a file without arguments it uses the file
+// system it is on. cachefs
 // itself can only see the processes of its own user; run as root it
 // sees them all:
 //

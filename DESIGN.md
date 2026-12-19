@@ -562,7 +562,8 @@ system (bind mounts too).
 
 Without root only the processes of the user can be read; their number is
 logged with the command that lists them all. That runs the control file
-`list-open-files` (the same program with the mount point as default path) as
+`list-open-files` (the same program; without arguments it looks at the file
+system it is on, and read from stdin at the mount point cachefs put in it) as
 root: `sudo MOUNT/.cachefs/list-open-files`. Root cannot open files in a mount
 without `-allow-other`, so then the user's shell reads the program and root's
 perl runs it: `sudo perl < MOUNT/.cachefs/list-open-files`. `make install`
@@ -611,6 +612,13 @@ An unchanged file or directory gets a new snapshot with this mount's inode
 number at the check, which the flusher's inode check then uses. (An earlier
 version tried to detect the renumbering with a `backing-probe` file, but sshfs
 gave it the same number again. The file is now deleted at start.)
+
+sshfs also numbers an inode anew within one mount once the kernel has
+forgotten it (many entries, or a renamed directory). The flusher therefore
+checks the inode only when it uploads to a file, and a new number counts as
+"replaced behind our back" (`backing_ino_changes`) only when the size, mtime
+or ctime also differ from the snapshot. A new number with the same size and
+times is logged once as renumbering.
 
 Backings with 1-second timestamps (sshfs) cannot see a change made in the same
 second as the cache last saw the file or directory, if the size is the same.
@@ -662,7 +670,7 @@ with `cat`:
 | `prefetch` | Prefetch settings, `key=value`; writable (see *Streaming and prefetch*) |
 | `version` | Version of the running cachefs |
 | `stacks` | Goroutine dump (for bug reports) |
-| `list-open-files` | `scripts/list-open-files` with the mount point as default path: lists what keeps the mount busy (see *Shutdown*) |
+| `list-open-files` | `scripts/list-open-files`: without arguments lists what keeps the mount busy (see *Shutdown*) |
 
 The contents are made at `open` and read with direct I/O. Some kernels and
 tools still trust the size, so `status`, `version` and `stacks` show their real
