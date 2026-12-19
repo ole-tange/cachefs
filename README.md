@@ -108,6 +108,7 @@ make reuse                       # add missing REUSE license headers and lint
 cat MOUNTPOINT/.cachefs/stacks   # goroutine dump if flush hangs (for bug reports)
 kill -USR1 PID                   # same dump in the log, without stopping cachefs
 sudo list-open-files PATH        # what keeps the file system of PATH busy (umount fails)
+sudo MOUNTPOINT/.cachefs/list-open-files    # the same for the mount (-allow-other)
 sudo perl < MOUNTPOINT/.cachefs/list-open-files  # the same for the mount, also
                                  # without -allow-other and without installing it
 scripts/cachefs-ino CACHE INO -m MOUNTPOINT -b BACKING
