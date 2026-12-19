@@ -142,7 +142,9 @@ func main() {
 		log.Fatalf("mount: %v", err)
 	}
 	c.Start()
-	log.Printf("cachefs %s: mounted %s on %s (cache %s)", cfs.VersionString(), flag.Arg(0), flag.Arg(2), flag.Arg(1))
+	log.Printf("cachefs %s: backing: %s", cfs.VersionString(), flag.Arg(0))
+	log.Printf("cachefs %s: cache: %s", cfs.VersionString(), flag.Arg(1))
+	log.Printf("cachefs %s: mounted: %s", cfs.VersionString(), flag.Arg(2))
 	if n := nofile; n < 1<<18 {
 		log.Printf("open files limit %d: at most about %d files can be open at once (raise the hard limit, e.g. LimitNOFILE= or ulimit -Hn)", n, n/2)
 	}

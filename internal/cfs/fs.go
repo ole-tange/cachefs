@@ -531,8 +531,8 @@ func (fs *FS) Stop() {
 		// A backing system call that never returns (hung network
 		// or disk) must not keep us from exiting. The operation
 		// stays in the journal and is redone at the next mount.
-		op, _ := fs.currentOp()
-		fs.log.Printf("giving up waiting for the flusher (%s); it is redone at the next mount", op)
+		cur := fs.currentOp()
+		fs.log.Printf("giving up waiting for the flusher (%s); it is redone at the next mount: %s", cur.op, cur.names)
 		abandoned = true
 	}
 	close(done)

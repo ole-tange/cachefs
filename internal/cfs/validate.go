@@ -69,7 +69,7 @@ func (fs *FS) validate(st *fileState, rel string) bool {
 	err := unix.Lstat(fs.bpath(brel), &b)
 	fs.j.Release(brel)
 	if err != nil {
-		fs.log.Printf("check %q against backing: %v", rel, err)
+		fs.log.Printf("check against backing: %v: %s", err, logName(rel))
 		return false
 	}
 	if localChanges() {
@@ -109,7 +109,7 @@ func (fs *FS) validate(st *fileState, rel string) bool {
 		}
 		return false
 	}
-	fs.log.Printf("%q changed in backing since it was cached (%s): dropping cached data", rel, why)
+	fs.log.Printf("changed in backing since it was cached (%s): dropping cached data: %s", why, logName(rel))
 	st.invalidate(&b)
 	return true
 }
@@ -216,13 +216,13 @@ func (fs *FS) mergeDir(n *Node, ino uint64, rel string) syscall.Errno {
 	defer fs.j.Release(brel)
 	d, err := os.Open(fs.bpath(brel))
 	if err != nil {
-		fs.log.Printf("check directory %q against backing: %v", rel, err)
+		fs.log.Printf("check directory against backing: %v: %s", err, logName(rel))
 		return 0
 	}
 	bnames, err := d.Readdirnames(-1)
 	d.Close()
 	if err != nil {
-		fs.log.Printf("check directory %q against backing: %v", rel, err)
+		fs.log.Printf("check directory against backing: %v: %s", err, logName(rel))
 		return 0
 	}
 	inBacking := make(map[string]bool, len(bnames))
@@ -289,7 +289,7 @@ func (fs *FS) mergeDir(n *Node, ino uint64, rel string) syscall.Errno {
 		}
 	})
 	if len(added)+len(removed) > 0 {
-		fs.log.Printf("%q changed in backing since it was cached: %d new, %d gone", rel, len(added), len(removed))
+		fs.log.Printf("directory changed in backing since it was cached: %d new, %d gone: %s", len(added), len(removed), logName(rel))
 	}
 	if len(added)+len(removed) > 0 && n != nil {
 		// Drop the kernel's cached listing (FOPEN_CACHE_DIR). This
@@ -314,7 +314,7 @@ func (fs *FS) mergeDir(n *Node, ino uint64, rel string) syscall.Errno {
 func (fs *FS) dropEntry(crel string) bool {
 	cp := fs.cpath(crel)
 	if fs.hasDirty(cp) {
-		fs.log.Printf("%q is gone from backing but has local changes: kept", crel)
+		fs.log.Printf("gone from backing but has local changes: kept: %s", logName(crel))
 		return false
 	}
 	var gone []unix.Stat_t
@@ -326,7 +326,7 @@ func (fs *FS) dropEntry(crel string) bool {
 		return nil
 	})
 	if err := os.RemoveAll(cp); err != nil {
-		fs.log.Printf("remove %q from cache: %v", crel, err)
+		fs.log.Printf("remove from cache: %v: %s", err, logName(crel))
 		return false
 	}
 	for i := range gone {
