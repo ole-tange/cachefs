@@ -69,11 +69,11 @@ func (fs *FS) prefetchParents(n *Node) {
 			}
 			rel := d.rel()
 			if e := fs.validateDir(d, d.ino(), rel); e != 0 {
-				fs.log.Printf("prefetch listing of %q: %v", rel, e)
+				fs.log.Printf("prefetch listing: %v: %s", e, logName(rel))
 				return
 			}
 			if e := fs.ensureListed(d.ino(), rel); e != 0 {
-				fs.log.Printf("prefetch listing of %q: %v", rel, e)
+				fs.log.Printf("prefetch listing: %v: %s", e, logName(rel))
 				return
 			}
 		}

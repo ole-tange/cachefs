@@ -100,7 +100,7 @@ func (fs *FS) flushLoop() {
 			}
 			if err != nil {
 				msg := fmt.Sprintf("%s %q: %v", r.Op, r.P, err)
-				fs.log.Printf("flush: %s (retrying in %v)", msg, b)
+				fs.log.Printf("flush: %s: %v (retrying in %v): %s", r.Op, err, b, recNames(r))
 				fs.setFlushErr(msg)
 				return
 			}
@@ -111,8 +111,19 @@ func (fs *FS) flushLoop() {
 }
 
 type curOp struct {
-	desc  string
+	op    string
+	desc  string // op "path" [-> "path2"], for the status file
+	names string // file names, for the end of a log line
 	since time.Time
+}
+
+// recNames names the files of r for the end of a log line.
+func recNames(r *Record) string {
+	n := logName(r.P)
+	if r.P2 != "" {
+		n += " -> " + logName(r.P2)
+	}
+	return n
 }
 
 func (fs *FS) setCurrentOp(r *Record) {
@@ -124,7 +135,7 @@ func (fs *FS) setCurrentOp(r *Record) {
 	if fs.curOps == nil {
 		fs.curOps = map[uint64]curOp{}
 	}
-	fs.curOps[r.Seq] = curOp{d, time.Now()}
+	fs.curOps[r.Seq] = curOp{r.Op, d, recNames(r), time.Now()}
 	fs.curMu.Unlock()
 }
 
@@ -135,17 +146,17 @@ func (fs *FS) clearCurrentOp(r *Record) {
 }
 
 // currentOp returns the longest-running operation the flush workers
-// are applying right now, or "" when none is running.
-func (fs *FS) currentOp() (string, time.Time) {
+// are applying right now; its op is "" when none is running.
+func (fs *FS) currentOp() curOp {
 	fs.curMu.Lock()
 	defer fs.curMu.Unlock()
 	var c curOp
 	for _, o := range fs.curOps {
-		if c.desc == "" || o.since.Before(c.since) {
+		if c.op == "" || o.since.Before(c.since) {
 			c = o
 		}
 	}
-	return c.desc, c.since
+	return c
 }
 
 // flushRate is flushed operations per second over the last progress
@@ -177,11 +188,12 @@ func (fs *FS) progressLoop() {
 		fs.rate = float64(done-last) / every.Seconds()
 		fs.rateMu.Unlock()
 		n := fs.j.PendingCount()
-		op, since := fs.currentOp()
+		cur := fs.currentOp()
+		op, since := cur.op, cur.since
 		if done != last || up != lastUp {
 			fs.log.Printf("flush: %d operations done in %v (%s uploaded), %d left", done-last, every, humanBytes(float64(up-lastUp)), n)
 		} else if op != "" && time.Since(since) > every {
-			fs.log.Printf("flush: %s has run for %.0fs; backing directory slow or hung? (cat .cachefs/stacks for details)", op, time.Since(since).Seconds())
+			fs.log.Printf("flush: %s has run for %.0fs; backing directory slow or hung? (cat .cachefs/stacks for details): %s", op, time.Since(since).Seconds(), cur.names)
 		} else if op == "" && n > 0 {
 			if rd := fs.j.Readers(); len(rd) > 0 {
 				fs.log.Printf("flush: %d operations waiting while files are read from backing: %s", n, strings.Join(rd, ", "))
@@ -350,7 +362,7 @@ func (fs *FS) checkBackingIno(h *metaHdr, b *unix.Stat_t, p string) {
 	}
 	if h.flags&fSnap != 0 && h.snapIno != 0 && h.snapIno != b.Ino {
 		fs.inoChanges.Add(1)
-		fs.log.Printf("flush: backing %q is inode %d, expected %d: replaced behind our back?", p, b.Ino, h.snapIno)
+		fs.log.Printf("flush: backing is inode %d, expected %d: replaced behind our back?: %s", b.Ino, h.snapIno, logName(p))
 	}
 }
 
@@ -378,7 +390,7 @@ func (fs *FS) applyNS(r *Record) error {
 		} else {
 			err := unix.Mknod(p, r.Mode, int(r.Rdev))
 			if errnoOf(err) == unix.EPERM {
-				fs.log.Printf("flush: mknod %q not permitted, skipped", r.P)
+				fs.log.Printf("flush: mknod not permitted, skipped: %s", logName(r.P))
 				return nil
 			}
 			if err := ignore(err, unix.EEXIST); err != nil {
@@ -417,7 +429,7 @@ func (fs *FS) applyNS(r *Record) error {
 	case OpChown:
 		err := unix.Fchownat(unix.AT_FDCWD, p, r.Uid, r.Gid, unix.AT_SYMLINK_NOFOLLOW)
 		if errnoOf(err) == unix.EPERM {
-			fs.log.Printf("flush: chown %q not permitted, skipped", r.P)
+			fs.log.Printf("flush: chown not permitted, skipped: %s", logName(r.P))
 			return nil
 		}
 		return ignore(err, unix.ENOENT)
@@ -426,7 +438,7 @@ func (fs *FS) applyNS(r *Record) error {
 	case OpSetxattr:
 		err := unix.Lsetxattr(p, r.Name, r.Val, 0)
 		if e := errnoOf(err); e == unix.ENOTSUP || e == unix.EPERM {
-			fs.log.Printf("flush: setxattr %s on %q: %v, skipped", r.Name, r.P, err)
+			fs.log.Printf("flush: setxattr %s: %v, skipped: %s", r.Name, err, logName(r.P))
 			return nil
 		}
 		return ignore(err, unix.ENOENT)
@@ -480,7 +492,7 @@ func (fs *FS) applyOwner(p string, r *Record) {
 		return
 	}
 	if err := unix.Lchown(p, r.Uid, r.Gid); err != nil && fs.isRoot {
-		fs.log.Printf("flush: chown %q: %v", r.P, err)
+		fs.log.Printf("flush: chown: %v: %s", err, logName(r.P))
 	}
 }
 
@@ -543,7 +555,7 @@ func (fs *FS) upload(r *Record) error {
 	bfd, err := unix.Open(fs.bpath(r.P), unix.O_WRONLY|unix.O_CLOEXEC|unix.O_NOFOLLOW, 0)
 	if err != nil {
 		if errnoOf(err) == unix.ENOENT {
-			fs.log.Printf("flush: data for %q: backing file missing, skipped", r.P)
+			fs.log.Printf("flush: data: backing file missing, skipped: %s", logName(r.P))
 			return nil
 		}
 		return err

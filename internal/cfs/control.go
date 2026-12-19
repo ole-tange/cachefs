@@ -306,7 +306,8 @@ func (cfs *FS) Status() string {
 	for _, l := range cfs.listings() {
 		p("listing", l)
 	}
-	if op, since := cfs.currentOp(); op != "" {
+	if cur := cfs.currentOp(); cur.op != "" {
+		op, since := cur.desc, cur.since
 		p("flush_current", op)
 		p("flush_current_s", fmt.Sprintf("%.1f", time.Since(since).Seconds()))
 		if t := cfs.upTotal.Load(); t > 0 {

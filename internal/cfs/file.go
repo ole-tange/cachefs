@@ -307,11 +307,11 @@ func (st *fileState) fetch(b0, b1 int64, prefetch bool) syscall.Errno {
 				bsz = fmt.Sprint(bst.Size)
 			}
 			if tries <= len(fetchRetry) {
-				fs.log.Printf("fetch %q (ino %d) [%d,%d), backing size %s: %v; retrying in %v", rel, st.ino, start+int64(n), end, bsz, err, fetchRetry[tries-1])
+				fs.log.Printf("fetch ino %d [%d,%d), backing size %s: %v; retrying in %v: %s", st.ino, start+int64(n), end, bsz, err, fetchRetry[tries-1], logName(rel))
 				time.Sleep(fetchRetry[tries-1])
 				continue
 			}
-			fs.log.Printf("fetch %q (ino %d) [%d,%d), backing size %s: %v; giving up", rel, st.ino, start+int64(n), end, bsz, err)
+			fs.log.Printf("fetch ino %d [%d,%d), backing size %s: %v; giving up: %s", st.ino, start+int64(n), end, bsz, err, logName(rel))
 			return errnoOf(err)
 		}
 		if m == 0 {
@@ -430,7 +430,7 @@ func (st *fileState) backingFdLog(logErr bool) (int, syscall.Errno) {
 	}
 	if !ok {
 		if logErr {
-			fs.log.Printf("open backing for %q: not in backing yet", rel)
+			fs.log.Printf("open backing: not in backing yet: %s", logName(rel))
 		}
 		return -1, syscall.EIO
 	}
@@ -445,8 +445,8 @@ func (st *fileState) backingFdLog(logErr bool) (int, syscall.Errno) {
 			st.mu.Lock()
 			bsize, data := st.backingSize, st.hasData()
 			st.mu.Unlock()
-			fs.log.Printf("open backing %q (now %q, ino %d, backing size %d, meta %v, %d ops pending): %v",
-				brel, rel, st.ino, bsize, data, fs.j.PendingCount(), err)
+			fs.log.Printf("open backing (ino %d, backing size %d, meta %v, %d ops pending): %v: %s (now %s)",
+				st.ino, bsize, data, fs.j.PendingCount(), err, logName(brel), logName(rel))
 		}
 		return -1, errnoOf(err)
 	}

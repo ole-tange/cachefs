@@ -474,11 +474,11 @@ func (p *prefetcher) logLineLocked(s *stream, now time.Time, what string) string
 		}
 	}
 	s.logged = now
-	msg := fmt.Sprintf("stream %s: %s at %s, window %s", s.name(), what, humanSize(float64(s.pos)), humanSize(float64(s.window)))
+	msg := fmt.Sprintf("%s at %s, window %s", what, humanSize(float64(s.pos)), humanSize(float64(s.window)))
 	if r := s.rate.get(); r > 0 {
 		msg += ", rate " + humanRate(r)
 	}
-	return msg
+	return msg + ": " + s.logName()
 }
 
 func (s *stream) name() string {
@@ -489,6 +489,14 @@ func (s *stream) name() string {
 		return fmt.Sprintf("ino %d", s.tab.st.ino)
 	}
 	return fmt.Sprintf("#%d", s.id)
+}
+
+// logName names s for the end of a log line.
+func (s *stream) logName() string {
+	if s.path != "" {
+		return logName(s.path)
+	}
+	return s.name()
 }
 
 // statePath returns the path of a loaded file for messages.
@@ -1032,7 +1040,7 @@ func (p *prefetcher) run(j pfJob) {
 		s.errUntil = now.Add(errorPause)
 		if s.logged.IsZero() || now.Sub(s.logged) >= logEvery {
 			s.logged = now
-			msg = fmt.Sprintf("prefetch %s: %v; paused for %v", s.name(), e, errorPause)
+			msg = fmt.Sprintf("prefetch: %v; paused for %v: %s", e, errorPause, s.logName())
 		}
 	}
 	p.scheduleLocked(s, now)
