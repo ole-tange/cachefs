@@ -82,9 +82,16 @@ type Config struct {
 	MountPoint string
 	// Offline: do not compare cached files with the backing directory
 	// at the first open after a mount.
-	Offline      bool
-	NoCopyXattrs bool
-	Logger       *log.Logger
+	Offline bool
+	// Nearline: backing is on disks that spin down. It is only touched
+	// when a client needs something that is not cached; then all
+	// pending changes are written at once (see nearline.go).
+	Nearline bool
+	// NearlineAwake is how long backing counts as awake after it was
+	// last touched (default 1 minute).
+	NearlineAwake time.Duration
+	NoCopyXattrs  bool
+	Logger        *log.Logger
 }
 
 func (c *Config) setDefaults() {
@@ -102,6 +109,9 @@ func (c *Config) setDefaults() {
 	}
 	if c.FlushJobs == 0 {
 		c.FlushJobs = 8
+	}
+	if c.NearlineAwake <= 0 {
+		c.NearlineAwake = time.Minute
 	}
 	if c.CtlName == "" {
 		c.CtlName = ".cachefs"
@@ -163,15 +173,19 @@ type FS struct {
 	listMu   sync.Mutex
 	listJobs map[uint64]*listJob
 
-	flushMu     sync.Mutex
-	flushErr    string
-	forceFlush  atomic.Int32  // a blocking sync is running
-	flushUntil  atomic.Uint64 // background flush: records up to this seq go now
-	paused      atomic.Bool
-	uploaded    atomic.Int64
-	dirMerges   atomic.Int64
-	evictions   atomic.Int64
-	fetchedByte atomic.Int64
+	flushMu    sync.Mutex
+	flushErr   string
+	forceFlush atomic.Int32  // a blocking sync is running
+	flushUntil atomic.Uint64 // background flush: records up to this seq go now
+	paused     atomic.Bool
+	// Near-line mode: backing counts as awake until this time (unix
+	// ns); times it was woken.
+	awakeUntil    atomic.Int64
+	nearlineWakes atomic.Int64
+	uploaded      atomic.Int64
+	dirMerges     atomic.Int64
+	evictions     atomic.Int64
+	fetchedByte   atomic.Int64
 
 	// Reading: bytes fetched for clients (demand) and in advance
 	// (prefetch); reads that had to wait for backing, and how long.
@@ -315,6 +329,9 @@ func New(cfg Config) (*FS, error) {
 	}
 	// Left by older versions, which compared inode numbers across mounts.
 	os.Remove(filepath.Join(fs.cfg.CacheDir, "backing-probe"))
+	if fs.cfg.Nearline && !fs.cfg.Offline {
+		fs.log.Printf("near-line: backing is only touched for what is not cached; then all pending changes are written (backing counts as awake for %v after)", fs.cfg.NearlineAwake)
+	}
 	if !fs.cfg.Offline {
 		fs.log.Printf("cached files are checked against backing at first access: size, mtime and ctime must be as when cached (inode numbers are not compared across mounts: sshfs and encfs renumber them)")
 	}

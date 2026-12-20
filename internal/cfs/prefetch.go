@@ -14,7 +14,8 @@ const prefetchJobs = 4
 // prefetchParents lists the directories above n, top down, in the
 // background. Directories already listed are skipped.
 func (fs *FS) prefetchParents(n *Node) {
-	if fs.stopping() {
+	if fs.stopping() || !fs.backingAwake() {
+		// Near-line: the listing can wait until backing is awake.
 		return
 	}
 	var chain []*Node

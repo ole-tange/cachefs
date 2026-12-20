@@ -41,7 +41,7 @@ func (fs *FS) flushLoop() {
 		if fs.forceFlush.Load() > 0 || r.Seq <= fs.flushUntil.Load() {
 			return true
 		}
-		if fs.paused.Load() {
+		if fs.paused.Load() || !fs.backingAwake() {
 			return false
 		}
 		return time.Since(time.Unix(0, r.Time)) >= fs.cfg.FlushDelay
@@ -106,6 +106,10 @@ func (fs *FS) flushLoop() {
 			}
 			fs.flushedOps.Add(1)
 			fs.setFlushErr("")
+			if fs.cfg.Nearline {
+				// Backing spins while we write to it.
+				fs.extendAwake()
+			}
 		}(r)
 	}
 }
@@ -279,6 +283,10 @@ func (fs *FS) apply(r *Record) error {
 // flushSnaps refreshes the deferred snapshots. Paths are the latest
 // ones recorded; an object gone since is skipped.
 func (fs *FS) flushSnaps() {
+	if !fs.backingAwake() && fs.forceFlush.Load() == 0 {
+		// Near-line: they wait until backing is awake.
+		return
+	}
 	fs.snapMu.Lock()
 	pend := fs.snapPend
 	fs.snapPend = map[uint64]string{}
@@ -677,6 +685,9 @@ func (fs *FS) upload(r *Record) error {
 func (fs *FS) SyncAll(timeout time.Duration) error {
 	fs.forceFlush.Add(1)
 	defer fs.forceFlush.Add(-1)
+	if fs.cfg.Nearline {
+		fs.extendAwake()
+	}
 	fs.checkpoint(false)
 	fs.wakeFlusher()
 	deadline := time.Now().Add(timeout)

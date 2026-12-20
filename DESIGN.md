@@ -625,6 +625,29 @@ second as the cache last saw the file or directory, if the size is the same.
 
 `-offline` turns the check off, so the cache is used without asking backing.
 
+### Near-line
+
+`-nearline` puts cachefs in front of disks that spin down. Backing counts as
+*awake* for `-nearline-awake` (default 1 minute) after it was last touched,
+else as *asleep*. While asleep, nothing that can wait touches backing:
+
+* the flusher starts no record (as if paused), and deferred snapshots wait,
+* the check after remount of files and directories is skipped, and not marked
+  as done, so it comes at the first open or `readdir` while awake,
+* the background listing of the directories above an opened file and the
+  prefetch of streams wait.
+
+What a client needs and the cache does not have – a block that is not cached
+(also a partly overwritten block), a lookup in a directory that is not
+listed, a listing – touches backing. Just before, backing is marked awake and,
+unless paused, every record in the journal is made due at once (as by
+`flush`), so all changes are written while the disks spin. While awake,
+records follow `-flush-delay` as usual, and each record the flusher finishes
+keeps backing awake. `sync` writes at once, as always. Not avoided: the
+`stat` of the backing root at mount and `statfs` (at most every 30 s), which
+normally need no disk access. `status` shows `nearline` (asleep, or how long
+it is still awake) and `nearline_wakes`.
+
 ## Eviction
 
 The cache is kept below `-cache-size`. That is a size (`1M`, `0.1G`, `0.01T`)

@@ -26,7 +26,8 @@ import (
 // validate checks the file once per mount. It returns true if cached
 // data was dropped.
 func (fs *FS) validate(st *fileState, rel string) bool {
-	if fs.cfg.Offline {
+	if fs.cfg.Offline || !fs.backingAwake() {
+		// Near-line and asleep: checked at an open while awake.
 		return false
 	}
 	fs.validMu.Lock()
@@ -163,7 +164,7 @@ func (fs *FS) dirValidated(ino uint64) bool {
 }
 
 func (fs *FS) validateDir(n *Node, ino uint64, rel string) syscall.Errno {
-	if fs.cfg.Offline {
+	if fs.cfg.Offline || !fs.backingAwake() {
 		return 0
 	}
 	fs.validMu.Lock()

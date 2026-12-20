@@ -270,11 +270,19 @@ func (cfs *FS) Status() string {
 	}
 	head := cfs.j.Head()
 	flushing := n > 0 && (cfs.forceFlush.Load() > 0 || head != nil && head.Seq <= cfs.flushUntil.Load() ||
-		!cfs.paused.Load() && age >= cfs.cfg.FlushDelay.Seconds())
+		!cfs.paused.Load() && cfs.backingAwake() && age >= cfs.cfg.FlushDelay.Seconds())
 	var b strings.Builder
 	p := func(k string, v any) { fmt.Fprintf(&b, "%-20s %v\n", k, v) }
 	p("version", VersionString())
 	p("paused", cfs.paused.Load())
+	if cfs.cfg.Nearline {
+		if left := cfs.awakeLeft(); left > 0 {
+			p("nearline", fmt.Sprintf("awake %.0fs more", left.Seconds()))
+		} else {
+			p("nearline", "asleep")
+		}
+		p("nearline_wakes", cfs.nearlineWakes.Load())
+	}
 	p("flushing", flushing)
 	p("pending_ops", n)
 	p("pending_files", data)

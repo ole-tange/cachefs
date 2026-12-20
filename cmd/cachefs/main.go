@@ -44,6 +44,8 @@ func main() {
 		ctlName    = flag.String("ctl-name", ".cachefs", "name of the hidden control directory")
 		debug      = flag.Bool("debug", false, "print FUSE requests")
 		offline    = flag.Bool("offline", false, "do not check cached files against BACKING after a mount")
+		nearline   = flag.Bool("nearline", false, "for disks that spin down: touch BACKING only for what is not cached, and then write all pending changes")
+		nlAwake    = flag.Duration("nearline-awake", time.Minute, "near-line: how long BACKING counts as awake after it was touched")
 		paused     = flag.Bool("paused", false, "start with writing to BACKING paused (also: cat MOUNT/.cachefs/pause)")
 		version    = flag.Bool("version", false, "print the version and exit")
 		slowFlush  = flag.Bool("debug-slow-flush", false, "debug: apply at most ~30 operations per second to BACKING")
@@ -111,6 +113,8 @@ func main() {
 		CtlName:        *ctlName,
 		MountPoint:     mnt,
 		Offline:        *offline,
+		Nearline:       *nearline,
+		NearlineAwake:  *nlAwake,
 		NoCopyXattrs:   !*copyXattr,
 	})
 	if err != nil {
