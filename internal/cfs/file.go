@@ -281,6 +281,10 @@ func (st *fileState) fetch(b0, b1 int64, prefetch bool) syscall.Errno {
 	if end <= start {
 		return 0
 	}
+	if !prefetch {
+		rel, _ := st.rel()
+		fs.touchBacking("fetch", rel)
+	}
 	bfd, e := st.backingFd()
 	if e != 0 {
 		return e

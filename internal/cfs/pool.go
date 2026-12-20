@@ -946,7 +946,8 @@ func (p *prefetcher) wakeOne() {
 // claimLocked takes the next chunk of the stream with the earliest
 // deadline. If there is work that must wait, retry says how long.
 func (p *prefetcher) claimLocked(now time.Time) (pfJob, bool, time.Duration) {
-	if p.queue.Len() == 0 || !p.set.enabled {
+	if p.queue.Len() == 0 || !p.set.enabled || !p.fs.backingAwake() {
+		// Near-line and asleep: woken by touchBacking.
 		return pfJob{}, false, 0
 	}
 	lp := p.linkLocked(now)

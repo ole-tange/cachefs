@@ -145,6 +145,7 @@ func (fs *FS) listDir(j *listJob, ino uint64, rel string) syscall.Errno {
 		defer l.Unlock()
 		return errnoOf(fs.setListed(rel))
 	}
+	fs.touchBacking("list directory", rel)
 	times, terr := saveTimes(fs.cpath(rel))
 	d, err := os.Open(fs.bpath(brel))
 	if err != nil {
@@ -257,6 +258,7 @@ func (fs *FS) lookupEntry(dirIno uint64, rel, name string) syscall.Errno {
 	if !ok {
 		return syscall.ENOENT
 	}
+	fs.touchBacking("look up", joinPath(rel, name))
 	times, terr := saveTimes(fs.cpath(rel))
 	e := fs.placeholder(rel, brel, name)
 	if terr == nil {

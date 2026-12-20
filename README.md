@@ -68,6 +68,8 @@ A boolean option is turned on with `--name` and off with `--name=false`
 | `--debug-slow-flush` | `false` | debug: sleep 1/30 s before each operation, so the flusher lags behind |
 | `--paused` / `--resume` | | start paused / clear a saved pause |
 | `--offline` | `false` | do not check cached files against BACKING after mount |
+| `--nearline` | `false` | for disks that spin down: touch BACKING only for what is not cached, and then write all pending changes (see below) |
+| `--nearline-awake` | `1m` | near-line: how long BACKING counts as awake after it was touched |
 | `--ttl` | `1h` | the kernel's cache time for names and attributes |
 | `--allow-other` | `false` | let other users access the mount |
 | `--copy-xattrs` | `true` | copy xattrs from BACKING |
@@ -86,6 +88,19 @@ The default block of 1 MiB takes about 2 s on a BACKING at 500 KB/s
 (e.g. sshfs over a long link), which works well. On a much slower
 BACKING (say 500 kbit/s, where 1 MiB takes about 17 s) a smaller block
 size, e.g. `--block-size 128K`, makes reads that are not cached wait less.
+
+## Near-line: disks that spin down
+
+`--nearline` is for a BACKING on disks that spin down: neither offline nor
+online. While BACKING sleeps, changes stay in the journal and CACHE, cached
+files are not checked against BACKING, and nothing is prefetched, so reading
+and writing what is cached never wakes the disks. When BACKING has to be
+touched anyway (a block or a name that is not cached), all pending changes
+are written at once while the disks spin. For `--nearline-awake` after the last
+touch (or the last write) cachefs works as online. A shorter value than the
+disks' spin-down time is the safe side. `.cachefs/sync` and `.cachefs/flush`
+still write at once, and `pause` also holds the writes after a wake.
+`status` shows `nearline asleep` or `awake Ns more`, and `nearline_wakes`.
 
 ## Many open files
 
