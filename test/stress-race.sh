@@ -7,7 +7,7 @@
 # stress-race.sh: try to make cachefs write something wrong to BACKING.
 #
 # Many "mv" of directories and ">>" appends to files run in parallel in
-# the mount while the flusher is slowed down (-debug-slow-flush), so the
+# the mount while the flusher is slowed down (--debug-slow-flush), so the
 # parallel flush workers apply the journal while new changes keep coming.
 # When all commands are done, .cachefs/sync writes everything out, and the
 # mount and BACKING must be identical: names, types, modes, sizes, file
@@ -30,10 +30,10 @@
 #                     at once and waits for them
 #   COPIES=4          copies of each command per round
 #   JOBS=8            parallel -j of each copy
-#   FLUSH_JOBS=8      cachefs -flush-jobs
-#   FLUSH_DELAY=0s    cachefs -flush-delay (0s: flushing starts at once)
-#   SLOW=1            1: cachefs -debug-slow-flush; 0: full speed
-#   BLOCK_SIZE=       cachefs -block-size (default: cachefs default, 1M)
+#   FLUSH_JOBS=8      cachefs --flush-jobs
+#   FLUSH_DELAY=0s    cachefs --flush-delay (0s: flushing starts at once)
+#   SLOW=1            1: cachefs --debug-slow-flush; 0: full speed
+#   BLOCK_SIZE=       cachefs --block-size (default: cachefs default, 1M)
 #   DEPTH=3 FANOUT=3 FILES=3
 #                     tree in BACKING: FANOUT subdirectories per directory,
 #                     DEPTH levels, FILES files per directory
@@ -197,9 +197,9 @@ trap cleanup EXIT
 trap 'exit 130' INT TERM
 
 mount_fs() {
-	local args=(-flush-jobs "$FLUSH_JOBS" -flush-delay "$FLUSH_DELAY")
-	[ "$SLOW" = 1 ] && args+=(-debug-slow-flush)
-	[ -n "$BLOCK_SIZE" ] && args+=(-block-size "$BLOCK_SIZE")
+	local args=(--flush-jobs "$FLUSH_JOBS" --flush-delay "$FLUSH_DELAY")
+	[ "$SLOW" = 1 ] && args+=(--debug-slow-flush)
+	[ -n "$BLOCK_SIZE" ] && args+=(--block-size "$BLOCK_SIZE")
 	echo "=== mount: ${args[*]}" >>"$log"
 	# In its own session: Ctrl-C is for this script, which unmounts.
 	setsid -w "$bin" "${args[@]}" "$back" "$cache" "$mnt" >>"$log" 2>&1 &
