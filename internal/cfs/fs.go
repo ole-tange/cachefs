@@ -36,8 +36,15 @@ type Config struct {
 	// applied, so the flusher lags behind.
 	SlowFlush bool
 	// CacheSize is the maximum number of bytes of file data kept in
-	// the cache. 0 means 50% of the free space of the cache directory.
+	// the cache. If it is 0, CachePercent is used instead.
 	CacheSize int64
+	// CachePercent (when CacheSize is 0) sets the capacity to this
+	// percentage of (free space in the cache directory + what is already
+	// cached), recomputed every CacheResize. 0 means 50.
+	CachePercent float64
+	// CacheResize is how often a percentage capacity is recomputed
+	// (default 1 minute).
+	CacheResize time.Duration
 	// CheckpointInterval is how often bitmaps are written to the meta
 	// files and the journal is fsynced.
 	CheckpointInterval time.Duration
@@ -145,7 +152,7 @@ type FS struct {
 
 	cachedBlocks atomic.Int64
 	dirtyBlocks  atomic.Int64
-	capacity     int64
+	capacity     atomic.Int64
 	lru          *lru
 	// cacheID is the random id in CACHE/cacheid; lruFrom says how the
 	// LRU was built at mount: "snapshot" (lru.snap) or "scan".
@@ -325,17 +332,27 @@ func New(cfg Config) (*FS, error) {
 		fs.lruFrom = "scan"
 		fs.log.Printf("LRU built from the meta files: %d extents in %v", fs.lru.len(), time.Since(t0).Round(time.Millisecond))
 	}
-	fs.capacity = cfg.CacheSize
-	if fs.capacity == 0 {
-		var s unix.Statfs_t
-		if err := unix.Statfs(cfg.CacheDir, &s); err != nil {
+	if cfg.CacheSize > 0 {
+		fs.capacity.Store(cfg.CacheSize)
+	} else {
+		if fs.cfg.CachePercent <= 0 {
+			fs.cfg.CachePercent = 50
+		}
+		if fs.cfg.CacheResize <= 0 {
+			fs.cfg.CacheResize = time.Minute
+		}
+		c, err := fs.percentCapacity()
+		if err != nil {
 			return nil, err
 		}
-		free := int64(s.Bavail) * int64(s.Bsize)
-		fs.capacity = (free + fs.cachedBlocks.Load()*fs.bs) / 2
+		fs.capacity.Store(c)
 	}
-	fs.log.Printf("cache capacity %d MiB, cached %d MiB, block size %d KiB",
-		fs.capacity>>20, fs.cachedBlocks.Load()*fs.bs>>20, fs.bs>>10)
+	how := ""
+	if cfg.CacheSize == 0 {
+		how = fmt.Sprintf(" (%g%% of free + cached, rechecked every %v)", fs.cfg.CachePercent, fs.cfg.CacheResize)
+	}
+	fs.log.Printf("cache capacity %d MiB%s, cached %d MiB, block size %d KiB",
+		fs.capacity.Load()>>20, how, fs.cachedBlocks.Load()*fs.bs>>20, fs.bs>>10)
 	return fs, nil
 }
 
@@ -485,6 +502,10 @@ func (fs *FS) Start() {
 	go fs.checkpointLoop()
 	go fs.evictLoop()
 	go fs.pf.janitor()
+	if fs.cfg.CacheSize == 0 {
+		fs.wg.Add(1)
+		go fs.capacityLoop()
+	}
 }
 
 // Stop flushes local state (not the backing directory) and stops the

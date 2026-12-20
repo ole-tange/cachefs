@@ -32,3 +32,28 @@ func TestHumanSize(t *testing.T) {
 		}
 	}
 }
+
+func TestParseCacheSize(t *testing.T) {
+	for _, c := range []struct {
+		s   string
+		n   int64
+		pct float64
+		bad bool
+	}{
+		{"1M", 1 << 20, 0, false}, {"0.1G", 107374182, 0, false},
+		{"0.01T", 10995116277, 0, false}, {"50%", 0, 50, false},
+		{"25%", 0, 25, false}, {" 12.5 %", 0, 12.5, false}, {"0", 0, 50, false},
+		{"0%", 0, 0, true}, {"101%", 0, 0, true}, {"x%", 0, 0, true}, {"-1M", 0, 0, true},
+	} {
+		n, p, err := ParseCacheSize(c.s)
+		if c.bad {
+			if err == nil {
+				t.Errorf("ParseCacheSize(%q): no error", c.s)
+			}
+			continue
+		}
+		if err != nil || n != c.n || p != c.pct {
+			t.Errorf("ParseCacheSize(%q) = %d, %v, %v; want %d, %v", c.s, n, p, err, c.n, c.pct)
+		}
+	}
+}

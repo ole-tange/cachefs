@@ -1274,3 +1274,44 @@ func TestReadRetriesOnlyForOwnRange(t *testing.T) {
 		t.Fatalf("%d retries after evicting the extent read", r)
 	}
 }
+
+// TestCachePercent checks that a percentage capacity is
+// CachePercent × (free space + cached) and is recomputed when the free
+// space changes.
+func TestCachePercent(t *testing.T) {
+	e := newEnv(t, Config{BlockSize: 64 << 10, CachePercent: 50, CacheResize: 50 * time.Millisecond})
+	data := randBytes(rand.New(rand.NewSource(31)), 4<<20)
+	must(t, os.WriteFile(e.b("f"), data, 0644))
+	e.mount()
+	rf := openRandom(t, e.m("f"))
+	readAt(t, rf, data, 0, len(data))
+	rf.Close()
+	want := func() int64 {
+		c, err := e.fs.percentCapacity()
+		must(t, err)
+		return c
+	}
+	near := func(a, b int64) bool { d := a - b; return d < 64<<20 && -d < 64<<20 }
+	time.Sleep(200 * time.Millisecond)
+	if got, w := e.fs.capacity.Load(), want(); !near(got, w) {
+		t.Fatalf("capacity %d, want about %d", got, w)
+	}
+	before := e.fs.capacity.Load()
+	// Take 512 MiB of the free space: the capacity falls by 256 MiB.
+	filler := filepath.Join(filepath.Dir(e.cache), "filler")
+	f, err := os.Create(filler)
+	must(t, err)
+	if err := unix.Fallocate(int(f.Fd()), 0, 0, 512<<20); err != nil {
+		f.Close()
+		t.Skipf("fallocate: %v", err)
+	}
+	f.Close()
+	defer os.Remove(filler)
+	time.Sleep(200 * time.Millisecond)
+	if got := e.fs.capacity.Load(); !near(got, before-256<<20) {
+		t.Fatalf("capacity %d after taking 512 MiB, want about %d", got, before-256<<20)
+	}
+	if st := e.ctl("status"); !strings.Contains(st, fmt.Sprintf("capacity_bytes       %d\n", e.fs.capacity.Load())) {
+		t.Fatalf("status:\n%s", st)
+	}
+}

@@ -281,7 +281,7 @@ func (cfs *FS) Status() string {
 	p("oldest_pending_s", fmt.Sprintf("%.1f", age))
 	p("dirty_bytes", cfs.dirtyBlocks.Load()*cfs.bs)
 	p("cached_bytes", cfs.cachedBlocks.Load()*cfs.bs)
-	p("capacity_bytes", cfs.capacity)
+	p("capacity_bytes", cfs.capacity.Load())
 	p("fetched_bytes", cfs.fetchedByte.Load())
 	p("demand_fetch_bytes", cfs.demandFetchByte.Load())
 	p("prefetch_bytes", cfs.prefetchByte.Load())

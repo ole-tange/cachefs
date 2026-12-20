@@ -627,8 +627,11 @@ second as the cache last saw the file or directory, if the size is the same.
 
 ## Eviction
 
-The cache is kept below `-cache-size` (default: half the free space in CACHE
-at start plus what is already cached). It is checked every half second, and at
+The cache is kept below `-cache-size`. That is a size (`1M`, `0.1G`, `0.01T`)
+or a percentage (default `50%`) of the free space in CACHE plus what is
+already cached. So an empty cache gets half the free space, and on a full disk
+the cache shrinks to half of what it holds. A percentage is recomputed every
+minute; when it falls, the evicter runs at once. It is checked every half second, and at
 once when a fetch takes the cache over the limit; then data is removed until
 the cache is down to 95 % (1 − (1 − `cold_insert`)/2, kept within 90–99 %).
 LRU over extents (16 blocks). Clean blocks are removed with
