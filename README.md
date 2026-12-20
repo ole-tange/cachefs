@@ -43,30 +43,35 @@ While the repository is private, tell Go not to use the public proxy:
 ## Usage
 
 ```
-cachefs [flags] BACKING CACHE MOUNTPOINT
+cachefs [options] BACKING CACHE MOUNTPOINT
 ```
 
-| Flag | Default | Meaning |
+Options are written `--name VALUE` or `--name=VALUE`, before or after the
+three directories; `--` ends the options. The old form `-name` still works.
+A boolean option is turned on with `--name` and off with `--name=false`
+(e.g. `--stream=false`). `cachefs --help` lists them all.
+
+| Option | Default | Meaning |
 |---|---|---|
-| `-block-size` | `1M` | block size (cannot be changed for an existing cache) |
-| `-cache-size` | `50%` | max cached data: a size (`1M`, `0.1G`, `0.01T`) or a percentage (`25%`) of the free space in CACHE plus what the cache already holds, recomputed every minute; `0` = `50%` |
-| `-read-ahead` | `2` | blocks prefetched in the background after a sequential read; also the smallest stream window |
-| `-stream` | `true` | detect streaming readers (players, copies) and prefetch ahead of them |
-| `-stream-lead` | `65s` | wanted lead in time for a stream that reads at a tempo of its own (a player) |
-| `-stream-max-ahead` | `256M` | largest prefetch window of one stream |
-| `-prefetch-jobs` | `4` | prefetch reads from BACKING at a time, for all streams |
-| `-prefetch-cold-insert` | `0.9` | where prefetched, unread data enters the LRU: 0 = front, 1 = back |
-| `-prefetch-rate` | `0` | cap of the bandwidth of all prefetch in bytes per second, e.g. `2M`; 0 = no cap |
-| `-prefetch-close-grace` | `0` | how long prefetch goes on after the last close; 0 = max(5 s, 20 × backing latency) |
-| `-flush-delay` | `5s` | how long changes wait before they are written to BACKING |
-| `-flush-jobs` | `8` | how many independent operations are written to BACKING at a time |
-| `-debug-slow-flush` | `false` | debug: sleep 1/30 s before each operation, so the flusher lags behind |
-| `-paused` / `-resume` | | start paused / clear a saved pause |
-| `-offline` | `false` | do not check cached files against BACKING after mount |
-| `-ttl` | `1h` | the kernel's cache time for names and attributes |
-| `-allow-other` | `false` | let other users access the mount |
-| `-copy-xattrs` | `true` | copy xattrs from BACKING |
-| `-ctl-name` | `.cachefs` | name of the control directory |
+| `--block-size` | `1M` | block size (cannot be changed for an existing cache) |
+| `--cache-size` | `50%` | max cached data: a size (`1M`, `0.1G`, `0.01T`) or a percentage (`25%`) of the free space in CACHE plus what the cache already holds, recomputed every minute; `0` = `50%` |
+| `--read-ahead` | `2` | blocks prefetched in the background after a sequential read; also the smallest stream window |
+| `--stream` | `true` | detect streaming readers (players, copies) and prefetch ahead of them |
+| `--stream-lead` | `65s` | wanted lead in time for a stream that reads at a tempo of its own (a player) |
+| `--stream-max-ahead` | `256M` | largest prefetch window of one stream |
+| `--prefetch-jobs` | `4` | prefetch reads from BACKING at a time, for all streams |
+| `--prefetch-cold-insert` | `0.9` | where prefetched, unread data enters the LRU: 0 = front, 1 = back |
+| `--prefetch-rate` | `0` | cap of the bandwidth of all prefetch in bytes per second, e.g. `2M`; 0 = no cap |
+| `--prefetch-close-grace` | `0` | how long prefetch goes on after the last close; 0 = max(5 s, 20 × backing latency) |
+| `--flush-delay` | `5s` | how long changes wait before they are written to BACKING |
+| `--flush-jobs` | `8` | how many independent operations are written to BACKING at a time |
+| `--debug-slow-flush` | `false` | debug: sleep 1/30 s before each operation, so the flusher lags behind |
+| `--paused` / `--resume` | | start paused / clear a saved pause |
+| `--offline` | `false` | do not check cached files against BACKING after mount |
+| `--ttl` | `1h` | the kernel's cache time for names and attributes |
+| `--allow-other` | `false` | let other users access the mount |
+| `--copy-xattrs` | `true` | copy xattrs from BACKING |
+| `--ctl-name` | `.cachefs` | name of the control directory |
 
 Stop with `fusermount3 -u MOUNTPOINT` (or Ctrl-C). Unwritten changes stay in
 CACHE and are written out at the next mount.
@@ -80,7 +85,7 @@ cached files (100,000 took about 8 s against 0.1 s from `lru.snap`).
 The default block of 1 MiB takes about 2 s on a BACKING at 500 KB/s
 (e.g. sshfs over a long link), which works well. On a much slower
 BACKING (say 500 kbit/s, where 1 MiB takes about 17 s) a smaller block
-size, e.g. `-block-size 128K`, makes reads that are not cached wait less.
+size, e.g. `--block-size 128K`, makes reads that are not cached wait less.
 
 ## Many open files
 
@@ -102,15 +107,15 @@ cat MOUNTPOINT/.cachefs/version  # version of the running cachefs
 cat MOUNTPOINT/.cachefs/prefetch # prefetch settings, key=value
 echo rate=2M > MOUNTPOINT/.cachefs/prefetch    # cap prefetch on an expensive link
 echo enabled=0 > MOUNTPOINT/.cachefs/prefetch  # no prefetch at all
-cachefs -version                 # version of the binary (YYYYMMDD)
+cachefs --version                 # version of the binary (YYYYMMDD)
 make bump                        # next version number in VERSION (YYYYMMDD, else +1)
 make reuse                       # add missing REUSE license headers and lint
 cat MOUNTPOINT/.cachefs/stacks   # goroutine dump if flush hangs (for bug reports)
 kill -USR1 PID                   # same dump in the log, without stopping cachefs
 sudo list-open-files PATH        # what keeps the file system of PATH busy (umount fails)
-sudo MOUNTPOINT/.cachefs/list-open-files    # the same for the mount (-allow-other)
+sudo MOUNTPOINT/.cachefs/list-open-files    # the same for the mount (--allow-other)
 sudo perl < MOUNTPOINT/.cachefs/list-open-files  # the same for the mount, also
-                                 # without -allow-other and without installing it
+                                 # without --allow-other and without installing it
 scripts/cachefs-ino CACHE INO -m MOUNTPOINT -b BACKING
                                  # or: scripts/cachefs-ino CACHE/meta/xxx/INO
                                  # file behind an inode number from the log
@@ -152,7 +157,7 @@ FLAT=1000 test/stress-race.sh                      # files and dirs shuffled by 
 FLAT=100 BACKING=/mnt/sshfs test/stress-race.sh    # backing on another file system
 ```
 
-The script builds cachefs, mounts with `-debug-slow-flush` and runs many `mv`
+The script builds cachefs, mounts with `--debug-slow-flush` and runs many `mv`
 of directories and `>>` to files in parallel over several rounds, several
 copies at a time. After `.cachefs/sync` the mount and BACKING must be the same
 (names, types, permissions, sizes, contents and mtime), also after unmount and
