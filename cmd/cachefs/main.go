@@ -5,12 +5,16 @@
 // Command cachefs mounts a FUSE file system that caches a slow
 // directory in a fast local one.
 //
-//	cachefs [flags] BACKING CACHE MOUNTPOINT
+//	cachefs [options] BACKING CACHE MOUNTPOINT
+//
+// Options are written --name (or -name), and may also come after the
+// positional arguments.
 package main
 
 import (
 	"flag"
 	"fmt"
+	"io"
 	"log"
 	"os"
 	"os/signal"
@@ -52,50 +56,65 @@ func main() {
 		resume     = flag.Bool("resume", false, "clear a pause kept from an earlier mount")
 	)
 	flag.Usage = func() {
-		fmt.Fprintf(os.Stderr, "usage: %s [flags] BACKING CACHE MOUNTPOINT\n", os.Args[0])
-		flag.PrintDefaults()
+		fmt.Fprintf(os.Stderr, "usage: %s [options] BACKING CACHE MOUNTPOINT\n\n", os.Args[0])
+		fmt.Fprintf(os.Stderr, "Options are written --name VALUE or --name=VALUE (-name works too);\n")
+		fmt.Fprintf(os.Stderr, "switch a default-on option off with --name=false.\n\n")
+		printDefaults(flag.CommandLine, os.Stderr)
 	}
-	flag.Parse()
+	// flag's own messages would name the options -name; print them here.
+	flag.CommandLine.Init(os.Args[0], flag.ContinueOnError)
+	flag.CommandLine.SetOutput(io.Discard)
+	flag.CommandLine.Usage = func() {}
+	args, err := parseArgs(flag.CommandLine, os.Args[1:])
+	if err == flag.ErrHelp {
+		flag.Usage()
+		return
+	}
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "cachefs: %s\n", longOptionMsg(err.Error()))
+		fmt.Fprintf(os.Stderr, "Try '%s --help'.\n", os.Args[0])
+		os.Exit(2)
+	}
 	if *version {
 		fmt.Println("cachefs", cfs.VersionString())
 		return
 	}
-	if flag.NArg() != 3 {
+	if len(args) != 3 {
 		flag.Usage()
 		os.Exit(2)
 	}
 	nofile := cfs.RaiseNofile()
 	bs, err := cfs.ParseSize(*blockSize)
 	if err != nil || bs < 4096 || bs%4096 != 0 {
-		log.Fatalf("bad -block-size %q", *blockSize)
+		log.Fatalf("bad --block-size %q", *blockSize)
 	}
 	cs, cpct, err := cfs.ParseCacheSize(*cacheSize)
 	if err != nil {
-		log.Fatalf("bad -cache-size %q", *cacheSize)
+		log.Fatalf("bad --cache-size %q", *cacheSize)
 	}
 	ma, err := cfs.ParseSize(*maxAhead)
 	if err != nil || ma <= 0 {
-		log.Fatalf("bad -stream-max-ahead %q", *maxAhead)
+		log.Fatalf("bad --stream-max-ahead %q", *maxAhead)
 	}
 	if *pfJobs < 1 || *pfJobs > 64 {
-		log.Fatalf("bad -prefetch-jobs %d (1..64)", *pfJobs)
+		log.Fatalf("bad --prefetch-jobs %d (1..64)", *pfJobs)
 	}
 	if !(*coldInsert >= 0 && *coldInsert <= 1) {
-		log.Fatalf("bad -prefetch-cold-insert %v (0..1)", *coldInsert)
+		log.Fatalf("bad --prefetch-cold-insert %v (0..1)", *coldInsert)
 	}
 	rate, err := cfs.ParseSize(*pfRate)
 	if err != nil {
-		log.Fatalf("bad -prefetch-rate %q", *pfRate)
+		log.Fatalf("bad --prefetch-rate %q", *pfRate)
 	}
 	ci := *coldInsert
 	if ci == 0 {
 		ci = -1 // Config: 0 is the default, negative is 0
 	}
 
-	mnt := absMount(flag.Arg(2))
+	mnt := absMount(args[2])
 	c, err := cfs.New(cfs.Config{
-		Backing:        flag.Arg(0),
-		CacheDir:       flag.Arg(1),
+		Backing:        args[0],
+		CacheDir:       args[1],
 		BlockSize:      bs,
 		CacheSize:      cs,
 		CachePercent:   cpct,
@@ -132,7 +151,7 @@ func main() {
 		AttrTimeout:     ttl,
 		NegativeTimeout: ttl,
 		MountOptions: fuse.MountOptions{
-			FsName:      flag.Arg(0),
+			FsName:      args[0],
 			Name:        "cachefs",
 			AllowOther:  *allowOther,
 			Options:     []string{"default_permissions"},
@@ -142,14 +161,14 @@ func main() {
 		},
 		NullPermissions: true,
 	}
-	server, err := fs.Mount(flag.Arg(2), c.Root(), opts)
+	server, err := fs.Mount(args[2], c.Root(), opts)
 	if err != nil {
 		log.Fatalf("mount: %v", err)
 	}
 	c.Start()
-	log.Printf("cachefs %s: backing: %s", cfs.VersionString(), flag.Arg(0))
-	log.Printf("cachefs %s: cache: %s", cfs.VersionString(), flag.Arg(1))
-	log.Printf("cachefs %s: mounted: %s", cfs.VersionString(), flag.Arg(2))
+	log.Printf("cachefs %s: backing: %s", cfs.VersionString(), args[0])
+	log.Printf("cachefs %s: cache: %s", cfs.VersionString(), args[1])
+	log.Printf("cachefs %s: mounted: %s", cfs.VersionString(), args[2])
 	if n := nofile; n < 1<<18 {
 		log.Printf("open files limit %d: at most about %d files can be open at once (raise the hard limit, e.g. LimitNOFILE= or ulimit -Hn)", n, n/2)
 	}

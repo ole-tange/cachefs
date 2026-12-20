@@ -12,7 +12,7 @@ point), where reading fetches only the blocks that are actually used, and where
 writing goes to the cache and is only later written to backing (write-behind).
 
 ```
-cachefs [flags] BACKING CACHE MOUNTPOINT
+cachefs [options] BACKING CACHE MOUNTPOINT
 ```
 
 ## Requirements
@@ -21,17 +21,17 @@ cachefs [flags] BACKING CACHE MOUNTPOINT
 |---|---|
 | Cache parts of files (`tail -n 10` fetches only the tail) | Block bitmap per file, 1 MiB blocks, sparse cache files |
 | Renaming directories keeps the cache | The cache mirrors the name tree in `cache/data`; rename is a local rename. Meta is keyed on inode, not path |
-| Write-behind | Journal of operations, replayed after `-flush-delay`. Operations on related paths run in order, independent ones in parallel (`-flush-jobs`) |
+| Write-behind | Journal of operations, replayed after `--flush-delay`. Operations on related paths run in order, independent ones in parallel (`--flush-jobs`) |
 | Only user of backing (v1) | The cache is authoritative while mounted; no invalidation along the way. Outside changes are only detected on first access after a remount (see *Check after remount*) |
-| Fast listings and stat | `readdir` and `stat` are answered from `cache/data` + meta header; the kernel caches listings (`FOPEN_CACHE_DIR`), names and attributes (`-ttl`) |
-| May read a bit too much | Whole blocks are fetched. Sequential reads get `-read-ahead` blocks in the background, streams a window that follows their tempo (see *Streaming and prefetch*). When a file is opened, the directories above it are listed in the background |
+| Fast listings and stat | `readdir` and `stat` are answered from `cache/data` + meta header; the kernel caches listings (`FOPEN_CACHE_DIR`), names and attributes (`--ttl`) |
+| May read a bit too much | Whole blocks are fetched. Sequential reads get `--read-ahead` blocks in the background, streams a window that follows their tempo (see *Streaming and prefetch*). When a file is opened, the directories above it are listed in the background |
 | Films and copies over a slow link | Streams are detected by their access pattern only and prefetched in the background, a lead in time ahead of the reader; client reads go first. Prefetched data that is not read yet enters the LRU near its cold end |
 | Not root | Everything works without root; things that need root (chown, mknod) are stored in meta and shown correctly |
 | No xattrs on the cache file system | All internal information lives in `cache/meta` |
 | Generic backing | Backing is only used via ordinary POSIX calls |
 | Unmount with unwritten data | Journal and dirty blocks are on disk; the next mount continues |
 | Buttons: background flush, blocking flush, pause | `/.cachefs/flush`, `/.cachefs/sync`, `/.cachefs/pause`, `/.cachefs/resume` |
-| Check the cache after remount, only on access | The first `open` of a file and the first `readdir` of a directory in a mount compare mtime, ctime, size and inode with backing; `-offline` turns it off |
+| Check the cache after remount, only on access | The first `open` of a file and the first `readdir` of a directory in a mount compare mtime, ctime, size and inode with backing; `--offline` turns it off |
 
 ## Layout of the cache directory
 
@@ -284,7 +284,7 @@ just before the new position are cached. A candidate does not need to start at
 offset 0: a player that resumes a film reads the header, the index at the end,
 and then streams from the middle – the third candidate becomes a stream, with
 no history needed. A candidate that reads sequentially gets the ordinary
-`-read-ahead` (`read_ahead` blocks after its last read, in the background; one
+`--read-ahead` (`read_ahead` blocks after its last read, in the background; one
 block on a link slower than 512 KiB/s). A stream without reads for 10 s is
 idle and gets nothing more; after 60 s it is forgotten.
 
@@ -329,7 +329,7 @@ chunks, not single blocks, and a read never goes beyond the window.
   `jobs`. On a slow link (500 KB/s or less, 300 ms) that is one read of one block at
   a time: more reads do not add bandwidth there, but would delay the next
   client read, and a seek waits for at most one block (hence the advice of a
-  small `-block-size` on such mounts).
+  small `--block-size` on such mounts).
 * Client reads go first: they never wait for a worker, and while one fetches,
   workers hold back chunks whose deadline is more than 2 chunk times away.
 * Workers are started as needed, up to `jobs`, and exit after 5 s without
@@ -358,14 +358,14 @@ values are not kept across mounts.
 | Key | Flag | Default | Meaning |
 |---|---|---|---|
 | `enabled` | | `1` | prefetch at all (also the read-ahead) |
-| `stream` | `-stream` | `1` | stream detection and windows; `0` leaves only the read-ahead |
-| `read_ahead` | `-read-ahead` | `2` | blocks after a sequential read; smallest window |
-| `lead` | `-stream-lead` | `65s` | lead in time of a paced stream |
-| `max_ahead` | `-stream-max-ahead` | `256M` | largest window of one stream |
-| `jobs` | `-prefetch-jobs` | `4` | prefetch reads at a time, all streams |
-| `cold_insert` | `-prefetch-cold-insert` | `0.9` | where prefetched data enters the LRU |
-| `rate` | `-prefetch-rate` | `0` | cap of all prefetch in bytes/s; 0 = none |
-| `close_grace` | `-prefetch-close-grace` | `auto` | prefetch after the last close; `auto` (0) = max(5 s, 20 × latency) |
+| `stream` | `--stream` | `1` | stream detection and windows; `0` leaves only the read-ahead |
+| `read_ahead` | `--read-ahead` | `2` | blocks after a sequential read; smallest window |
+| `lead` | `--stream-lead` | `65s` | lead in time of a paced stream |
+| `max_ahead` | `--stream-max-ahead` | `256M` | largest window of one stream |
+| `jobs` | `--prefetch-jobs` | `4` | prefetch reads at a time, all streams |
+| `cold_insert` | `--prefetch-cold-insert` | `0.9` | where prefetched data enters the LRU |
+| `rate` | `--prefetch-rate` | `0` | cap of all prefetch in bytes/s; 0 = none |
+| `close_grace` | `--prefetch-close-grace` | `auto` | prefetch after the last close; `auto` (0) = max(5 s, 20 × latency) |
 
 `status` shows `demand_fetch_bytes` and `prefetch_bytes` (what was fetched for
 clients and ahead of them), `prefetch_used_bytes` and `prefetch_wasted_bytes`
@@ -429,10 +429,10 @@ records (`compacted_ops`).
 
 ### Parallel flush
 
-The flusher hands records to up to `-flush-jobs` (default 8) workers. It picks
+The flusher hands records to up to `--flush-jobs` (default 8) workers. It picks
 the oldest record among the first `jobs × 64` pending ones that
 
-* is ready: older than `-flush-delay` and not paused, or covered by a
+* is ready: older than `--flush-delay` and not paused, or covered by a
   `sync`/`flush` (the first record that is not ready stops the search),
 * is not waiting for a retry after an error,
 * does not touch a path that is the same as, above or below a path in an older
@@ -565,7 +565,7 @@ logged with the command that lists them all. That runs the control file
 `list-open-files` (the same program; without arguments it looks at the file
 system it is on, and read from stdin at the mount point cachefs put in it) as
 root: `sudo MOUNT/.cachefs/list-open-files`. Root cannot open files in a mount
-without `-allow-other`, so then the user's shell reads the program and root's
+without `--allow-other`, so then the user's shell reads the program and root's
 perl runs it: `sudo perl < MOUNT/.cachefs/list-open-files`. `make install`
 installs it as `list-open-files PATH`, for any file system. It exits 1 if
 something keeps the file system busy, else 0.
@@ -623,12 +623,12 @@ times is logged once as renumbering.
 Backings with 1-second timestamps (sshfs) cannot see a change made in the same
 second as the cache last saw the file or directory, if the size is the same.
 
-`-offline` turns the check off, so the cache is used without asking backing.
+`--offline` turns the check off, so the cache is used without asking backing.
 
 ### Near-line
 
-`-nearline` puts cachefs in front of disks that spin down. Backing counts as
-*awake* for `-nearline-awake` (default 1 minute) after it was last touched,
+`--nearline` puts cachefs in front of disks that spin down. Backing counts as
+*awake* for `--nearline-awake` (default 1 minute) after it was last touched,
 else as *asleep*. While asleep, nothing that can wait touches backing:
 
 * the flusher starts no record (as if paused), and deferred snapshots wait,
@@ -642,7 +642,7 @@ What a client needs and the cache does not have – a block that is not cached
 listed, a listing – touches backing. Just before, backing is marked awake and,
 unless paused, every record in the journal is made due at once (as by
 `flush`), so all changes are written while the disks spin. While awake,
-records follow `-flush-delay` as usual, and each record the flusher finishes
+records follow `--flush-delay` as usual, and each record the flusher finishes
 keeps backing awake. `sync` writes at once, as always. Not avoided: the
 `stat` of the backing root at mount and `statfs` (at most every 30 s), which
 normally need no disk access. `status` shows `nearline` (asleep, or how long
@@ -650,7 +650,7 @@ it is still awake) and `nearline_wakes`.
 
 ## Eviction
 
-The cache is kept below `-cache-size`. That is a size (`1M`, `0.1G`, `0.01T`)
+The cache is kept below `--cache-size`. That is a size (`1M`, `0.1G`, `0.01T`)
 or a percentage (default `50%`) of the free space in CACHE plus what is
 already cached. So an empty cache gets half the free space, and on a full disk
 the cache shrinks to half of what it holds. A percentage is recomputed every
@@ -683,7 +683,7 @@ stream.
 
 ## The control directory `/.cachefs`
 
-Hidden in listings (the name can be changed with `-ctl-name`). Read the files
+Hidden in listings (the name can be changed with `--ctl-name`). Read the files
 with `cat`:
 
 | File | Effect |
@@ -717,7 +717,7 @@ SIGUSR1 writes a goroutine dump to the log.
 
 The version is the number in `VERSION` (YYYYMMDD of the day, or the next free
 number), which `make bump` sets and the Makefile builds into the binary.
-Without it the git revision is used. It is shown by `cachefs -version`, in
+Without it the git revision is used. It is shown by `cachefs --version`, in
 `/.cachefs/version`, in `status` and in the log at mount.
 
 ## Running without root
