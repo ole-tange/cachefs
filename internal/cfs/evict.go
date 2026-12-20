@@ -38,7 +38,7 @@ func (fs *FS) evictLoop() {
 
 // kickEvict makes the evicter run now if the cache is over capacity.
 func (fs *FS) kickEvict() {
-	if fs.cachedBlocks.Load()*fs.bs <= fs.capacity {
+	if fs.cachedBlocks.Load()*fs.bs <= fs.capacity.Load() {
 		return
 	}
 	select {
@@ -48,7 +48,7 @@ func (fs *FS) kickEvict() {
 }
 
 func (fs *FS) evictIfNeeded() {
-	if fs.cachedBlocks.Load()*fs.bs <= fs.capacity {
+	if fs.cachedBlocks.Load()*fs.bs <= fs.capacity.Load() {
 		return
 	}
 	low := fs.lowWater()
@@ -78,7 +78,7 @@ func (fs *FS) evictIfNeeded() {
 func (fs *FS) lowWater() int64 {
 	f := 1 - (1-fs.pf.coldInsert())/2
 	f = min(max(f, 0.9), 0.99)
-	return int64(float64(fs.capacity) * f)
+	return int64(float64(fs.capacity.Load()) * f)
 }
 
 // evictExtent drops the clean blocks of one extent. It returns true if
@@ -135,4 +135,42 @@ func (fs *FS) evictExtent(k lruKey) (bool, int) {
 	}
 	fs.evictions.Add(int64(len(clean)))
 	return hasDirty, len(clean)
+}
+
+// percentCapacity is CachePercent of (free space in the cache directory
+// + what is already cached): with an empty cache that is a share of the
+// free space, and on a full disk a share of what the cache holds now.
+func (fs *FS) percentCapacity() (int64, error) {
+	var s unix.Statfs_t
+	if err := unix.Statfs(fs.cfg.CacheDir, &s); err != nil {
+		return 0, err
+	}
+	free := int64(s.Bavail) * int64(s.Bsize)
+	return int64(float64(free+fs.cachedBlocks.Load()*fs.bs) * fs.cfg.CachePercent / 100), nil
+}
+
+// capacityLoop recomputes a percentage capacity every CacheResize, so
+// the cache grows when space is freed on the disk and shrinks when
+// others fill it.
+func (fs *FS) capacityLoop() {
+	defer fs.wg.Done()
+	t := time.NewTicker(fs.cfg.CacheResize)
+	defer t.Stop()
+	for {
+		select {
+		case <-fs.stop:
+			return
+		case <-t.C:
+		}
+		c, err := fs.percentCapacity()
+		if err != nil {
+			fs.log.Printf("cache capacity: %v", err)
+			continue
+		}
+		old := fs.capacity.Swap(c)
+		if d := c - old; d > old/20 || -d > old/20 {
+			fs.log.Printf("cache capacity %d MiB (was %d MiB)", c>>20, old>>20)
+		}
+		fs.kickEvict()
+	}
 }

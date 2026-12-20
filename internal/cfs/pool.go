@@ -283,7 +283,7 @@ func (p *prefetcher) coldInsert() float64 {
 func (p *prefetcher) capLocked(s *stream) int64 {
 	c := p.set.maxAhead
 	n := max(p.activeLocked(time.Now()), 1)
-	c = min(c, int64((1-p.set.coldInsert)*float64(p.fs.capacity)/2)/int64(n))
+	c = min(c, int64((1-p.set.coldInsert)*float64(p.fs.capacity.Load())/2)/int64(n))
 	if s.wasteCap > 0 {
 		c = min(c, s.wasteCap)
 	}
@@ -953,7 +953,7 @@ func (p *prefetcher) claimLocked(now time.Time) (pfJob, bool, time.Duration) {
 	if p.running >= p.inflightLocked() {
 		return pfJob{}, false, 0
 	}
-	if fs := p.fs; fs.cachedBlocks.Load()*fs.bs > fs.capacity {
+	if fs := p.fs; fs.cachedBlocks.Load()*fs.bs > fs.capacity.Load() {
 		// The evicter has not caught up: no new prefetch until it
 		// has made room.
 		fs.kickEvict()

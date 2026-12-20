@@ -27,7 +27,7 @@ func main() {
 	log.SetOutput(cfs.NewLogger(os.Stderr).Writer())
 	var (
 		blockSize  = flag.String("block-size", "1M", "cache block size")
-		cacheSize  = flag.String("cache-size", "0", "max cached data (0 = 50% of free space in CACHE)")
+		cacheSize  = flag.String("cache-size", "50%", "max cached data: a size (1M, 0.1G, 0.01T) or a percentage of free space in CACHE + already cached, rechecked every minute")
 		readAhead  = flag.Int("read-ahead", 2, "blocks fetched in the background after a sequential read")
 		stream     = flag.Bool("stream", true, "detect streaming readers and prefetch ahead of them")
 		lead       = flag.Duration("stream-lead", 65*time.Second, "wanted lead in time for a stream with a tempo of its own")
@@ -67,7 +67,7 @@ func main() {
 	if err != nil || bs < 4096 || bs%4096 != 0 {
 		log.Fatalf("bad -block-size %q", *blockSize)
 	}
-	cs, err := cfs.ParseSize(*cacheSize)
+	cs, cpct, err := cfs.ParseCacheSize(*cacheSize)
 	if err != nil {
 		log.Fatalf("bad -cache-size %q", *cacheSize)
 	}
@@ -96,6 +96,7 @@ func main() {
 		CacheDir:       flag.Arg(1),
 		BlockSize:      bs,
 		CacheSize:      cs,
+		CachePercent:   cpct,
 		ReadAhead:      *readAhead,
 		NoStream:       !*stream,
 		StreamLead:     *lead,

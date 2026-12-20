@@ -49,7 +49,7 @@ cachefs [flags] BACKING CACHE MOUNTPOINT
 | Flag | Default | Meaning |
 |---|---|---|
 | `-block-size` | `1M` | block size (cannot be changed for an existing cache) |
-| `-cache-size` | `0` | max cached data; 0 = 50 % of the free space in CACHE |
+| `-cache-size` | `50%` | max cached data: a size (`1M`, `0.1G`, `0.01T`) or a percentage (`25%`) of the free space in CACHE plus what the cache already holds, recomputed every minute; `0` = `50%` |
 | `-read-ahead` | `2` | blocks prefetched in the background after a sequential read; also the smallest stream window |
 | `-stream` | `true` | detect streaming readers (players, copies) and prefetch ahead of them |
 | `-stream-lead` | `65s` | wanted lead in time for a stream that reads at a tempo of its own (a player) |
