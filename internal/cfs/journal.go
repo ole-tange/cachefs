@@ -65,6 +65,14 @@ type Record struct {
 	// NW: the rename target did not exist (a new name). Only then can
 	// the rename be merged with a later one.
 	NW bool `json:"nw,omitempty"`
+	// RIno is the cache inode of the object a rename replaced (0: none,
+	// unknown, or not a regular file or directory).
+	RIno uint64 `json:"ri,omitempty"`
+	// Cancel and X are records compaction cancelled (they become noops)
+	// and rewrote together with this one: written in the same line, so
+	// a torn write keeps all of it or none. Only on disk.
+	Cancel []uint64  `json:"c,omitempty"`
+	X      []*Record `json:"x,omitempty"`
 
 	// In memory only, for the parallel flusher.
 	state     int       // recIdle, recRunning or recApplied
@@ -152,6 +160,19 @@ func OpenJournal(dir string) (*Journal, error) {
 			if r.Seq >= j.nextSeq {
 				j.nextSeq = r.Seq + 1
 			}
+			// Done whatever the seq of the line itself: the records
+			// it names may be younger than what is applied.
+			for _, s := range r.Cancel {
+				if i, ok := bySeq[s]; ok {
+					j.pending[i] = &Record{Seq: s, Op: OpNoop}
+				}
+			}
+			for _, x := range r.X {
+				if i, ok := bySeq[x.Seq]; ok {
+					j.pending[i] = x
+				}
+			}
+			r.Cancel, r.X = nil, nil
 			if r.Seq > j.applied {
 				rr := r
 				if i, ok := bySeq[r.Seq]; ok {
@@ -196,6 +217,8 @@ func OpenJournal(dir string) (*Journal, error) {
 	}
 	w := bufio.NewWriter(f)
 	for _, r := range j.pending {
+		// What compaction at load cancelled is not written at all.
+		r.Cancel, r.X = nil, nil
 		b, _ := json.Marshal(r)
 		w.Write(b)
 		w.WriteByte('\n')
@@ -236,6 +259,7 @@ func (j *Journal) Append(r *Record) error {
 	r.Seq = j.nextSeq
 	j.nextSeq++
 	b, err := json.Marshal(r)
+	r.Cancel, r.X = nil, nil // written; a later rewrite need not repeat them
 	if err != nil {
 		return err
 	}
@@ -285,18 +309,44 @@ var noCompactOnAppend bool
 // compactWindow bounds how far back a merge partner is searched.
 const compactWindow = 20000
 
-// compact tries to fold rename r (B -> C) into the record that put the
+// utimesWindow is the same for utimes, which is cheap to replay but
+// frequent (rsync -t, touch on a whole tree): each search of the full
+// window would cost about 0.3 ms.
+const utimesWindow = 1000
+
+// compact tries to save records: see compactRemove, compactReplace,
+// compactUtimes and compactRename. It reports whether r was absorbed
+// (it is not to be appended). Caller holds j.mu.
+func (j *Journal) compact(r *Record) bool {
+	switch r.Op {
+	case OpUnlink, OpRmdir:
+		return j.compactRemove(r)
+	case OpUtimes:
+		return j.compactUtimes(r)
+	case OpRename:
+		if j.compactReplace(r) {
+			return false // r stays, carrying the cancellation
+		}
+		return j.compactRename(r)
+	}
+	return false
+}
+
+// compactRename tries to fold rename r (B -> C) into the record that put the
 // object at B: a create at B becomes a create at C, a rename A -> B
 // becomes A -> C, and C -> B followed by B -> C cancels out. This is only
 // done when no record in between touches A, B or C (or anything inside
-// or above them), so nobody could have seen the difference, and when B
-// was a new name, so the earlier rename did not replace anything there.
+// or above them), so nobody could have seen the difference, when B
+// was a new name, so the earlier rename did not replace anything there,
+// and when C was a new name or is known to be another file.
 // It reports whether r was absorbed. Caller holds j.mu.
-func (j *Journal) compact(r *Record) bool {
-	if r.Op == OpUnlink || r.Op == OpRmdir {
-		return j.compactRemove(r)
+func (j *Journal) compactRename(r *Record) bool {
+	if r.Flags != 0 || r.P == r.P2 {
+		return false
 	}
-	if r.Op != OpRename || r.Flags != 0 || r.P == r.P2 {
+	if !r.NW && (r.RIno == 0 || r.RIno == r.Ino) {
+		// C existed and may be another name of the same file, which
+		// makes B -> C do nothing (rename(2)), but A -> C not.
 		return false
 	}
 	b, c := r.P, r.P2
@@ -319,6 +369,10 @@ func (j *Journal) compact(r *Record) bool {
 		case (k.Op == OpMknod || k.Op == OpMkdir || k.Op == OpSymlink) && k.P == b && r.NW:
 			// A create cannot replace an existing C.
 		default:
+			return false
+		}
+		if a != "" && a != c && related(a, c) {
+			// A -> C would move a directory into or onto itself.
 			return false
 		}
 		if a != "" {
@@ -354,56 +408,137 @@ func (j *Journal) compact(r *Record) bool {
 	return false
 }
 
+// compactUtimes merges utimes r into the previous utimes of the same
+// object, when no record in between touches the object (by path, also
+// above or below it, or by inode): only the last times count, and
+// nobody can have seen the earlier ones in backing. The earlier record
+// keeps its place (so a file touched over and over still gets flushed)
+// and gets the new times; a time r leaves alone stays as it was.
+// It reports whether r was absorbed. Caller holds j.mu.
+func (j *Journal) compactUtimes(r *Record) bool {
+	lo := len(j.pending) - utimesWindow
+	if lo < 0 {
+		lo = 0
+	}
+	for i := len(j.pending) - 1; i >= lo; i-- {
+		k := j.pending[i]
+		if !touches(k, r.P) && (r.Ino == 0 || k.Ino != r.Ino) {
+			continue
+		}
+		if k.Op != OpUtimes || k.P != r.P || k.Ino != r.Ino || k.state != recIdle {
+			return false
+		}
+		if !r.AOmit {
+			k.Atime, k.AOmit = r.Atime, false
+		}
+		if !r.MOmit {
+			k.Mtime, k.MOmit = r.Mtime, false
+		}
+		j.merged++
+		j.rewrite(k)
+		return true
+	}
+	return false
+}
+
+// Kinds of removal compaction follows an object back for.
+const (
+	rmUnlink  = iota // unlink: a file, symlink, device, ... or one name of it
+	rmRmdir          // rmdir: a directory
+	rmReplace        // rename onto it: either
+)
+
 // compactRemove handles unlink/rmdir r: if the object it removes was
 // put there by a record still waiting in the queue, it never needs to
 // exist in backing, and that record, r and everything in between that
 // is only about the object go. "seq 153 > tmp/153; rm tmp/153" then
 // costs nothing to flush, also when the file was renamed or its
-// directory was moved in between.
+// directory was moved in between. See removable.
+// It reports whether r was absorbed. Caller holds j.mu.
+func (j *Journal) compactRemove(r *Record) bool {
+	kind := rmUnlink
+	if r.Op == OpRmdir {
+		kind = rmRmdir
+	}
+	drop, conv, ok := j.removable(r.P, r.Ino, kind, 0)
+	if !ok {
+		return false
+	}
+	j.cancel(nil, drop, conv)
+	return true
+}
+
+// compactReplace handles a rename r onto an existing name: for the
+// object it replaced that is the same as an unlink, so the object's
+// life in the queue is cancelled as for an unlink (see removable) when
+// it began there. r stays: it now moves onto a name that is free in
+// backing at that point, or replaces what was there before the
+// object. "write tmp; mv cur cur.old; mv tmp cur" again and again
+// while backing is far behind sends only the last versions. It reports
+// whether something was cancelled. Caller holds j.mu.
+func (j *Journal) compactReplace(r *Record) bool {
+	// RENAME_NOREPLACE never replaces, RENAME_EXCHANGE keeps both,
+	// RENAME_WHITEOUT leaves something behind.
+	if r.NW || r.Flags != 0 || related(r.P, r.P2) {
+		return false
+	}
+	drop, conv, ok := j.removable(r.P2, r.RIno, rmReplace, r.Ino)
+	if !ok {
+		return false
+	}
+	j.cancel(r, drop, conv)
+	return true
+}
+
+// removable follows the object that is at path p after the last record
+// back through the queue, to find out whether its whole life there can
+// be cancelled. ino is its inode (0: unknown). For rmReplace, src is
+// the inode of the object that replaces it (0: unknown), which must be
+// another one.
 //
-// The object is followed back through the journal by its path, which
-// is exact as the journal's order is the cache's order: a rename that
-// moved it (or a directory above it) gives the path it had before.
-// Its inode, where the records have one, must agree. Walking back from
-// r, a record that touches the object's path at that point
+// The object is followed back by its path, which is exact as the
+// journal's order is the cache's order: a rename that moved it (or a
+// directory above it) gives the path it had before. Its inode, where
+// the records have one, must agree. Walking back, a record that touches
+// the object's path at that point
 //
 //   - changes the object (data, chmod, chown, utimes, xattrs): dropped
 //   - moved the object there (rename X -> P onto a new name): dropped,
 //     the object was at X before
+//   - moved the object there over another object (rename X -> P that
+//     replaced something): becomes an unlink (rmdir) of P, which is
+//     what it did to the object that was there; it is dropped instead
+//     if the record touching P before it removes P (P is then free)
 //   - moved a directory above it: kept, the object was below the old
 //     name before
 //   - changes a directory above it (chmod, utimes, ...): kept
-//   - created it (mknod/symlink for unlink, mkdir for rmdir): dropped,
-//     and the search ends: the object never reaches backing
-//   - linked it there (link P -> X, for unlink): if no change of the
-//     object was in between, only this name never needs to exist: the
-//     link and the renames of the name go, the file stays under X
+//   - created it (mknod/symlink for unlink, mkdir for rmdir, any of
+//     them for rmReplace): dropped, and the search ends: the object
+//     never reaches backing
+//   - linked it there (link P -> X, for a non-directory): if no change
+//     of the object was in between, only this name never needs to
+//     exist: the link and the renames of the name go, the file stays
+//     under X
 //
-// Anything else means no: a hard link to the object (the unlink only
-// removes one name), a rename that replaced something or swapped two
-// objects, records inside a removed directory, a record already
-// running or done (the create is on its way to backing, so the
-// removal must follow it), or a record about the same inode under a
-// name not followed. The only trace left in backing is that the
-// directory the object was in does not get a new mtime.
-// It reports whether r was absorbed. Caller holds j.mu.
-func (j *Journal) compactRemove(r *Record) bool {
-	cur := r.P
-	ino := r.Ino
-	create := OpMknod
-	if r.Op == OpRmdir {
-		create = OpMkdir
-	}
+// Anything else means no: a hard link to the object (the removal only
+// removes one name), a swap of two objects, records inside a removed
+// directory, a record already running or done (the create is on its
+// way to backing, so the removal must follow it), or a record about the
+// same inode under a name not followed.
+//
+// It returns the indexes of the records to drop (descending) and the
+// renames to rewrite as removals. Caller holds j.mu.
+func (j *Journal) removable(p string, ino uint64, kind int, src uint64) (drop []int, conv []*Record, ok bool) {
+	cur := p
 	sameIno := func(k *Record) bool {
-		return ino == 0 || k.Ino == 0 || k.Ino == ino
+		return (ino == 0 || k.Ino == 0 || k.Ino == ino) && (src == 0 || k.Ino != src)
 	}
 	lo := len(j.pending) - compactWindow
 	if lo < 0 {
 		lo = 0
 	}
-	var drop []int     // descending order
+	var over []int     // renames that replaced something, descending
 	changed := false   // drop has a change of the object
-	renamed := false   // drop has a rename
 	elsewhere := false // a record about the inode under another name
 	for i := len(j.pending) - 1; i >= lo; i-- {
 		k := j.pending[i]
@@ -414,85 +549,167 @@ func (j *Journal) compactRemove(r *Record) bool {
 			continue
 		}
 		if k.state != recIdle {
-			return false
+			return nil, nil, false
 		}
 		switch {
 		case k.P == cur && k.P2 == "" && isChange(k.Op):
 			if !sameIno(k) {
-				return false
+				return nil, nil, false
 			}
 			drop = append(drop, i)
 			changed = true
 		case k.Op == OpRename && k.P2 == cur:
-			// Not onto an existing object (it would have to be
-			// removed instead), not a swap (the other object moves
-			// too).
-			if !plainRename(k) || !k.NW || related(k.P, cur) || !sameIno(k) {
-				return false
+			// Not a swap (the other object moves too).
+			if !plainRename(k) || related(k.P, cur) || !sameIno(k) {
+				return nil, nil, false
 			}
-			drop = append(drop, i)
-			renamed = true
+			if k.NW {
+				drop = append(drop, i)
+			} else {
+				over = append(over, i)
+			}
 			cur = k.P
 		case k.Op == OpRename && strictlyBelow(cur, k.P2):
 			// A directory above it was moved.
 			if !plainRename(k) || related(k.P, cur) {
-				return false
+				return nil, nil, false
 			}
 			cur, _ = replacePrefix(cur, k.P2, k.P)
 		case k.P2 == "" && strictlyBelow(cur, k.P) && isChange(k.Op) && k.Op != OpData:
 			// A change of a directory above it.
-		case k.P == cur && k.P2 == "" && (k.Op == create || k.Op == OpSymlink && r.Op == OpUnlink):
+		case k.P == cur && k.P2 == "" && isCreate(k.Op, kind):
 			// Created here. A hard link made under a name we did not
 			// follow would show up with the same inode.
 			if elsewhere || !sameIno(k) {
-				return false
+				return nil, nil, false
 			}
 			drop = append(drop, i)
-			j.cancel(drop, renamed)
-			return true
-		case k.Op == OpLink && k.P == cur && r.Op == OpUnlink:
+			drop, conv = j.removals(drop, over, k.Op == OpMkdir)
+			return drop, conv, true
+		case k.Op == OpLink && k.P == cur && kind != rmRmdir:
 			// A second name, removed again. The file itself stays
 			// (under k.P2), so a change of it made via this name must
-			// still reach backing.
-			if changed || !sameIno(k) {
-				return false
+			// still reach backing. For a rename the file it moves must
+			// be known to be another one.
+			if changed || !sameIno(k) || kind == rmReplace && (src == 0 || k.Ino == 0) {
+				return nil, nil, false
+			}
+			// A rename "over" another name of the same file does
+			// nothing (rename(2)); with the file under two names that
+			// is only ruled out where the rename knows it replaced
+			// another one.
+			for _, o := range over {
+				if j.pending[o].RIno == 0 {
+					return nil, nil, false
+				}
 			}
 			drop = append(drop, i)
-			j.cancel(drop, renamed)
-			return true
+			drop, conv = j.removals(drop, over, false)
+			return drop, conv, true
 		default:
-			return false
+			return nil, nil, false
+		}
+	}
+	return nil, nil, false
+}
+
+// isCreate reports whether op creates an object removal kind removes.
+func isCreate(op string, kind int) bool {
+	switch op {
+	case OpMknod, OpSymlink:
+		return kind != rmRmdir
+	case OpMkdir:
+		return kind != rmUnlink
+	}
+	return false
+}
+
+// removals turns the renames in over, which moved the object onto a
+// name over another object, into removals of that name (rmdir if the
+// object is a directory: what it replaced was one too). A rename whose
+// target is already free (the record touching it before is a removal
+// of it, as one made here earlier) is dropped instead. It returns drop
+// with those added, descending, and the new records. Caller holds j.mu.
+func (j *Journal) removals(drop, over []int, dir bool) ([]int, []*Record) {
+	var conv []*Record
+	for _, i := range over {
+		k := j.pending[i]
+		if j.freeBefore(i, k.P2) {
+			drop = append(drop, i)
+			continue
+		}
+		op := OpUnlink
+		if dir {
+			op = OpRmdir
+		}
+		conv = append(conv, &Record{Seq: k.Seq, Time: k.Time, Op: op, P: k.P2, Ino: k.RIno, Pd: k.P2d})
+	}
+	if len(over) > 0 {
+		sort.Sort(sort.Reverse(sort.IntSlice(drop)))
+	}
+	return drop, conv
+}
+
+// freeBefore reports whether nothing is at p in backing just before
+// pending record i: the newest record before it that touches p removes
+// p. Caller holds j.mu.
+func (j *Journal) freeBefore(i int, p string) bool {
+	lo := i - compactWindow
+	if lo < 0 {
+		lo = 0
+	}
+	for i--; i >= lo; i-- {
+		k := j.pending[i]
+		if touches(k, p) {
+			return (k.Op == OpUnlink || k.Op == OpRmdir) && k.P == p
 		}
 	}
 	return false
 }
 
-// cancel drops the pending records at idx (descending; the last one
-// put the object there) together with the record being appended.
+// cancel drops the pending records at idx (descending) and replaces
+// the renames conv names by their new versions. r is the record being
+// appended that stays (a rename that replaced the object), or nil if it
+// is absorbed.
 //
-// The noops are written in one write. Should only a part of it survive
-// a crash, what is left must still be replayable. Changes of a missing
-// file are harmless, so the create is cancelled first. But a rename of
-// a missing file never succeeds, so when renames are among them, the
-// create goes last: a crash may then leave an object nobody removes,
-// but not a record that blocks the journal. Caller holds j.mu.
-func (j *Journal) cancel(idx []int, originLast bool) {
-	var b []byte
-	add := func(x *Record) {
-		l, _ := json.Marshal(&Record{Seq: x.Seq, Time: x.Time, Op: OpNoop})
-		b = append(append(b, l...), '\n')
+// All of it is written in one line: the line of r, or else a rewritten
+// record or a noop that carries the rest. Should only part of the line
+// survive a crash, the loader ignores the whole line, so the journal is
+// as before. Caller holds j.mu.
+func (j *Journal) cancel(r *Record, idx []int, conv []*Record) {
+	seqs := make([]uint64, len(idx))
+	for n, d := range idx {
+		seqs[n] = j.pending[d].Seq
 	}
-	origin := idx[len(idx)-1]
-	if !originLast {
-		add(j.pending[origin])
+	if r != nil {
+		r.Cancel, r.X = seqs, conv
+	} else {
+		var line *Record
+		switch {
+		case len(conv) > 0:
+			c := *conv[0]
+			line = &c
+			line.X = conv[1:]
+			line.Cancel = seqs
+		default:
+			line = &Record{Seq: seqs[0], Time: j.pending[idx[0]].Time, Op: OpNoop}
+			line.Cancel = seqs[1:]
+		}
+		if len(line.X) == 0 {
+			line.X = nil
+		}
+		j.rewrite(line)
 	}
-	for _, d := range idx[:len(idx)-1] {
-		add(j.pending[d]) // newest first
+	bySeq := map[uint64]*Record{}
+	for _, c := range conv {
+		bySeq[c.Seq] = c
 	}
-	if originLast {
-		add(j.pending[origin])
+	for i, x := range j.pending {
+		if c := bySeq[x.Seq]; c != nil {
+			j.pending[i] = c
+			j.renames-- // it was a rename
+		}
 	}
-	j.rewriteRaw(b)
 	for _, d := range idx {
 		x := j.pending[d]
 		if x.Op == OpData && j.dataPend != nil {
@@ -505,7 +722,10 @@ func (j *Journal) cancel(idx []int, originLast bool) {
 		}
 		j.pending = append(j.pending[:d], j.pending[d+1:]...)
 	}
-	j.merged += int64(len(idx) + 1)
+	j.merged += int64(len(idx))
+	if r == nil {
+		j.merged++
+	}
 }
 
 // isChange reports whether op changes an object without changing any
