@@ -412,39 +412,74 @@ cache's order.
 A rename (B → C) is merged with the record that put the object at B, when no
 record in between touches A, B or C (or anything above or below them), so
 nobody can have seen the difference, and when no existing entry was replaced
-along the way (B was a new name at `A → B`, C a new name after `create B`):
+along the way (B was a new name at `A → B`, C a new name after `create B`, or,
+at `B → C`, C is known to be another file than the one moved: `rename(2)`
+between two names of one file does nothing):
 
 * `create B` + `B → C` becomes `create C`
-* `A → B` + `B → C` becomes `A → C`
+* `A → B` + `B → C` becomes `A → C` (not when C is A's directory or below A)
 * `C → B` + `B → C` cancel each other (the first becomes a `noop`, the second
   is not written)
+
+A utimes is merged into the previous utimes of the same object (same path and
+inode), when no record in between touches the object (its path, anything above
+or below it, its inode under another name): the earlier record keeps its place
+and gets the new times (a time the new one leaves alone stays). Above a
+directory, anything made or removed in it stops the merge, as it changes the
+directory's mtime. A stamp file touched once per cycle costs one utimes
+however many cycles wait. Only 1000 records back are searched (a utimes of a
+file not in the queue, as by `rsync -t`, would otherwise search the whole
+window).
 
 A file or directory that is created and removed again before it is flushed is
 never flushed: the create, the removal and everything in between that is only
 about the object go. A temp file that is written, renamed and deleted thousands
 of records later, while backing is far behind, never reaches backing; the only
-trace is that its directory in backing does not get a new mtime. From the
-`unlink` (`rmdir`) the object is followed back by its path, which is exact as
-the journal's order is the cache's order. Create, unlink and rmdir records
-carry the cache inode, which must agree with the records followed. Going back,
+trace is that its directory in backing does not get a new mtime. A rename onto
+an existing name removes what was there just like an unlink, so the same goes
+for the object it replaced: "write tmp; mv cur cur.old; mv tmp cur" over and
+over while backing is far behind sends only the last two versions. The rename
+itself stays.
+
+From the `unlink`, `rmdir` or replacing rename, the object is followed back by
+its path, which is exact as the journal's order is the cache's order. Create,
+unlink and rmdir records carry the cache inode, a rename the inode of what it
+moved and of what it replaced (`ri`); where known they must agree. Going back,
 a record that touches the object's path at that point
 
 * changes the object (data, chmod, chown, utimes, xattrs): dropped
 * moved it there (`X → P`, onto a new name): dropped, the object was at X
+* moved it there over another object (`X → P` replaced something, as
+  `mv cur cur.old` does each time): becomes `unlink P` (`rmdir P` for a
+  directory), which is what it did to the object that was there, at the same
+  place in the queue; it is dropped instead when the record touching P before
+  it is a removal of P (P is free then, as after the first such `unlink`)
 * moved a directory above it: kept, the object was below the old name
 * changes a directory above it (chmod, utimes, ...): kept
-* created it (`mknod`/`symlink`, `mkdir` for `rmdir`): dropped, done
+* created it (`mknod`/`symlink`, `mkdir` for `rmdir`, any of them for a
+  replacing rename): dropped, done
 * linked it there (`link P → X`) with no change via P in between: the link,
-  the renames of that name and the `unlink` go; the file stays under X
+  the renames of that name and the removal go; the file stays under X. A
+  rename over another name on the way must know (`ri`) that it replaced
+  another file, as `rename(2)` between two names of one file does nothing.
 
-Anything else keeps everything: a hard link to the object (the unlink only
-removes one name), a rename that replaced or swapped something, pending
-records inside a removed directory, a record about the same inode under
-another name, and above all a record that is running or done: once the create
-is on its way to backing, the removal must follow it. The noops are written in
-one write; if renames are among them, the create's noop is the last line, so a
-torn write can leave an object nobody removes, but never a rename of a missing
-file, which would block the journal.
+Anything else keeps everything: a hard link to the object (the removal only
+removes one name), a swap (`RENAME_EXCHANGE`), pending records inside a
+removed directory, a record about the same inode under another name, a
+replacing rename that moves the replaced object itself (two names of one
+file), and above all a record that is running or done (applied, not yet
+popped): once the create is on its way to backing, the removal must follow it.
+For the replaced object the rename stays and either moves onto a name that is
+free in backing at that point or replaces what was there before the object;
+backing ends up as without compaction.
+
+All of a compaction is written in one line: the record that stays (the
+replacing rename, or a rewritten one) or a `noop` carries the seqs it cancels
+(`c`) and the records it rewrites (`x`). A torn line is ignored when the journal
+is loaded, so a crash keeps either all of it or none, never a part that could
+leave a rename of a missing file or an object in the way of a later
+`RENAME_NOREPLACE`. The loader applies `c` and `x` whatever the line's own seq,
+as they may name records younger than what is applied.
 
 This happens when appending (at most 20000 records back are searched) and again
 when the journal is loaded. A changed record is written as a new line with the
@@ -784,8 +819,12 @@ random LRUs (cold extents, marker anywhere), refuse every truncation and every
 changed byte, check that a clean unmount and mount give the same LRU, cold
 segment and counters without the scan, that a crash or a stale, broken or
 foreign `lru.snap` leads to the scan with the counters of the meta files, and
-that `clean` is gone before the journal is opened. `make test-long` runs the
-random tests with 40 seeds.
+that `clean` is gone before the journal is opened. The compaction tests replay
+journals (random ones made from a model of the cache, and a real `.vidlist`
+updater's) in a model of backing, with and without compaction, with a flusher
+taking records out of order and restarts in between, and cut the journal at
+every line as a crash would: backing must end up the same. `make test-long`
+runs the random tests with 40 seeds.
 
 The prefetch tests replace the reads and opens of backing with a throttled
 version (a latency per call and one token bucket shared by all calls, so
@@ -821,10 +860,12 @@ read earlier, writes ahead of a stream, the rate cap and the control file.
   size, mtime and ctime is not detected.
 * **The first change in a large, unlisted directory** lists the whole directory
   from backing.
-* **Compaction** only merges renames and drops objects created and removed
-  before flush (not when a hard link, a replacing rename or a swap is in
-  between, or the create has been sent); other sequences are still replayed
-  against backing.
+* **Compaction** only merges renames and utimes and drops objects created and
+  removed (or replaced by a rename) before flush (not when a hard link or a swap
+  is in between, or the create has been sent); other sequences are still
+  replayed against backing. A journal with cancellations (`c`, `x`) must not be
+  loaded by a version older than 20261243, which would replay what they
+  cancel.
 * **Metadata is not evicted** – only file data. Placeholders for very large
   trees stay.
 * **Without hole punching** eviction cannot free space (logged). A fallback

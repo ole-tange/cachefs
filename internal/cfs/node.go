@@ -694,7 +694,11 @@ func (n *Node) Rename(ctx context.Context, name string, newParent fs.InodeEmbedd
 	if err := unix.Renameat2(unix.AT_FDCWD, cfs.cpath(src), unix.AT_FDCWD, cfs.cpath(dstRel), uint(flags)); err != nil {
 		return errnoOf(err)
 	}
-	cfs.j.Append(&Record{Op: OpRename, P: src, P2: dstRel, Flags: flags, Ino: regIno(&srcSt), Pd: n.ino(), P2d: np.ino(), NW: dstIsNew})
+	var rino uint64
+	if hasVictim {
+		rino = regIno(&victim)
+	}
+	cfs.j.Append(&Record{Op: OpRename, P: src, P2: dstRel, Flags: flags, Ino: regIno(&srcSt), Pd: n.ino(), P2d: np.ino(), NW: dstIsNew, RIno: rino})
 	if hasVictim {
 		cfs.removed(&victim, vh, vHasMeta)
 	}

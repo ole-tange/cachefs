@@ -1392,3 +1392,90 @@ func TestShortLivedFileIsNotFlushed(t *testing.T) {
 		})
 	}
 }
+
+// A list kept up to date the safe way, over and over while backing is
+// far behind: write .vidlist.PID, move .vidlist to .vidlist.old (over
+// the one before) and the new one into place with RENAME_NOREPLACE,
+// touch a stamp. Each replaced version never reaches backing, however
+// many cycles: only the last two do, the stamp gets one utimes. Also
+// when a sync comes in the middle, when the journal is written by an
+// older version (compacted at load) and when the replaced file is open.
+func TestReplacedFilesAreNotFlushed(t *testing.T) {
+	for _, mode := range []string{"append", "midsync", "oldjournal", "open"} {
+		t.Run(mode, func(t *testing.T) {
+			noCompactOnAppend = mode == "oldjournal"
+			defer func() { noCompactOnAppend = false }()
+			e := newEnv(t, Config{BlockSize: 16 << 10})
+			must(t, os.MkdirAll(e.b("video"), 0755))
+			must(t, os.WriteFile(e.b("video/.vidlist"), []byte("v0"), 0644))
+			must(t, os.WriteFile(e.b("video/.vidlist.old"), []byte("v-1"), 0644))
+			must(t, os.WriteFile(e.b("video/.vidlist.update"), nil, 0644))
+			must(t, os.WriteFile(e.b("other"), nil, 0644))
+			e.mount()
+			base := e.fs.j.PendingCount()
+			var open *os.File
+			const n = 30
+			for i := 1; i <= n; i++ {
+				stamp := time.Unix(int64(1e9+i), 0)
+				must(t, os.Chtimes(e.m("video/.vidlist.update"), stamp, stamp))
+				tmp := e.m(fmt.Sprint("video/.vidlist.", 1000+i))
+				must(t, os.WriteFile(tmp, []byte(strings.Repeat(fmt.Sprint("v", i, "\n"), 1000)), 0644))
+				must(t, os.Rename(e.m("video/.vidlist"), e.m("video/.vidlist.old")))
+				must(t, unix.Renameat2(unix.AT_FDCWD, tmp, unix.AT_FDCWD, e.m("video/.vidlist"), unix.RENAME_NOREPLACE))
+				must(t, os.WriteFile(e.m("other"), []byte(fmt.Sprint(i)), 0644))
+				if mode == "midsync" && i == n/2 {
+					e.sync()
+				}
+				if mode == "open" && i == n/2 {
+					f, err := os.Open(e.m("video/.vidlist"))
+					must(t, err)
+					open = f
+				}
+			}
+			if mode == "oldjournal" {
+				e.unmount()
+				e.mount()
+			}
+			// The stamp, cycles 1 and 2 (the move of v0 to .old and
+			// the unlink of v-1), the last two cycles (create, data,
+			// renames), other.
+			pend := e.fs.j.PendingCount()
+			t.Logf("%d pending: %s", pend, pendingOps(e.fs.j))
+			if pend > base+12 {
+				t.Fatalf("%d records pending, want at most %d", pend, base+12)
+			}
+			if open != nil {
+				// Replaced and gone from the journal, still readable.
+				b, err := io.ReadAll(open)
+				must(t, err)
+				if want := strings.Repeat(fmt.Sprint("v", n/2, "\n"), 1000); string(b) != want {
+					t.Fatalf("open replaced file: %q", b[:20])
+				}
+				open.Close()
+			}
+			e.sync()
+			for p, want := range map[string]string{
+				".vidlist":     strings.Repeat(fmt.Sprint("v", n, "\n"), 1000),
+				".vidlist.old": strings.Repeat(fmt.Sprint("v", n-1, "\n"), 1000),
+			} {
+				if b, _ := os.ReadFile(e.b("video/" + p)); string(b) != want {
+					t.Fatalf("backing %s: %.10q", p, b)
+				}
+			}
+			if names := readdirNames(t, e.b("video")); names != ".vidlist .vidlist.old .vidlist.update" {
+				t.Fatalf("backing video: %s", names)
+			}
+			fi, err := os.Stat(e.b("video/.vidlist.update"))
+			must(t, err)
+			if fi.ModTime().Unix() != 1e9+n {
+				t.Fatalf("stamp mtime %v", fi.ModTime())
+			}
+			if b, _ := os.ReadFile(e.b("other")); string(b) != fmt.Sprint(n) {
+				t.Fatalf("other: %q", b)
+			}
+			if st := e.fs.Status(); !strings.Contains(st, "flush_error          \"\"\n") {
+				t.Fatal(st)
+			}
+		})
+	}
+}
