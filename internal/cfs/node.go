@@ -399,26 +399,28 @@ func (n *Node) Mknod(ctx context.Context, name string, mode, rdev uint32, out *f
 		return nil, errnoOf(err)
 	}
 	cfs.setOwnerMode(cp, typ, mode, uid, gid, uint64(rdev))
+	var ino uint64
 	if typ == unix.S_IFREG {
-		cfs.newLocalFile(cp)
+		ino = cfs.newLocalFile(cp)
 	}
-	cfs.j.Append(&Record{Op: OpMknod, P: rel, Mode: mode, Rdev: uint64(rdev), Uid: int(uid), Gid: int(gid), Pd: n.ino()})
+	cfs.j.Append(&Record{Op: OpMknod, P: rel, Mode: mode, Rdev: uint64(rdev), Uid: int(uid), Gid: int(gid), Ino: ino, Pd: n.ino()})
 	cfs.nsMu.Unlock()
 	return n.entry(ctx, rel, out)
 }
 
 // newLocalFile writes the meta file of a file created locally: it has
-// no data in the backing directory.
-func (cfs *FS) newLocalFile(cp string) {
+// no data in the backing directory. It returns the file's inode (0 if
+// it cannot be found).
+func (cfs *FS) newLocalFile(cp string) uint64 {
 	var s unix.Stat_t
 	if unix.Lstat(cp, &s) != nil {
-		return
+		return 0
 	}
 	st, err := cfs.getState(s.Ino, func() (int, error) {
 		return unix.Open(cp, unix.O_RDWR|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
 	})
 	if err != nil {
-		return
+		return s.Ino
 	}
 	st.mu.Lock()
 	st.backingSize = 0
@@ -428,6 +430,7 @@ func (cfs *FS) newLocalFile(cp string) {
 	}
 	st.mu.Unlock()
 	cfs.putState(st)
+	return s.Ino
 }
 
 func (n *Node) Create(ctx context.Context, name string, flags uint32, mode uint32, out *fuse.EntryOut) (*fs.Inode, fs.FileHandle, uint32, syscall.Errno) {
@@ -466,8 +469,8 @@ func (n *Node) Create(ctx context.Context, name string, flags uint32, mode uint3
 	}
 	unix.Close(fd)
 	cfs.setOwnerMode(cp, unix.S_IFREG, mode, uid, gid, 0)
-	cfs.newLocalFile(cp)
-	cfs.j.Append(&Record{Op: OpMknod, P: rel, Mode: unix.S_IFREG | mode&07777, Uid: int(uid), Gid: int(gid), Pd: n.ino()})
+	ino := cfs.newLocalFile(cp)
+	cfs.j.Append(&Record{Op: OpMknod, P: rel, Mode: unix.S_IFREG | mode&07777, Uid: int(uid), Gid: int(gid), Ino: ino, Pd: n.ino()})
 	cfs.nsMu.Unlock()
 	ch, e := n.entry(ctx, rel, out)
 	if e != 0 {
@@ -602,7 +605,7 @@ func (n *Node) Unlink(ctx context.Context, name string) syscall.Errno {
 	if err := unix.Unlink(cp); err != nil {
 		return errnoOf(err)
 	}
-	cfs.j.Append(&Record{Op: OpUnlink, P: rel, Pd: n.ino()})
+	cfs.j.Append(&Record{Op: OpUnlink, P: rel, Ino: regIno(&st), Pd: n.ino()})
 	cfs.removed(&st, h, hasMeta)
 	return 0
 }
@@ -630,7 +633,7 @@ func (n *Node) Rmdir(ctx context.Context, name string) syscall.Errno {
 	if err := unix.Rmdir(cfs.cpath(rel)); err != nil {
 		return errnoOf(err)
 	}
-	cfs.j.Append(&Record{Op: OpRmdir, P: rel, Pd: n.ino()})
+	cfs.j.Append(&Record{Op: OpRmdir, P: rel, Ino: st.Ino, Pd: n.ino()})
 	cfs.entryGone(st.Ino)
 	return 0
 }

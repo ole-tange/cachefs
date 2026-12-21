@@ -1315,3 +1315,80 @@ func TestCachePercent(t *testing.T) {
 		t.Fatalf("status:\n%s", st)
 	}
 }
+
+// A temp file that is written, changed, renamed, moved with its
+// directory and then removed never reaches backing, however many other
+// records came in between. A hard link keeps it; once its create has
+// been flushed, the removal is flushed too.
+func TestShortLivedFileIsNotFlushed(t *testing.T) {
+	for _, mode := range []string{"append", "oldjournal"} {
+		t.Run(mode, func(t *testing.T) {
+			noCompactOnAppend = mode == "oldjournal"
+			defer func() { noCompactOnAppend = false }()
+			e := newEnv(t, Config{BlockSize: 16 << 10})
+			must(t, os.MkdirAll(e.b("work/sub"), 0755))
+			must(t, os.WriteFile(e.b("work/sub/keep"), []byte("k"), 0644))
+			must(t, os.WriteFile(e.b("flushed"), []byte("f"), 0644))
+			e.mount()
+			// Created and flushed before it is removed.
+			must(t, os.WriteFile(e.m("early"), []byte("e"), 0644))
+			e.sync()
+			if _, err := os.Stat(e.b("early")); err != nil {
+				t.Fatal(err)
+			}
+			base := e.fs.j.PendingCount()
+
+			tmp := e.m("work/sub/.tmp")
+			must(t, os.WriteFile(tmp, bytes.Repeat([]byte("x"), 40000), 0644))
+			for i := 0; i < 200; i++ {
+				must(t, os.WriteFile(e.m(fmt.Sprintf("other%d", i)), []byte("o"), 0644))
+			}
+			must(t, os.Chmod(tmp, 0600))
+			must(t, os.Chtimes(tmp, time.Unix(1e9, 0), time.Unix(1e9, 0)))
+			unix.Setxattr(tmp, "user.k", []byte("v"), 0) // if supported
+			must(t, os.Rename(tmp, e.m("work/sub/.tmp2")))
+			must(t, os.Rename(e.m("work/sub"), e.m("work/moved")))
+			must(t, os.Rename(e.m("work"), e.m("work2")))
+			f, err := os.OpenFile(e.m("work2/moved/.tmp2"), os.O_WRONLY|os.O_APPEND, 0)
+			must(t, err)
+			_, err = f.Write([]byte("more"))
+			must(t, err)
+			must(t, f.Close())
+			must(t, os.Remove(e.m("work2/moved/.tmp2")))
+
+			// A file with a second name stays under that name.
+			must(t, os.WriteFile(e.m("linked"), []byte("data"), 0644))
+			must(t, os.Link(e.m("linked"), e.m("work2/name2")))
+			must(t, os.Remove(e.m("linked")))
+			// Removing what was flushed before is flushed.
+			must(t, os.Remove(e.m("early")))
+
+			if mode == "oldjournal" {
+				e.unmount()
+				e.mount()
+			}
+			// 200 others (create, data), 2 directory renames, the
+			// hard-linked file (create, data, link, unlink) and the
+			// removal of early: none of .tmp.
+			if n, want := e.fs.j.PendingCount(), base+2*200+2+4+1; n != want {
+				t.Fatalf("%d records pending, want %d", n, want)
+			}
+			e.sync()
+			ents, _ := os.ReadDir(e.b("work2/moved"))
+			if len(ents) != 1 || ents[0].Name() != "keep" {
+				t.Fatalf("backing work2/moved: %v", ents)
+			}
+			if b, _ := os.ReadFile(e.b("work2/name2")); string(b) != "data" {
+				t.Fatalf("hard link in backing: %q", b)
+			}
+			for _, p := range []string{"linked", "early", "work", "work2/moved/.tmp", "work2/moved/.tmp2"} {
+				if _, err := os.Lstat(e.b(p)); err == nil {
+					t.Fatalf("%s still in backing", p)
+				}
+			}
+			if b, _ := os.ReadFile(e.b("flushed")); string(b) != "f" {
+				t.Fatalf("flushed: %q", b)
+			}
+		})
+	}
+}

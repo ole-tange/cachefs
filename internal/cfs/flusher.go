@@ -272,7 +272,11 @@ func (fs *FS) apply(r *Record) error {
 	if r.Op == OpRename && r.Flags&renameExchange == 0 {
 		p = r.P2
 	}
-	snap(r.Ino, p)
+	// The inode of a create or removal is there for compaction; a new
+	// file gets its snapshot at its upload, a removed object has none.
+	if r.Op != OpMknod && r.Op != OpUnlink && r.Op != OpRmdir {
+		snap(r.Ino, p)
+	}
 	snap(r.Pd, parentPath(r.P))
 	if r.Op == OpRename {
 		snap(r.P2d, parentPath(r.P2))

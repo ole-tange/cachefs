@@ -20,7 +20,10 @@ func sortSlice[T any](s []T, less func(a, b T) bool) {
 func asPathErr(err error, pe **os.PathError) bool { return errors.As(err, pe) }
 func asLinkErr(err error, le **os.LinkError) bool { return errors.As(err, le) }
 
-const renameExchange = 2 // RENAME_EXCHANGE
+const (
+	renameNoreplace = 1 // RENAME_NOREPLACE
+	renameExchange  = 2 // RENAME_EXCHANGE
+)
 
 // futimens sets the times of an open file (utimensat with a NULL path).
 func futimens(fd int, ts []unix.Timespec) error {
