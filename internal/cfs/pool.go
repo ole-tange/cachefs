@@ -1143,9 +1143,12 @@ func (p *prefetcher) streamStatus() (active int, lines []string) {
 		if r > 0 {
 			lead = fmt.Sprintf("%.0fs", float64(max(s.next-s.pos, 0))/r)
 		}
-		lines = append(lines, fmt.Sprintf("%s pos=%s rate=%s lead=%s window=%s ahead=%s inflight=%d stalls=%d mode=%s",
-			s.name(), humanSize(float64(s.pos)), humanRate(r), lead, humanSize(float64(s.window)),
-			humanSize(float64(s.aheadB)), s.inflight, s.stalls, s.modeName(now)))
+		// Sizes and rates have up to 4 digits plus a unit; pad them to
+		// that width, and the lead to 3, so the columns line up from
+		// stream to stream. The name comes last, as it varies most.
+		lines = append(lines, fmt.Sprintf("pos=%-5s rate=%-8s lead=%-3s window=%-5s ahead=%-5s inflight=%d stalls=%d mode=%s %s",
+			humanSize(float64(s.pos)), humanRate(r), lead, humanSize(float64(s.window)),
+			humanSize(float64(s.aheadB)), s.inflight, s.stalls, s.modeName(now), s.name()))
 	}
 	return len(ss), lines
 }
