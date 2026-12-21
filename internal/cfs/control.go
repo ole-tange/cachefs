@@ -30,6 +30,10 @@ import (
 //	status  counters
 //	version version of the running binary
 //	stacks  goroutine dump
+//	lru     the cached data in LRU order, next to be evicted first:
+//	        Start (MiB into the file), Size (MiB cached) and Name, one
+//	        line per run of extents of one file that follow each other
+//	        both in the LRU and in the file (see lrulist.go)
 //	prefetch
 //	        prefetch settings as key=value lines; writing key=value
 //	        lines changes them (EINVAL and no change on a bad line)
@@ -62,7 +66,7 @@ func (cfs *FS) ctlInode(ctx context.Context, parent *Node, out *fuse.EntryOut) *
 	return parent.NewInode(ctx, &ctlDir{cfs: cfs}, fs.StableAttr{Mode: syscall.S_IFDIR, Ino: ctlIno})
 }
 
-var ctlFiles = []string{"sync", "flush", "pause", "resume", "status", "version", "stacks", "prefetch", "list-open-files"}
+var ctlFiles = []string{"sync", "flush", "pause", "resume", "status", "version", "stacks", "prefetch", "list-open-files", "lru"}
 
 // ctlWritable reports whether a control file can be written.
 func ctlWritable(name string) bool { return name == "prefetch" }
@@ -157,6 +161,8 @@ func (cfs *FS) ctlSize(name string) uint64 {
 		return uint64(len(cfs.PrefetchSettings()))
 	case "list-open-files":
 		return uint64(len(ListOpenFilesFor(cfs.cfg.MountPoint)))
+	case "lru":
+		return uint64(len(cfs.lruListSnapshot(true)))
 	}
 	return 0
 }
@@ -206,6 +212,8 @@ func (f *ctlFile) Open(ctx context.Context, flags uint32) (fs.FileHandle, uint32
 		content = f.cfs.stackSnapshot(false)
 	case "list-open-files":
 		content = ListOpenFilesFor(f.cfs.cfg.MountPoint)
+	case "lru":
+		content = f.cfs.lruListSnapshot(false)
 	case "prefetch":
 		h := &ctlHandle{data: []byte(f.cfs.PrefetchSettings())}
 		h.write = func(b []byte) syscall.Errno {

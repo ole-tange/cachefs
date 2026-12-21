@@ -231,7 +231,12 @@ type FS struct {
 	stackMu sync.Mutex
 	stack   string
 	stackAt time.Time
-	wg      sync.WaitGroup
+
+	lruListMu sync.Mutex
+	lruList   string
+	lruListAt time.Time
+
+	wg sync.WaitGroup
 }
 
 // New opens (or creates) the cache directory and prepares the file

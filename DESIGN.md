@@ -697,10 +697,11 @@ with `cat`:
 | `prefetch` | Prefetch settings, `key=value`; writable (see *Streaming and prefetch*) |
 | `version` | Version of the running cachefs |
 | `stacks` | Goroutine dump (for bug reports) |
+| `lru` | The cached data in LRU order, next to be evicted first: `Start` (MiB into the file), `Size` (MiB cached) and `Name`. Extents of one file that follow each other in the LRU and in the file are one line |
 | `list-open-files` | `scripts/list-open-files`: without arguments lists what keeps the mount busy (see *Shutdown*) |
 
 The contents are made at `open` and read with direct I/O. Some kernels and
-tools still trust the size, so `status`, `version` and `stacks` show their real
+tools still trust the size, so `status`, `version`, `stacks` and `lru` show their real
 size; the action files show 0, so `stat` does not trigger them.
 
 Pause only applies to writing. Reading blocks that are not cached still fetches

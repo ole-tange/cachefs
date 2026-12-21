@@ -120,6 +120,7 @@ cat MOUNTPOINT/.cachefs/pause    # stop writing to BACKING
 cat MOUNTPOINT/.cachefs/resume   # resume
 cat MOUNTPOINT/.cachefs/version  # version of the running cachefs
 cat MOUNTPOINT/.cachefs/prefetch # prefetch settings, key=value
+cat MOUNTPOINT/.cachefs/lru      # cached data, next to be evicted first: Start Size Name
 echo rate=2M > MOUNTPOINT/.cachefs/prefetch    # cap prefetch on an expensive link
 echo enabled=0 > MOUNTPOINT/.cachefs/prefetch  # no prefetch at all
 cachefs --version                 # version of the binary (YYYYMMDD)
