@@ -376,7 +376,8 @@ per stream in streaming mode (`mode` is `paced`, `bulk`, or `warming` while
 the rate is not known yet):
 
 ```
-stream               "film.mkv" pos=1229M rate=7.1MB/s lead=28s window=210M ahead=198M inflight=2 stalls=0 mode=paced
+stream               pos=1229M rate=7.1MB/s  lead=28s window=210M  ahead=198M  inflight=2 stalls=0 mode=paced "film.mkv"
+stream               pos=237M  rate=202KB/s  lead=5s  window=15.2M ahead=2512K inflight=0 stalls=1 mode=paced "video/foo.mp4"
 ```
 
 The log says when a stream enters streaming mode and when it goes idle (path,
