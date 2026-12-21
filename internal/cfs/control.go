@@ -99,8 +99,9 @@ func (d *ctlDir) Lookup(ctx context.Context, name string, out *fuse.EntryOut) (*
 			d.cfs.ctlAttr(name, &out.Attr)
 			out.Attr.Ino = ino
 			out.Attr.Size = d.cfs.ctlSize(name)
-			out.SetEntryTimeout(0)
-			out.SetAttrTimeout(0)
+			// The name may be cached for --ttl (a timeout of 0
+			// means that to go-fuse); the size may not.
+			out.SetAttrTimeout(ctlAttrTimeout)
 			return d.NewInode(ctx, &ctlFile{cfs: d.cfs, name: name}, fs.StableAttr{Mode: syscall.S_IFREG, Ino: ino}), 0
 		}
 	}
@@ -122,9 +123,17 @@ func (f *ctlFile) Getattr(ctx context.Context, fh fs.FileHandle, out *fuse.AttrO
 	} else {
 		out.Size = f.cfs.ctlSize(f.name)
 	}
-	out.SetTimeout(0)
+	out.SetTimeout(ctlAttrTimeout)
 	return 0
 }
+
+// ctlAttrTimeout is how long the kernel may keep the attributes of a
+// control file. Their size changes with their content, and tail takes
+// it from fstat or lseek(SEEK_END) and reads only up to it, so a size
+// kept from an earlier stat cut the last line. go-fuse replaces a
+// timeout of 0 by the mount's timeout (--ttl), so this is the smallest
+// one above; the kernel rounds it up to one clock tick.
+const ctlAttrTimeout = time.Nanosecond
 
 // ctlActionSize is the size shown for the action files (sync, flush,
 // pause, resume). Their answer is made at open, so stat cannot know its
@@ -178,8 +187,11 @@ func (f *ctlFile) Setattr(ctx context.Context, fh fs.FileHandle, in *fuse.SetAtt
 	return f.Getattr(ctx, fh, out)
 }
 
-// The content is produced at open; reads are direct I/O so size 0 in
-// stat does not matter.
+// The content is produced at open and read with direct I/O. The
+// kernel's attributes are dropped, so the size that fstat and
+// lseek(SEEK_END) see on the new file is that of its content (Getattr
+// with a handle), not one shown before the open (within a clock tick of
+// ctlAttrTimeout).
 func (f *ctlFile) Open(ctx context.Context, flags uint32) (fs.FileHandle, uint32, syscall.Errno) {
 	if flags&syscall.O_ACCMODE != syscall.O_RDONLY && !ctlWritable(f.name) {
 		return nil, 0, syscall.EACCES
@@ -223,6 +235,7 @@ func (f *ctlFile) Open(ctx context.Context, flags uint32) (fs.FileHandle, uint32
 			}
 			return 0
 		}
+		f.NotifyContent(-1, 0)
 		return h, fuse.FOPEN_DIRECT_IO, 0
 	}
 	// Only the action files show ctlActionSize; the others show their
@@ -230,6 +243,8 @@ func (f *ctlFile) Open(ctx context.Context, flags uint32) (fs.FileHandle, uint32
 	if ctlIsAction(f.name) && len(content) > ctlActionSize {
 		content = content[:ctlActionSize-1] + "\n"
 	}
+	// A negative offset drops only the attributes.
+	f.NotifyContent(-1, 0)
 	return &ctlHandle{data: []byte(content)}, fuse.FOPEN_DIRECT_IO, 0
 }
 

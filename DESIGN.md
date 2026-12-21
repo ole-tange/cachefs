@@ -761,7 +761,12 @@ with `cat`:
 
 The contents are made at `open` and read with direct I/O. Some kernels and
 tools still trust the size, so `status`, `version`, `stacks` and `lru` show their real
-size; the action files show 0, so `stat` does not trigger them.
+size; the action files show 4096 (an upper bound), so `stat` does not trigger them.
+`tail` takes the size from `fstat` or `lseek(SEEK_END)` after `open` and reads
+only up to it, so the size must be that of the open file's content, not of an
+older one: the kernel may keep the attributes of a control file for one clock
+tick only (not `--ttl`), and `open` drops them, so `stat` of an open control
+file shows the size of its content.
 
 Pause only applies to writing. Reading blocks that are not cached still fetches
 from backing, and prefetch goes on; `echo enabled=0 > /.cachefs/prefetch` turns
