@@ -354,59 +354,111 @@ func (j *Journal) compact(r *Record) bool {
 	return false
 }
 
-// compactRemove handles unlink/rmdir r of P: if P was created by a
-// record still waiting in the queue, and nothing but changes of P itself
-// (data, chmod, chown, utimes, xattrs) came in between, the object never
-// needs to exist in backing: the create, those changes and r all go.
-// "seq 153 > tmp/153; rm tmp/153" then costs nothing to flush.
+// compactRemove handles unlink/rmdir r: if the object it removes was
+// put there by a record still waiting in the queue, it never needs to
+// exist in backing, and that record, r and everything in between that
+// is only about the object go. "seq 153 > tmp/153; rm tmp/153" then
+// costs nothing to flush, also when the file was renamed or its
+// directory was moved in between.
+//
+// The object is followed back through the journal by its path, which
+// is exact as the journal's order is the cache's order: a rename that
+// moved it (or a directory above it) gives the path it had before.
+// Its inode, where the records have one, must agree. Walking back from
+// r, a record that touches the object's path at that point
+//
+//   - changes the object (data, chmod, chown, utimes, xattrs): dropped
+//   - moved the object there (rename X -> P onto a new name): dropped,
+//     the object was at X before
+//   - moved a directory above it: kept, the object was below the old
+//     name before
+//   - changes a directory above it (chmod, utimes, ...): kept
+//   - created it (mknod/symlink for unlink, mkdir for rmdir): dropped,
+//     and the search ends: the object never reaches backing
+//   - linked it there (link P -> X, for unlink): if no change of the
+//     object was in between, only this name never needs to exist: the
+//     link and the renames of the name go, the file stays under X
+//
+// Anything else means no: a hard link to the object (the unlink only
+// removes one name), a rename that replaced something or swapped two
+// objects, records inside a removed directory, a record already
+// running or done (the create is on its way to backing, so the
+// removal must follow it), or a record about the same inode under a
+// name not followed. The only trace left in backing is that the
+// directory the object was in does not get a new mtime.
+// It reports whether r was absorbed. Caller holds j.mu.
 func (j *Journal) compactRemove(r *Record) bool {
-	p := r.P
+	cur := r.P
+	ino := r.Ino
 	create := OpMknod
 	if r.Op == OpRmdir {
 		create = OpMkdir
+	}
+	sameIno := func(k *Record) bool {
+		return ino == 0 || k.Ino == 0 || k.Ino == ino
 	}
 	lo := len(j.pending) - compactWindow
 	if lo < 0 {
 		lo = 0
 	}
-	var drop []int
+	var drop []int     // descending order
+	changed := false   // drop has a change of the object
+	renamed := false   // drop has a rename
+	elsewhere := false // a record about the inode under another name
 	for i := len(j.pending) - 1; i >= lo; i-- {
 		k := j.pending[i]
-		if !touches(k, p) {
+		if !touches(k, cur) {
+			if ino != 0 && k.Ino == ino {
+				elsewhere = true
+			}
 			continue
 		}
 		if k.state != recIdle {
 			return false
 		}
-		if k.P != p || k.P2 != "" {
-			return false
-		}
-		switch k.Op {
-		case OpData, OpChmod, OpChown, OpUtimes, OpSetxattr, OpRmxattr:
-			drop = append(drop, i)
-			continue
-		case create, OpSymlink:
-			if k.Op == OpSymlink && r.Op != OpUnlink {
+		switch {
+		case k.P == cur && k.P2 == "" && isChange(k.Op):
+			if !sameIno(k) {
 				return false
 			}
-			drop = append(drop, i) // descending order
-			// The create is cancelled first: if we crash halfway, the
-			// changes left over meet a missing file, which they
-			// tolerate, rather than a file nobody removes.
-			for n := len(drop) - 1; n >= 0; n-- {
-				x := j.pending[drop[n]]
-				j.rewrite(&Record{Seq: x.Seq, Time: x.Time, Op: OpNoop})
+			drop = append(drop, i)
+			changed = true
+		case k.Op == OpRename && k.P2 == cur:
+			// Not onto an existing object (it would have to be
+			// removed instead), not a swap (the other object moves
+			// too).
+			if !plainRename(k) || !k.NW || related(k.P, cur) || !sameIno(k) {
+				return false
 			}
-			for _, d := range drop {
-				x := j.pending[d]
-				if x.Op == OpData && j.dataPend != nil {
-					if j.dataPend[x.Ino]--; j.dataPend[x.Ino] <= 0 {
-						delete(j.dataPend, x.Ino)
-					}
-				}
-				j.pending = append(j.pending[:d], j.pending[d+1:]...)
+			drop = append(drop, i)
+			renamed = true
+			cur = k.P
+		case k.Op == OpRename && strictlyBelow(cur, k.P2):
+			// A directory above it was moved.
+			if !plainRename(k) || related(k.P, cur) {
+				return false
 			}
-			j.merged += int64(len(drop) + 1)
+			cur, _ = replacePrefix(cur, k.P2, k.P)
+		case k.P2 == "" && strictlyBelow(cur, k.P) && isChange(k.Op) && k.Op != OpData:
+			// A change of a directory above it.
+		case k.P == cur && k.P2 == "" && (k.Op == create || k.Op == OpSymlink && r.Op == OpUnlink):
+			// Created here. A hard link made under a name we did not
+			// follow would show up with the same inode.
+			if elsewhere || !sameIno(k) {
+				return false
+			}
+			drop = append(drop, i)
+			j.cancel(drop, renamed)
+			return true
+		case k.Op == OpLink && k.P == cur && r.Op == OpUnlink:
+			// A second name, removed again. The file itself stays
+			// (under k.P2), so a change of it made via this name must
+			// still reach backing.
+			if changed || !sameIno(k) {
+				return false
+			}
+			drop = append(drop, i)
+			j.cancel(drop, renamed)
 			return true
 		default:
 			return false
@@ -415,15 +467,83 @@ func (j *Journal) compactRemove(r *Record) bool {
 	return false
 }
 
+// cancel drops the pending records at idx (descending; the last one
+// put the object there) together with the record being appended.
+//
+// The noops are written in one write. Should only a part of it survive
+// a crash, what is left must still be replayable. Changes of a missing
+// file are harmless, so the create is cancelled first. But a rename of
+// a missing file never succeeds, so when renames are among them, the
+// create goes last: a crash may then leave an object nobody removes,
+// but not a record that blocks the journal. Caller holds j.mu.
+func (j *Journal) cancel(idx []int, originLast bool) {
+	var b []byte
+	add := func(x *Record) {
+		l, _ := json.Marshal(&Record{Seq: x.Seq, Time: x.Time, Op: OpNoop})
+		b = append(append(b, l...), '\n')
+	}
+	origin := idx[len(idx)-1]
+	if !originLast {
+		add(j.pending[origin])
+	}
+	for _, d := range idx[:len(idx)-1] {
+		add(j.pending[d]) // newest first
+	}
+	if originLast {
+		add(j.pending[origin])
+	}
+	j.rewriteRaw(b)
+	for _, d := range idx {
+		x := j.pending[d]
+		if x.Op == OpData && j.dataPend != nil {
+			if j.dataPend[x.Ino]--; j.dataPend[x.Ino] <= 0 {
+				delete(j.dataPend, x.Ino)
+			}
+		}
+		if x.Op == OpRename {
+			j.renames--
+		}
+		j.pending = append(j.pending[:d], j.pending[d+1:]...)
+	}
+	j.merged += int64(len(idx) + 1)
+}
+
+// isChange reports whether op changes an object without changing any
+// name.
+func isChange(op string) bool {
+	switch op {
+	case OpData, OpChmod, OpChown, OpUtimes, OpSetxattr, OpRmxattr:
+		return true
+	}
+	return false
+}
+
+// plainRename reports whether rename r only moves one object (no swap,
+// no whiteout). RENAME_NOREPLACE moves only onto a new name.
+func plainRename(r *Record) bool {
+	return r.Flags&^renameNoreplace == 0
+}
+
+// strictlyBelow reports whether p lies inside directory d.
+func strictlyBelow(p, d string) bool {
+	return p != d && related(p, d) && len(p) > len(d)
+}
+
 // rewrite appends a new version of an already written record; the
 // loader keeps the last version of each seq. Caller holds j.mu.
 func (j *Journal) rewrite(r *Record) {
+	b, _ := json.Marshal(r)
+	j.rewriteRaw(append(b, '\n'))
+}
+
+// rewriteRaw writes lines of rewritten records. The writer's buffer is
+// empty here (every write is flushed at once), so this is a single
+// write. Caller holds j.mu.
+func (j *Journal) rewriteRaw(b []byte) {
 	if j.w == nil {
 		return // loading; the journal is rewritten afterwards
 	}
-	b, _ := json.Marshal(r)
 	j.w.Write(b)
-	j.w.WriteByte('\n')
 	j.w.Flush()
 	j.dirtyW = true
 }

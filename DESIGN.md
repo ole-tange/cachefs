@@ -420,7 +420,31 @@ along the way (B was a new name at `A → B`, C a new name after `create B`):
   is not written)
 
 A file or directory that is created and removed again before it is flushed is
-never flushed: the records for it are dropped.
+never flushed: the create, the removal and everything in between that is only
+about the object go. A temp file that is written, renamed and deleted thousands
+of records later, while backing is far behind, never reaches backing; the only
+trace is that its directory in backing does not get a new mtime. From the
+`unlink` (`rmdir`) the object is followed back by its path, which is exact as
+the journal's order is the cache's order. Create, unlink and rmdir records
+carry the cache inode, which must agree with the records followed. Going back,
+a record that touches the object's path at that point
+
+* changes the object (data, chmod, chown, utimes, xattrs): dropped
+* moved it there (`X → P`, onto a new name): dropped, the object was at X
+* moved a directory above it: kept, the object was below the old name
+* changes a directory above it (chmod, utimes, ...): kept
+* created it (`mknod`/`symlink`, `mkdir` for `rmdir`): dropped, done
+* linked it there (`link P → X`) with no change via P in between: the link,
+  the renames of that name and the `unlink` go; the file stays under X
+
+Anything else keeps everything: a hard link to the object (the unlink only
+removes one name), a rename that replaced or swapped something, pending
+records inside a removed directory, a record about the same inode under
+another name, and above all a record that is running or done: once the create
+is on its way to backing, the removal must follow it. The noops are written in
+one write; if renames are among them, the create's noop is the last line, so a
+torn write can leave an object nobody removes, but never a rename of a missing
+file, which would block the journal.
 
 This happens when appending (at most 20000 records back are searched) and again
 when the journal is loaded. A changed record is written as a new line with the
@@ -797,8 +821,10 @@ read earlier, writes ahead of a stream, the rate cap and the control file.
   size, mtime and ctime is not detected.
 * **The first change in a large, unlisted directory** lists the whole directory
   from backing.
-* **Compaction** only merges renames and drops entries created and removed
-  before flush; other sequences are still replayed against backing.
+* **Compaction** only merges renames and drops objects created and removed
+  before flush (not when a hard link, a replacing rename or a swap is in
+  between, or the create has been sent); other sequences are still replayed
+  against backing.
 * **Metadata is not evicted** – only file data. Placeholders for very large
   trees stay.
 * **Without hole punching** eviction cannot free space (logged). A fallback
