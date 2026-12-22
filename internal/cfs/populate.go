@@ -537,7 +537,7 @@ func (fs *FS) fixStat(st *unix.Stat_t, bt btime) {
 		return
 	}
 	if ok {
-		st.Nlink += uint64(h.unseen)
+		setInt(&st.Nlink, uint32(st.Nlink)+h.unseen)
 	}
 	if st.Nlink > 1 {
 		if fs.linkIno(st.Ino) == st.Ino {
