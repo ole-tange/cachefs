@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"golang.org/x/sys/unix"
 )
@@ -332,7 +333,7 @@ func fstatx(fd int, st *unix.Stat_t) (btime, error) {
 }
 
 // testHookNoBtime (tests): the file systems have no birth times.
-var testHookNoBtime bool
+var testHookNoBtime atomic.Bool
 
 func statxAt(dirfd int, path string, flags int, st *unix.Stat_t) (btime, error) {
 	var x unix.Statx_t
@@ -354,7 +355,7 @@ func statxAt(dirfd int, path string, flags int, st *unix.Stat_t) (btime, error) 
 		Mtim:    unix.Timespec{Sec: x.Mtime.Sec, Nsec: int64(x.Mtime.Nsec)},
 		Ctim:    unix.Timespec{Sec: x.Ctime.Sec, Nsec: int64(x.Ctime.Nsec)},
 	}
-	if x.Mask&unix.STATX_BTIME == 0 || testHookNoBtime {
+	if x.Mask&unix.STATX_BTIME == 0 || testHookNoBtime.Load() {
 		return btime{}, nil
 	}
 	return btime{x.Btime.Sec, x.Btime.Nsec}, nil

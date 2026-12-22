@@ -99,8 +99,8 @@ func (e *env) readsAs(name string, want []byte) {
 }
 
 func noBirthTimes(t *testing.T) {
-	testHookNoBtime = true
-	t.Cleanup(func() { testHookNoBtime = false })
+	testHookNoBtime.Store(true)
+	t.Cleanup(func() { testHookNoBtime.Store(false) })
 }
 
 func needRsync(t *testing.T) {

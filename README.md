@@ -144,8 +144,11 @@ cat MOUNTPOINT/.cachefs/resume   # write the changes anyway, over what is in BAC
 
 To drop the held changes instead, unmount and start with an empty CACHE.
 
+With `--offline` nothing is compared, so the changes are held until the next mount
+without it, or `resume`. With `--nearline` they are compared when BACKING is awake.
+
 If BACKING itself was restored, files with the same size and mtime count as
-unchanged, so their cached data is kept.
+unchanged, so their cached data is kept. Pending changes are compared as above.
 
 ## Many open files
 
