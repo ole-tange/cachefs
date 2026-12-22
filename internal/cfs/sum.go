@@ -10,6 +10,7 @@ import (
 	"hash/crc32"
 	"math/bits"
 	"slices"
+	"sync"
 	"syscall"
 
 	"golang.org/x/sys/unix"
@@ -140,42 +141,47 @@ func (st *fileState) uncheckedLocked(b int64) bool {
 	return isCached(w) && hasSum(w) && !st.checked.has(b)
 }
 
-// sumRun is how many bytes are read at a time to make checksums, or one
-// block if that is more.
+// sumRun is how many bytes are compared with their checksums at a time, or
+// one block if that is more.
 const sumRun = 1 << 20
 
 func (fs *FS) runBlocks() int64 { return max(sumRun/fs.bs, 1) }
 
-func (fs *FS) getBuf() *[]byte {
-	if b, ok := fs.bufs.Get().(*[]byte); ok {
-		return b
-	}
-	b := make([]byte, fs.runBlocks()*fs.bs)
-	return &b
-}
+// sumPiece is how much is read at a time to make a checksum: with pieces
+// that fit in the cache of the CPU it takes half the time.
+const sumPiece = 128 << 10
 
-// blockCRCs reads the blocks [b0, b1), at most runBlocks of them, of a file
-// of the given size. It returns the dataCRC of each, and which could be
-// read in full.
+var sumBufs = sync.Pool{New: func() any { return new([sumPiece]byte) }}
+
+// blockCRCs reads the blocks [b0, b1) of a file of the given size. It
+// returns the dataCRC of each, and which could be read in full.
 func (st *fileState) blockCRCs(b0, b1, size int64) (crcs []uint32, ok []bool) {
 	fs := st.fs
-	bp := fs.getBuf()
-	defer fs.bufs.Put(bp)
+	buf := sumBufs.Get().(*[sumPiece]byte)
+	defer sumBufs.Put(buf)
 	crcs, ok = make([]uint32, b1-b0), make([]bool, b1-b0)
-	buf := (*bp)[:max(min(b1*fs.bs, size)-b0*fs.bs, 0)]
-	n, err := unix.Pread(st.fd, buf, b0*fs.bs)
-	if err != nil {
-		n = 0
-	}
+	end := min(b1*fs.bs, size)
+	var data []byte // read, but not in a sum yet
+	var at int64    // the offset of data
 	for i := range crcs {
-		at, l := int64(i)*fs.bs, fs.blockLen(b0+int64(i), size)
-		if at+l > int64(n) {
-			// A bad sector must not hide the blocks around it.
-			if m, err := unix.Pread(st.fd, buf[at:at+l], b0*fs.bs+at); err != nil || int64(m) != l {
-				continue
-			}
+		off := (b0 + int64(i)) * fs.bs
+		left := fs.blockLen(b0+int64(i), size)
+		if off != at {
+			data, at = nil, off // the block before it could not be read
 		}
-		crcs[i], ok[i] = dataCRC(buf[at:at+l]), true
+		for left > 0 {
+			if len(data) == 0 {
+				n, err := unix.Pread(st.fd, buf[:min(sumPiece, end-at)], at)
+				if err != nil || n == 0 {
+					break
+				}
+				data = buf[:n]
+			}
+			n := min(left, int64(len(data)))
+			crcs[i] = crc32.Update(crcs[i], castagnoli, data[:n])
+			data, at, left = data[n:], at+n, left-n
+		}
+		ok[i] = left == 0
 	}
 	return crcs, ok
 }
@@ -242,6 +248,53 @@ func (st *fileState) makeSums(all bool) {
 // A changed block that is wrong is an error, and holds all pending changes.
 func (st *fileState) checkRange(off, end int64) syscall.Errno {
 	return st.checkBlocks(off/st.fs.bs, (end-1)/st.fs.bs+1, false)
+}
+
+// sumAhead is how far ahead of a sequential reader the checksums are
+// compared.
+const sumAhead = 4 * sumRun
+
+// checkAhead is called after a client read of [off, end). If the file is
+// read sequentially, the blocks after it are compared with their checksums
+// in the background, so that the reader does not wait for that.
+func (st *fileState) checkAhead(off, end int64) {
+	fs := st.fs
+	b := (end-1)/fs.bs + 1
+	st.mu.Lock()
+	// The kernel sends the parts of its readahead in any order.
+	if d := off - st.readTo; d < -sumRun || d > sumRun {
+		st.readTo, st.readSeq = end, 0
+	}
+	st.readTo = max(st.readTo, end)
+	st.readSeq += end - off
+	start := st.readSeq >= sumRun && !st.ahead &&
+		(st.uncheckedLocked(b) || st.uncheckedLocked(b+sumAhead/2/fs.bs))
+	st.ahead = st.ahead || start
+	st.mu.Unlock()
+	if !start {
+		return
+	}
+	done := func() {
+		st.mu.Lock()
+		st.ahead = false
+		st.mu.Unlock()
+	}
+	if !fs.acquire(st) {
+		done()
+		return
+	}
+	if !fs.pf.addWorker() {
+		done()
+		fs.putState(st)
+		return
+	}
+	go func() {
+		defer fs.wg.Done()
+		// The client read that needs a wrong block gets the error.
+		st.checkBlocks(b, b+max(sumAhead/fs.bs, 1), false)
+		done()
+		fs.putState(st)
+	}()
 }
 
 // checkBlocks is checkRange for the blocks [b0, b1). With accept, only

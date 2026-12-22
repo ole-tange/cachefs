@@ -71,6 +71,10 @@ type fileState struct {
 	bad      map[int64]bool
 	unsummed map[int64]struct{}
 	quietSeq uint64
+	// readTo: the end of the last client read. readSeq: how much was read
+	// sequentially up to there. ahead: checkAhead is running.
+	readTo, readSeq int64
+	ahead           bool
 
 	removed  bool          // the file is gone, meta deleted
 	gonePend bool          // file lost its last name while open

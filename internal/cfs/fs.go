@@ -237,7 +237,6 @@ type FS struct {
 	sumErrors atomic.Int64
 	badMu     sync.Mutex
 	badFiles  map[uint64]bool
-	bufs      sync.Pool // of *[]byte, see getBuf
 
 	validMu   sync.Mutex
 	validated map[uint64]bool

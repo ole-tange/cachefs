@@ -79,6 +79,9 @@ func (h *fileHandle) Read(ctx context.Context, dest []byte, off int64) (fuse.Rea
 		if ok || attempt > 10 {
 			st.touch(off, off+int64(n))
 			st.fs.pf.observe(st, off, off+int64(n), waited)
+			if n > 0 {
+				st.checkAhead(off, off+int64(n))
+			}
 			return fuse.ReadResultData(dest[:n]), 0
 		}
 	}

@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"hash/crc32"
+	"io"
 	"math/rand"
 	"os"
 	"path/filepath"
@@ -723,6 +724,63 @@ func TestSumDamageManyReaders(t *testing.T) {
 	}
 	wg.Wait()
 	e.liveSums()
+}
+
+// The blocks after a sequential read are compared before they are read, and
+// Stop waits for that. Reads here and there do not start it.
+func TestSumAhead(t *testing.T) {
+	e := newEnv(t, Config{BlockSize: 64 << 10})
+	want := pattern(1, 16<<20)
+	must(t, os.WriteFile(e.b("f"), want, 0644))
+	e.mount()
+	e.readsAs("f", want)
+	e.unmount()
+	e.flipData("f", 4<<20)
+	e.mount()
+	st := e.state("f")
+	h := &fileHandle{st: st}
+	read := func(off, end int64) {
+		t.Helper()
+		for ; off < end; off += 128 << 10 {
+			res, errno := h.Read(t.Context(), make([]byte, 128<<10), off)
+			if errno != 0 {
+				t.Fatal(errno)
+			}
+			if got, _ := res.Bytes(nil); !bytes.Equal(got, want[off:off+128<<10]) {
+				t.Fatalf("wrong data at %d", off)
+			}
+		}
+	}
+	busy := func() bool {
+		st.mu.Lock()
+		defer st.mu.Unlock()
+		return st.ahead
+	}
+	for off := int64(0); off < 16<<20; off += 3 << 20 {
+		read(off, off+128<<10)
+		if busy() {
+			t.Fatal("a read at random started the check ahead")
+		}
+	}
+	read(0, 2<<20)
+	waitFor(t, func() bool { return !busy() })
+	if n := e.fs.sumErrors.Load(); n != 1 {
+		t.Fatalf("%d wrong blocks found, want 1", n)
+	}
+	read(0, 16<<20)
+	e.fs.putState(st)
+	e.healed()
+	e.unmount()
+
+	for range 20 {
+		e.mount()
+		f, err := os.Open(e.m("f"))
+		must(t, err)
+		_, err = io.CopyN(io.Discard, f, 2<<20)
+		must(t, err)
+		must(t, f.Close())
+		e.unmount()
+	}
 }
 
 // state loads the cache file at rel; release it with putState.

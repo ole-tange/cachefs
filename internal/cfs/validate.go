@@ -99,7 +99,7 @@ func (fs *FS) compare(st *fileState, b *unix.Stat_t, rel, brel string) bool {
 		if !changed && h.flags&fData != 0 && (h.backingSize != h.snapSize || cst.Size != h.snapSize) {
 			// Without local changes all three are the same.
 			changed = true
-			why = fmt.Sprintf("the cache is damaged: size %d, %d and %d (data, meta, backing)", cst.Size, h.backingSize, b.Size)
+			why = fmt.Sprintf("the sizes differ: %d, %d and %d (data, meta, backing)", cst.Size, h.backingSize, b.Size)
 		}
 	} else {
 		// Older cache entry without a snapshot: compare with the
