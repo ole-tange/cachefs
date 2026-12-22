@@ -64,15 +64,18 @@ type rekeyCommit struct {
 	Example string `json:"example,omitempty"`
 	// Keep holds the paths in data/ that stay although they have no meta
 	// file: pending records are about them.
-	Keep []string `json:"keep,omitempty"`
+	Keep []fileName `json:"keep,omitempty"`
 	// Relink: paths in data/ that become names of "<ino>.d". In a copy
 	// made without hard links they are files of their own.
 	Relink []relink `json:"relink,omitempty"`
 }
 
+// fileName is written as bytes: JSON changes names that are not UTF-8.
+type fileName []byte
+
 type relink struct {
-	P   string `json:"p"`
-	Ino uint64 `json:"i"`
+	P   fileName `json:"p"`
+	Ino uint64   `json:"i"`
 }
 
 func pathExists(p string) bool {
@@ -175,7 +178,7 @@ func (fs *FS) rekeyForward(c *rekeyCommit, here bool) error {
 	}
 	keep := make(map[string]bool, len(c.Keep))
 	for _, p := range c.Keep {
-		keep[p] = true
+		keep[string(p)] = true
 	}
 	fs.pruneData("", keep)
 	if err := rekeyStep("punch"); err != nil {
@@ -217,7 +220,7 @@ func (fs *FS) rekeySwap(name string) error {
 
 // relinkData makes l.P in data/ a name of "<l.Ino>.d".
 func (fs *FS) relinkData(l relink) error {
-	cp := fs.cpath(l.P)
+	cp := fs.cpath(string(l.P))
 	var st unix.Stat_t
 	if unix.Lstat(cp, &st) == nil && st.Ino == l.Ino {
 		return nil
@@ -848,7 +851,7 @@ func (r *rekeyer) resolve(n *nsNode, o *rekeyObj) {
 		if o.m.ent.lone {
 			for _, p := range paths {
 				if pathExists(r.fs.cpath(parentPath(p))) {
-					r.c.Relink = append(r.c.Relink, relink{p, o.m.ent.ino})
+					r.c.Relink = append(r.c.Relink, relink{fileName(p), o.m.ent.ino})
 					o.m.ent.paths = append(o.m.ent.paths, p)
 				}
 			}
@@ -864,7 +867,9 @@ func (r *rekeyer) resolve(n *nsNode, o *rekeyObj) {
 	}
 	o.ino = ent.ino
 	if !ent.is(unix.S_IFREG) && !ent.is(unix.S_IFDIR) {
-		r.c.Keep = append(r.c.Keep, paths...)
+		for _, p := range paths {
+			r.c.Keep = append(r.c.Keep, fileName(p))
+		}
 		return
 	}
 	m := r.byIno[ent.ino]
@@ -1178,10 +1183,10 @@ func (r *rekeyer) askBacking() {
 		}
 	}
 	for _, p := range r.c.Keep {
-		above(p)
+		above(string(p))
 	}
 	for _, l := range r.c.Relink {
-		above(l.P)
+		above(string(l.P))
 	}
 	var backs []string
 	var ents []*dataEnt

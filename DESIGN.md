@@ -46,7 +46,8 @@ CACHE/
   journal            pending operations (JSON lines)
   journal.pos        sequence number: this and all older operations are done
   journal.done       operations done out of order (see *Parallel flush*)
-  blocksize          the block size the cache was created with
+  blocksize          the block size the cache was created with, and the format of the cache
+                     (see *Format*)
   cacheid            random id of this cache, created at the first mount
   identity           which place and which backing the cache belongs to (see *Moved cache*)
   hold               why pending changes are not written after a move (see *Held changes*)
@@ -281,6 +282,24 @@ mount, so such links can only be left after a crash. An LRU entry whose meta
 file has disappeared anyway is skipped by the evicter (no state for the
 inode). The last-access time in the meta file is still written, as the
 fallback for the full scan.
+
+### Format
+
+`cacheFormat` in `fs.go` is the format of the whole cache directory. It must be
+raised with every change that an older version would misread, or ignore to the
+harm of the user's changes. A mount first reads the format, and refuses a newer
+one before it changes anything; it notes its own format before the first change
+too.
+
+The format is in `blocksize`, because all versions read that file, and versions
+before 20261252, which know no format, demand that it holds the number only:
+
+```
+1048576 (cache format 3: needs cachefs 20261252 or newer)
+```
+
+They refuse with "cache directory uses block size 1048576 (cache format 3: needs
+cachefs 20261252 or newer), configured 1048576".
 
 ## Reading
 

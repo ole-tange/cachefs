@@ -15,9 +15,9 @@ import (
 	"time"
 )
 
-// The log shows when cachefs started and when it serves requests; a
-// failing start never says ready.
-func TestStartLog(t *testing.T) {
+// setup builds cachefs and makes the directories for a mount of it.
+func setup(t *testing.T) (d, bin, back, cache, mnt string) {
+	t.Helper()
 	if _, err := os.Stat("/dev/fuse"); err != nil {
 		t.Skip("no /dev/fuse")
 	}
@@ -26,13 +26,13 @@ func TestStartLog(t *testing.T) {
 			t.Skip("not root and no fusermount3")
 		}
 	}
-	d := t.TempDir()
-	bin := filepath.Join(d, "cachefs")
+	d = t.TempDir()
+	bin = filepath.Join(d, "cachefs")
 	if out, err := exec.Command("go", "build", "-ldflags",
 		"-X ole.tange.dk/software/cachefs/internal/cfs.Version=42", "-o", bin, ".").CombinedOutput(); err != nil {
 		t.Fatalf("build: %v\n%s", err, out)
 	}
-	back, cache, mnt := filepath.Join(d, "back"), filepath.Join(d, "cache"), filepath.Join(d, "mnt")
+	back, cache, mnt = filepath.Join(d, "back"), filepath.Join(d, "cache"), filepath.Join(d, "mnt")
 	for _, p := range []string{back, cache, mnt} {
 		if err := os.Mkdir(p, 0o755); err != nil {
 			t.Fatal(err)
@@ -41,6 +41,13 @@ func TestStartLog(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(back, "f"), []byte("hello"), 0o644); err != nil {
 		t.Fatal(err)
 	}
+	return
+}
+
+// The log shows when cachefs started and when it serves requests; a
+// failing start never says ready.
+func TestStartLog(t *testing.T) {
+	d, bin, back, cache, mnt := setup(t)
 	first := func(b string) string {
 		return " CacheFS version 42: mounting " + b + " with cache " + cache + " on " + mnt
 	}
@@ -87,5 +94,33 @@ func TestStartLog(t *testing.T) {
 	}
 	if fi, err := os.Stat(filepath.Join(mnt, "f")); err != nil || fi.Size() != 5 {
 		t.Errorf("stat after ready: %v %v", fi, err)
+	}
+}
+
+// Once the log says ready, SIGTERM unmounts cleanly.
+func TestStopAtReady(t *testing.T) {
+	_, bin, back, cache, mnt := setup(t)
+	for i := range 30 {
+		cmd := exec.Command(bin, back, cache, mnt)
+		stderr, err := cmd.StderrPipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := cmd.Start(); err != nil {
+			t.Fatal(err)
+		}
+		kill := time.AfterFunc(time.Minute, func() { cmd.Process.Kill() })
+		for sc := bufio.NewScanner(stderr); sc.Scan(); {
+			if strings.HasSuffix(sc.Text(), ": ready") {
+				cmd.Process.Signal(syscall.SIGTERM)
+			}
+		}
+		err = cmd.Wait()
+		kill.Stop()
+		if err != nil {
+			syscall.Unmount(mnt, syscall.MNT_DETACH)
+			exec.Command("fusermount3", "-uz", mnt).Run()
+			t.Fatalf("start %d: %v", i, err)
+		}
 	}
 }

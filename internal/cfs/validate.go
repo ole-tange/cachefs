@@ -127,10 +127,39 @@ func (fs *FS) compare(st *fileState, b *unix.Stat_t, rel, brel string) bool {
 	fs.log.Printf("changed in backing since it was cached (%s): dropping cached data: %s", why, logName(rel))
 	fs.changedWhileHeld(st.ino, rel)
 	st.invalidate(b)
+	fs.takeMode(st.ino, rel, b)
 	if h.bino != "" || b.Nlink > 1 {
 		// It may be another file now: other names belong to it.
 		fs.reindex(st.ino, fmt.Sprintf("/proc/self/fd/%d", st.fd), b, fs.bpath(brel))
 	}
+	return true
+}
+
+// takeMode gives cache entry rel (inode ino) the mode and owner of its
+// backing file or directory b, unless a change of ours is pending. It
+// reports whether they were others.
+func (fs *FS) takeMode(ino uint64, rel string, b *unix.Stat_t) bool {
+	fs.nsMu.Lock()
+	defer fs.nsMu.Unlock()
+	var st unix.Stat_t
+	bt, err := lstatx(fs.cpath(rel), &st)
+	if err != nil || st.Ino != ino || fs.j.HasIno(ino) {
+		return false
+	}
+	fs.fixStat(&st, bt)
+	if st.Mode == b.Mode && st.Uid == b.Uid && st.Gid == b.Gid {
+		return false
+	}
+	// A change of ours may have reached backing after b was taken. No new
+	// one can come while we hold nsMu.
+	var now unix.Stat_t
+	brel, ok := fs.j.ToBacking(rel)
+	if !ok || unix.Lstat(fs.bpath(brel), &now) != nil ||
+		now.Mode&unix.S_IFMT != st.Mode&unix.S_IFMT ||
+		st.Mode == now.Mode && st.Uid == now.Uid && st.Gid == now.Gid {
+		return false
+	}
+	fs.setOwnerMode(fs.cpath(rel), now.Mode&unix.S_IFMT, now.Mode, now.Uid, now.Gid, now.Rdev)
 	return true
 }
 
@@ -264,7 +293,7 @@ func (fs *FS) mergeDir(n *Node, ino uint64, rel string) syscall.Errno {
 		if unix.Lstat(fs.cpath(joinPath(rel, name)), &st) == nil {
 			continue
 		}
-		if p, ok := fs.j.Survives(joinPath(brel, name)); !ok || p != joinPath(brel, name) {
+		if p, ok := fs.j.Survives(joinPath(brel, name)); !ok || p != joinPath(rel, name) {
 			continue
 		}
 		if e := fs.placeholder(rel, brel, name); e == 0 {
@@ -309,10 +338,11 @@ func (fs *FS) mergeDir(n *Node, ino uint64, rel string) syscall.Errno {
 			fs.setSnap(h, &bst)
 		}
 	})
+	moded := berr == nil && fs.takeMode(ino, rel, &bst)
 	if len(added)+len(removed) > 0 {
 		fs.log.Printf("directory changed in backing since it was cached: %d new, %d gone: %s", len(added), len(removed), logName(rel))
 	}
-	if len(added)+len(removed)+len(swapped) > 0 && n != nil {
+	if (moded || len(added)+len(removed)+len(swapped) > 0) && n != nil {
 		// Drop the kernel's cached listing (FOPEN_CACHE_DIR). This
 		// runs at opendir, where the kernel holds no directory lock.
 		n.NotifyContent(0, 0)

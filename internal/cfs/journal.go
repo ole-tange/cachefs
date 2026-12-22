@@ -16,6 +16,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 )
 
 // Journal operations. Namespace ops are replayed against the backing
@@ -94,6 +95,46 @@ const (
 	recRunning
 	recApplied // applied, waiting for older records before it is popped
 )
+
+// JSON cannot hold strings that are not UTF-8, but file names can be any
+// bytes (Latin-1, for instance). Such names are also written as bytes, in
+// fields that older versions ignore.
+type recordJSON struct {
+	*plainRecord
+	PB    []byte `json:"pb,omitempty"`
+	P2B   []byte `json:"p2b,omitempty"`
+	NameB []byte `json:"nb,omitempty"`
+}
+
+type plainRecord Record // without the methods
+
+func (r *Record) MarshalJSON() ([]byte, error) {
+	x := recordJSON{plainRecord: (*plainRecord)(r)}
+	raw := func(s string) []byte {
+		if utf8.ValidString(s) {
+			return nil
+		}
+		return []byte(s)
+	}
+	x.PB, x.P2B, x.NameB = raw(r.P), raw(r.P2), raw(r.Name)
+	return json.Marshal(x)
+}
+
+func (r *Record) UnmarshalJSON(b []byte) error {
+	x := recordJSON{plainRecord: (*plainRecord)(r)}
+	if err := json.Unmarshal(b, &x); err != nil {
+		return err
+	}
+	for _, f := range []struct {
+		s *string
+		b []byte
+	}{{&r.P, x.PB}, {&r.P2, x.P2B}, {&r.Name, x.NameB}} {
+		if f.b != nil {
+			*f.s = string(f.b)
+		}
+	}
+	return nil
+}
 
 // Journal is an append-only log of operations that still have to be
 // applied to the backing directory. Records with Seq <= applied have

@@ -144,6 +144,10 @@ cat MOUNTPOINT/.cachefs/resume   # write the changes anyway, over what is in BAC
 
 To drop the held changes instead, unmount and start with an empty CACHE.
 
+An older cachefs refuses a cache that a newer one has used, if the format of the
+cache is newer than it supports. To go back to a version before 20261252, read
+`.cachefs/sync`, unmount, and start the older one with an empty CACHE.
+
 With `--offline` nothing is compared, so the changes are held until the next mount
 without it, or `resume`. With `--nearline` they are compared when BACKING is awake.
 

@@ -240,8 +240,10 @@ func TestHoldCoarseTimes(t *testing.T) {
 			e.flushesAlone()
 			same(t, "backing", seconds(describe(t, e.back)), want)
 
+			must(t, e.fs.SetPaused(true)) // or it may be written before the unmount
 			must(t, os.WriteFile(e.m("edit"), []byte("local"), 0644))
 			e.unmount()
+			must(t, os.Remove(filepath.Join(e.cache, "paused")))
 			e.move(goCopy)
 			must(t, os.WriteFile(e.b("edit"), []byte("newer, longer"), 0644))
 			e.mount()

@@ -9,6 +9,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -306,6 +307,9 @@ func New(cfg Config) (*FS, error) {
 	}
 	fs.pf = newPrefetcher(fs)
 	fs.lru.setColdInsert(fs.pf.coldInsert())
+	if err := fs.checkFormat(); err != nil {
+		return nil, err
+	}
 	rekeyed, err := fs.resumeRekey()
 	if err != nil {
 		return nil, fmt.Errorf("rekey: %w", err)
@@ -320,9 +324,6 @@ func New(cfg Config) (*FS, error) {
 		return nil, err
 	}
 	fs.rootIno = rst.Ino
-	if err := fs.checkBlockSize(); err != nil {
-		return nil, err
-	}
 	// Before anything in the cache changes: see if it was moved, take
 	// the LRU snapshot of a clean unmount, and remove the clean markers.
 	place, err := fs.findPlace()
@@ -440,22 +441,65 @@ func New(cfg Config) (*FS, error) {
 	return fs, nil
 }
 
-// checkBlockSize records the block size in the cache directory and
-// refuses to start with another one.
-func (fs *FS) checkBlockSize() error {
+// cacheFormat is the format of the cache directory. Raise it with every
+// change that older versions would misread or ignore to the harm of the
+// user's changes: versions that support less refuse to mount the cache.
+//
+//	1, 2  not written down: versions before 20261252
+//	3     identity, hold and rekey; names in the journal as bytes
+const cacheFormat = 3
+
+// checkFormat refuses a cache of a newer format or another block size,
+// and otherwise notes our format, before anything in the cache changes.
+//
+// Both are in the file "blocksize". Versions before 20261252 know only
+// the number, demand that the file holds nothing else, and show what it
+// holds when they refuse. So the text is for their users.
+func (fs *FS) checkFormat() error {
 	p := filepath.Join(fs.cfg.CacheDir, "blocksize")
-	want := fmt.Sprintf("%d\n", fs.bs)
 	b, err := os.ReadFile(p)
-	if os.IsNotExist(err) {
-		return writeFileAtomic(p, []byte(want))
+	if err != nil && !os.IsNotExist(err) {
+		return err
 	}
+	have := strings.TrimSpace(string(b))
+	want := fmt.Sprintf("%d (cache format %d: needs cachefs 20261252 or newer)", fs.bs, cacheFormat)
+	if err == nil && have != want {
+		size, more, _ := strings.Cut(have, " ")
+		if more != "" {
+			var format int
+			if _, err := fmt.Sscanf(more, "(cache format %d:", &format); err != nil {
+				return fmt.Errorf("the format of the cache is unknown: %s: %q", p, have)
+			}
+			if format > cacheFormat {
+				return fmt.Errorf("the cache has format %d, but this cachefs (version %s) supports at most format %d: use a newer cachefs", format, VersionString(), cacheFormat)
+			}
+		}
+		if size != strconv.FormatInt(fs.bs, 10) {
+			return fmt.Errorf("cache directory uses block size %s, configured %d", size, fs.bs)
+		}
+	}
+	if have == want {
+		return nil
+	}
+	if err := os.MkdirAll(fs.cfg.CacheDir, 0700); err != nil {
+		return err
+	}
+	tmp := p + ".tmp"
+	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0600)
 	if err != nil {
 		return err
 	}
-	if string(b) != want {
-		return fmt.Errorf("cache directory uses block size %s, configured %d", strings.TrimSpace(string(b)), fs.bs)
+	defer f.Close()
+	if _, err := f.WriteString(want + "\n"); err != nil {
+		return err
 	}
-	return nil
+	if err := f.Sync(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp, p); err != nil {
+		return err
+	}
+	return syncDir(fs.cfg.CacheDir)
 }
 
 // scanMeta walks the meta directory at startup to count cached blocks,

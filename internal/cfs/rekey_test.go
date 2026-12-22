@@ -6,6 +6,7 @@ package cfs
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -494,6 +495,12 @@ func TestRekeyAfterOlderVersion(t *testing.T) {
 			// is not from this copy.
 			if n := e.fetched() - was; n != 0 && !identity {
 				t.Errorf("%d bytes fetched of plain/f", n)
+			}
+			// A file that the older version made may have got the inode
+			// number of a changed file, whose meta file is lost then.
+			if h := e.fs.hold.Load(); h != nil && h.Doubt > 0 {
+				t.Logf("inode number reused: %v", h)
+				e.ctl("resume")
 			}
 			e.sync()
 			if e.fs.skippedUploads.Load() != 0 {
@@ -1054,5 +1061,17 @@ func TestRekeyTime(t *testing.T) {
 	e.mountedAs(true, "scan")
 	if c := e.fs.cachedBlocks.Load(); c != int64(n) {
 		t.Fatalf("%d blocks cached", c)
+	}
+}
+
+// The names in rekey/commit need not be UTF-8.
+func TestRekeyCommitNames(t *testing.T) {
+	c := rekeyCommit{Keep: []fileName{fileName("a\xe6")}, Relink: []relink{{P: fileName("\xf8"), Ino: 1}}}
+	b, err := json.Marshal(&c)
+	must(t, err)
+	var got rekeyCommit
+	must(t, json.Unmarshal(b, &got))
+	if string(got.Keep[0]) != "a\xe6" || string(got.Relink[0].P) != "\xf8" {
+		t.Errorf("got %q %q", got.Keep, got.Relink[0].P)
 	}
 }
