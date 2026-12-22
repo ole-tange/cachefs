@@ -41,7 +41,8 @@ CACHE/
   meta/xxx/<ino>     meta file for the data entry with inode <ino> (hex; xxx = ino & 0xfff)
   meta/xxx/<ino>.d   hard link to the data file (only files with cached data)
   links/<dev>-<ino>  index of hard links in backing (hex)
-  tmp/               placeholders while they are made (emptied at mount)
+  tmp/               placeholders while they are made (emptied at mount); after a clean
+                     unmount tmp/clean, a second clean marker (see *Rekey*)
   journal            pending operations (JSON lines)
   journal.pos        sequence number: this and all older operations are done
   journal.done       operations done out of order (see *Parallel flush*)
@@ -52,6 +53,8 @@ CACHE/
   clean              exists after a clean unmount, until the next mount changes anything;
                      holds the session in identity
   paused             exists when flushing is paused
+  rekey/             new files while the cache is rekeyed (see *Rekey*)
+  unplaced/          changed files whose names a rekey could not find
 ```
 
 Older caches with 256 meta directories (`meta/xx`) are moved automatically to
@@ -201,14 +204,14 @@ and the journal are fsynced:
 
 1. write `lru.snap.tmp`, fsync it, rename it to `lru.snap`
 2. fsync the cache directory
-3. create `clean` with the session of this mount (from `identity`), fsync it
-   and the cache directory
+3. create `tmp/clean` and then `clean` with the session of this mount (from
+   `identity`), fsync them and the cache directory
 
 Mount, before anything in the cache is changed (journal replay, eviction,
 writes, the `meta/` migration):
 
-1. if `clean` exists and holds the session in `identity`, and the cache was not
-   moved (see *Moved cache*), read and check `lru.snap`
+1. if the cache was moved, rekey it (see *Rekey*); otherwise, if `clean` exists
+   and holds the session in `identity`, read and check `lru.snap`
 2. remove `clean` and `lru.snap`, fsync the cache directory (if that fails,
    the mount fails: a `clean` left behind would make the mount after a crash
    trust an old snapshot)
@@ -610,8 +613,7 @@ and the file gets a new `data` record.
 #### Held uploads
 
 A record finds its data through `<ino>.d` and the generation. That fails for a
-deleted file, but also when the inode numbers of the cache changed (it was
-copied to another file system) or `<ino>.d` was lost or cannot be opened. To
+deleted file, but also when `<ino>.d` was lost or cannot be opened. To
 tell them apart, the record's path is followed forward through the later
 records (renames, links, removals, creates) to the names the file has now:
 
@@ -793,8 +795,8 @@ it is still awake) and `nearline_wakes`.
 The meta files, the `.d` links, `lru.snap` and the journal name files by their
 inode numbers in `cache/data`. In a copy of the cache (rsync, a restored backup)
 the files have other numbers. The first thing a mount does is to see if that has
-happened (`identity.go`, `findPlace`). So far a moved cache is only detected: it
-is logged, `lru.snap` is not used, and nothing else is different.
+happened (`identity.go`, `findPlace`). Then the cache is rekeyed (see *Rekey*).
+A mount never refuses a cache because it was moved.
 
 `CACHE/identity` (JSON) is written anew at every mount: temporary file, fsync,
 rename, fsync of the directory. It holds
@@ -802,7 +804,7 @@ rename, fsync of the directory. It holds
 * `session`: random, new at every mount. `clean` repeats it, so a marker that a
   backup or an incremental copy brought from another session is not believed.
 * `self`, `data`, `meta`: inode number and birth time of the file itself and of
-  the two directories. All 0 after a mount of a moved cache, which stays moved.
+  the two directories.
 * `backing`, `backing_id`, `index_dev`: see below.
 
 The cache was moved if one of these is true:
@@ -835,6 +837,99 @@ Not detected: a restore over the same directory of a backup made less than 2
 seconds before the last change (or, when written in place, less than 2 seconds
 before the restore), and a restore of only parts of the cache, without
 `identity`.
+
+### Rekey
+
+A moved cache gets new meta files, a new `links/` and a new journal with the
+inode numbers that the files have now (`rekey.go`). This takes time once: about
+10 s for 100,000 small files with cached data on a local disk with cold caches,
+and 8 s more to remove the old files. It logs that it works every 10 seconds, and
+what it did in the end; `moved` in `status` tells why it was done, until the
+next mount.
+
+**Steps.** Everything new is made in `rekey/`, beside the old files. The data
+files are not copied or written: the new `.d` and `links/` entries are further
+hard links.
+
+1. build `rekey/meta`, `rekey/links` and `rekey/journal`; `syncfs`
+2. write `rekey/commit` (JSON), with the inode numbers and birth times of itself
+   and of `data/`, and what is left to do in `data/`; fsync
+3. pause if there are pending operations
+4. `meta` to `rekey/meta.old`, `rekey/meta` to `meta`; the same with `links`;
+   `rekey/journal` to `journal`. The records keep their numbers, so
+   `journal.pos` and `journal.done` stay right
+5. in `data/`: link files again that lost their hard links in the copy, repeat
+   pending changes of xattrs (many copies are made without them), remove
+   entries that have no meta file, punch holes where nothing is cached (a copy
+   without `--sparse` has zeros there)
+6. remove both clean markers and `lru.snap`, write the new `identity`, remove
+   `rekey/commit` and then the rest of `rekey/`
+
+Without a commit, the next mount removes `rekey/` and starts over: nothing old
+was changed. With one, it does steps 3–6 again; all of them can be repeated. If
+the cache was copied in the middle, the commit is not from the place where it
+is now: then step 4 is finished, and a full rekey follows. A mount by an older version in the middle of a rekey is not
+handled.
+
+**Which file is it?** The random generation in a meta file, its `.d` link and
+the data record in the journal belong together, whatever the inode numbers are.
+Other records are about names. The journal is replayed on a tree of names, which
+gives the names that each object has now, and `lstat` its inode number. An
+object that is gone gets a random number with the high bit set, the same in all
+its records, as compaction and the order of the flusher go by that. (Its old
+number may be that of another file now.) If one file has several meta files, an
+older version has used the copy without noticing: the latest birth time is that
+of the newest one, and what only the older ones know (dirty blocks above all) is
+added to it.
+
+**What is kept.** Files with cached data, and files with pending changes. All
+other entries in `data/` are placeholders and are removed. No directory is
+listed any more: meta files of directories have no `.d` link, so it is not known
+which was which, and backing may have changed. So the entries come back from
+backing when they are looked up or listed, with the attributes, hard links and
+names that backing has now, and names that are gone from backing disappear.
+
+In a directory that is not listed, names that pending records have made,
+removed or moved are left to the cache, both in lookups and in listings
+(`Journal.ChangedNames`): otherwise a deleted name would come back. Names in the
+cache that backing does not have, and that no record explains, are removed by
+the merge at the first `readdir`, as described in *Check after remount*.
+
+**Which blocks are believed.** A dirty block always is. A clean one can be
+fetched again, so in doubt it is dropped:
+
+* Not at all in a copy that was made while the cache was mounted, or after a
+  crash. The sign is that `clean` or `tmp/clean` does not hold the session in
+  `identity`. rsync copies files before directories, and directories in the
+  order of their names, so `clean` comes first and `tmp/clean` last: a mount
+  that begins while the copy is made removes the last one. (An older version
+  left an empty `clean`. It is believed if there is no `identity`.)
+* Not if it is a hole or all zero. cachefs sets the mtime back after fetching a
+  block, so an incremental rsync takes the new meta file, but skips the data
+  file. If all blocks that are not cached are holes, no copy has filled holes
+  with zeros, and looking for holes is enough. Otherwise (`rsync` without
+  `--sparse`) the first 4 KiB of every cached block are read, and the rest if
+  they are zero. That can take as long as reading the whole cache.
+* Not if backing changed (ctime in the snapshot) after the data file was born.
+
+**Pending changes.** Changed files without a data record get one (and records
+that create the file, and the directories above it, if it was never in
+backing): in a live copy the journal may be older than the meta files. In a copy
+made without hard links (`rsync -a`) the `.d` file is a file of its own. It is
+linked to the names that the journal gives it. Without hard links, only files
+with pending changes are kept. A changed file whose name nothing tells is saved
+as `unplaced/<generation>`. If the meta file of a file with a data record is
+lost, all data in the file that is not zero counts as changed.
+
+Backing may have changed since the copy was made, so nothing is written to it at
+first: the rekey creates `paused` if the journal has records, and it is up to
+the user to `resume`. The text in `paused` has the number of files whose changes
+may be incomplete (dirty blocks that are zero, lost data or meta files) and one
+of them. This is only the ordinary pause: `sync` and `flush` write everything.
+
+Without root, the mode and owner of a directory are in its meta file only. For
+directories above files that are kept, they are taken from backing. If backing
+cannot be asked, they show those of the directory in `cache/data`.
 
 ### Restored backing
 
@@ -895,7 +990,7 @@ with `cat`:
 | `flush` | Starts writing everything journalled so far, in the background; returns at once |
 | `pause` | Pauses writing to backing (kept across unmount/mount) |
 | `resume` | Resumes |
-| `status` | Version, pause, flushing, pending operations and files, age, dirty/cached/fetched/uploaded bytes, prefetch counters, backing bandwidth and latency, active streams (one line each), evicted blocks, errors, operation in progress with duration and upload progress, done/running/compacted operations, skipped uploads, inode changes in backing, operations per second |
+| `status` | Version, pause, why the cache was rekeyed at this mount (only if it was), flushing, pending operations and files, age, dirty/cached/fetched/uploaded bytes, prefetch counters, backing bandwidth and latency, active streams (one line each), evicted blocks, errors, operation in progress with duration and upload progress, done/running/compacted operations, skipped uploads, inode changes in backing, operations per second |
 | `prefetch` | Prefetch settings, `key=value`; writable (see *Streaming and prefetch*) |
 | `version` | Version of the running cachefs |
 | `stacks` | Goroutine dump (for bug reports) |
@@ -969,7 +1064,13 @@ random LRUs (cold extents, marker anywhere), refuse every truncation and every
 changed byte, check that a clean unmount and mount give the same LRU, cold
 segment and counters without the scan, that a crash or a stale, broken or
 foreign `lru.snap` leads to the scan with the counters of the meta files, and
-that `clean` is gone before the journal is opened. The compaction tests replay
+that `clean` is gone before the journal is opened. The rekey tests copy a cache that
+has pending changes of every kind in several ways (rsync and `cp` with and
+without hard links and holes, in Go, over an older copy, back over the same
+directory, while mounted, between two new ext4 file systems that reuse the inode
+numbers), and compare the mount and backing with how the mount was. They stop
+the rekey before each step, and mount there or in another copy. A copy of
+100,000 files is timed by hand (`CFS_TEST_REKEY_FILES`). The compaction tests replay
 journals (random ones made from a model of the cache, and a real `.vidlist`
 updater's) in a model of backing, with and without compaction, with a flusher
 taking records out of order and restarts in between, and cut the journal at
@@ -1021,6 +1122,14 @@ read earlier, writes ahead of a stream, the rate cap and the control file.
   replayed against backing. A journal with cancellations (`c`, `x`) must not be
   loaded by a version older than 20261243, which would replay what they
   cancel.
+* **Moved cache:** `rsync --inplace`, or a restore of only some files, over a
+  cache that was used may not be detected, or give data files that do not fit
+  their meta files. rsync also skips a data file whose size and mtime are the
+  same as in the last copy, also if its contents changed and the mtime was set
+  back. That is seen by the birth time of the data file, but not if that copy
+  was copied once more (a backup that is restored). Use `rsync -aHS --delete` (`-X` for xattrs in cached
+  files) on an unmounted cache. Two copies of one cache with pending changes
+  both write them to backing, and neither can know of the other.
 * **Metadata is not evicted** – only file data. Placeholders for very large
   trees stay.
 * **Without hole punching** eviction cannot free space (logged). A fallback

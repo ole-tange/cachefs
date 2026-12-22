@@ -193,8 +193,8 @@ func (e *env) flushMoved(want string) {
 	t := e.t
 	t.Helper()
 	same(t, "mount after the move", describe(t, e.mnt), want)
-	if _, err := os.Stat(e.b("gone")); err != nil {
-		t.Fatal("pending changes were written although the cache was moved")
+	if _, err := os.Stat(e.b("gone")); err != nil || !e.fs.paused.Load() {
+		t.Fatal("pending changes are not held although the cache was moved")
 	}
 	e.ctl("resume")
 	e.sync()
@@ -378,6 +378,21 @@ func TestRekeySameNumbers(t *testing.T) {
 	}
 	e.mount()
 	e.mountedAs(true, "scan")
+	// What is gone must not have the number of another file.
+	now := inos()
+	gone := 0
+	for _, r := range e.fs.j.pending {
+		for _, ino := range []uint64{r.Ino, r.Pd, r.P2d, r.RIno} {
+			if ino>>63 != 0 {
+				gone++
+			} else if ino != 0 && now[ino] == "" {
+				t.Fatalf("no file has inode %d: %+v", ino, *r)
+			}
+		}
+	}
+	if gone == 0 {
+		t.Fatal("no records about files that are gone")
+	}
 	e.flushMoved(want)
 }
 
@@ -423,12 +438,24 @@ func TestRekeyAfterOlderVersion(t *testing.T) {
 			}
 			e.move(goCopy)
 			id, _ := os.ReadFile(filepath.Join(e.cache, "identity"))
+			// Offline, it changes another block of a changed file.
+			e.cfg.Offline = true
 			e.mount()
-			// It reads a file with a pending chmod, and changes it.
-			for _, n := range []string{"mode", "plain/f"} {
-				_, err := os.ReadFile(e.m(n))
-				must(t, err)
-			}
+			f, err := os.OpenFile(e.m("linked"), os.O_WRONLY, 0)
+			must(t, err)
+			_, err = f.WriteAt(bytes.Repeat([]byte("x"), 64<<10), 128<<10)
+			must(t, err)
+			must(t, f.Close())
+			e.unmount()
+			e.cfg.Offline = false
+			e.mount()
+			// It reads some of a file, and changes one with a pending
+			// chmod.
+			f, err = os.Open(e.m("plain/f"))
+			must(t, err)
+			_, err = f.ReadAt(make([]byte, 10), 300<<10)
+			must(t, err)
+			must(t, f.Close())
 			must(t, os.WriteFile(e.m("mode"), []byte("new"), 0644))
 			must(t, os.WriteFile(e.m("new/more"), []byte("more"), 0644))
 			e.unmount()
@@ -456,6 +483,14 @@ func TestRekeyAfterOlderVersion(t *testing.T) {
 				if s := fmt.Sprintf(" %d bytes %x,", len(got), hash(got)); !hasLine(n, s) {
 					t.Errorf("%s: %s", n, s)
 				}
+			}
+			was := e.fetched()
+			_, err = os.ReadFile(e.m("plain/f"))
+			must(t, err)
+			// With the identity file it is known that the clean marker
+			// is not from this copy.
+			if n := e.fetched() - was; n != 0 && !identity {
+				t.Errorf("%d bytes fetched of plain/f", n)
 			}
 			e.ctl("resume")
 			e.sync()
@@ -519,14 +554,70 @@ func TestRekeyCrash(t *testing.T) {
 	}
 }
 
+// The copy was made while files were renamed into place, and missed one.
+func TestRekeyCopyMissedMeta(t *testing.T) {
+	e := newEnv(t, Config{})
+	data := e.aFile()
+	f, err := os.OpenFile(e.m("f"), os.O_WRONLY, 0)
+	must(t, err)
+	copy(data[100:], "changed")
+	_, err = f.WriteAt(data[100:107], 100)
+	must(t, err)
+	must(t, f.Close())
+	e.unmount()
+	e.move(goCopy)
+	testHookRekey = func(s string) error {
+		if s == "meta in" {
+			return errors.New("crash")
+		}
+		return nil
+	}
+	defer func() { testHookRekey = nil }()
+	if _, err := New(Config{Backing: e.back, CacheDir: e.cache, BlockSize: 64 << 10, Logger: testLogger()}); err == nil {
+		t.Fatal("no crash")
+	}
+	testHookRekey = nil
+	e.move(goCopy)
+	must(t, os.RemoveAll(filepath.Join(e.cache, "rekey/meta")))
+	e.mount()
+	e.mountedAs(true, "scan")
+	e.readsAs("f", data)
+	if n := e.fs.dirtyBlocks.Load(); n != 1 {
+		t.Fatalf("%d dirty blocks: the meta file is lost", n)
+	}
+}
+
+// Another name of a changed file with hard links in backing is still the
+// same file after a move.
+func TestRekeyHardLinks(t *testing.T) {
+	e := newEnv(t, Config{})
+	must(t, os.WriteFile(e.b("a"), []byte("old"), 0644))
+	must(t, os.Link(e.b("a"), e.b("b")))
+	e.mount()
+	must(t, os.WriteFile(e.m("a"), []byte("new"), 0644))
+	e.unmount()
+	e.move(goCopy)
+	must(t, os.Link(e.b("a"), e.b("c")))
+	e.mount()
+	for _, n := range []string{"c", "b"} {
+		e.readsAs(n, []byte("new"))
+		if a, b := statOf(t, e.m("a")).Ino, statOf(t, e.m(n)).Ino; a != b {
+			t.Fatalf("a is inode %d, %s is %d", a, n, b)
+		}
+	}
+}
+
 // rsync skips a data file whose size and mtime are the same, also when
 // blocks were fetched into it since the last copy: its new meta file must
 // not be believed then.
 func TestRekeyIncrementalRsync(t *testing.T) {
 	needRsync(t)
 	for _, args := range []string{"-aH", "-aHS"} {
-		for _, older := range []bool{false, true} {
-			t.Run(fmt.Sprintf("%s, identity %v", args, !older), func(t *testing.T) {
+		for _, c := range []struct {
+			name         string
+			older, again bool
+		}{{"identity", false, false}, {"no identity", true, false}, {"copied again", false, true}} {
+			t.Run(args+", "+c.name, func(t *testing.T) {
 				t.Parallel()
 				e := newEnv(t, Config{})
 				r := rand.New(rand.NewSource(1))
@@ -559,11 +650,18 @@ func TestRekeyIncrementalRsync(t *testing.T) {
 					must(t, err)
 				}
 				e.unmount()
-				if older {
+				if c.older {
 					e.olderVersion()
 				}
 				run(t, "rsync", args, "--delete", e.cache+"/.", backup)
 				e.cache = backup
+				if c.again {
+					// Now all data files are as new as the identity
+					// file, and no birth time shows that other is an
+					// older one.
+					names = []string{"part", "later", "all"}
+					e.move(copyCmd("cp", "-a"))
+				}
 				e.mount()
 				e.mountedAs(true, "scan")
 				for _, n := range names {
@@ -821,7 +919,9 @@ func TestRekeyNotRoot(t *testing.T) {
 		cmd := exec.Command(bin, "-test.run=^TestRekeyNotRoot$", "-test.v")
 		cmd.Dir = d
 		cmd.Env = append(os.Environ(), "TMPDIR="+d, "CFS_TEST_NOTROOT="+b)
-		cmd.SysProcAttr = &syscall.SysProcAttr{Credential: &syscall.Credential{Uid: nobody, Gid: nobody}}
+		// It may mount, also where /dev/fuse is only for root.
+		cmd.SysProcAttr = &syscall.SysProcAttr{Credential: &syscall.Credential{Uid: nobody, Gid: nobody},
+			AmbientCaps: []uintptr{unix.CAP_SYS_ADMIN, unix.CAP_DAC_OVERRIDE}}
 		out, err := cmd.CombinedOutput()
 		if err != nil {
 			t.Fatalf("%v\n%s", err, out)
@@ -849,7 +949,6 @@ func TestRekeyNotRoot(t *testing.T) {
 	e.mount()
 	want := describe(t, e.mnt)
 	same(t, "first mount", want, describe(t, e.back))
-	// An empty file in data/ stands for a device.
 	must(t, os.Mkdir(e.m("d/nd"), 0500))
 	must(t, os.Chmod(e.m("d/nd"), 0100))
 	must(t, os.Chmod(e.m("d/ro/mine"), 0040))
@@ -907,14 +1006,21 @@ func TestJournalNumbersNotReused(t *testing.T) {
 	must(t, j.Done(j.pending[1], nil, 0))
 	must(t, j.Done(j.pending[2], nil, 0))
 	must(t, j.Close())
-	done, err := os.ReadFile(filepath.Join(d, "journal.done"))
+	p := filepath.Join(d, "journal.done")
+	done, err := os.ReadFile(p)
 	must(t, err)
-	j = openTestJournal(t, d)
-	// journal.done is as it was when the power fails now.
-	must(t, os.WriteFile(filepath.Join(d, "journal.done"), done, 0600))
+	// The journal is written anew without b and c. That journal.done is
+	// empty then does not reach the disk before a power failure.
+	reopen := func() {
+		j = openTestJournal(t, d)
+		must(t, os.WriteFile(p, done, 0600))
+	}
+	reopen()
+	must(t, j.Close())
+	reopen()
 	appendAll(t, j, mknod("d", 4), mknod("e", 5))
 	must(t, j.Close())
-	j = openTestJournal(t, d)
+	reopen()
 	defer j.Close()
 	wantOps(t, j, "mknod a", "mknod d", "mknod e")
 }

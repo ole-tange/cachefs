@@ -106,9 +106,8 @@ func (fs *FS) resumeRekey() (here bool, err error) {
 		// Without birth times the numbers may be the same by chance.
 		here = self == c.Self && data == c.Data && self.Born != 0
 	}
-	if !here && pathExists(fs.metaDir) && (!committed || pathExists(fs.rekeyPath("meta"))) {
-		// Not committed, or removed in part when it was done. Or a copy
-		// made in the middle: the old files are still in place.
+	if !committed && pathExists(fs.metaDir) {
+		// The old files are still in place, or it was done.
 		return false, os.RemoveAll(fs.rekeyPath(""))
 	}
 	fs.log.Printf("rekey: finishing what an earlier mount began")
@@ -116,7 +115,8 @@ func (fs *FS) resumeRekey() (here bool, err error) {
 		return false, err
 	}
 	if !here {
-		// Keyed for the place that it was copied from.
+		// Keyed for the place that it was copied from in the middle of
+		// the rekey.
 		return false, fs.rekeyDone()
 	}
 	return true, nil
@@ -142,16 +142,6 @@ func (fs *FS) rekeyForward(c *rekeyCommit, here bool) error {
 		if err := writeFileAtomic(fs.pausePath(), []byte(msg)); err != nil {
 			return err
 		}
-	}
-	// What the markers say about clean blocks is used up, and a copy
-	// made from here on must not believe them.
-	for _, p := range []string{fs.cleanPath(), fs.lateCleanPath(), fs.lruSnapPath()} {
-		if err := os.Remove(p); err != nil && !os.IsNotExist(err) {
-			return err
-		}
-	}
-	if err := syncDir(fs.cfg.CacheDir); err != nil {
-		return err
 	}
 	for _, name := range []string{"meta", "links"} {
 		if err := fs.rekeySwap(name); err != nil {
@@ -210,6 +200,10 @@ func (fs *FS) rekeySwap(name string) error {
 	}
 	cur, next, old := filepath.Join(fs.cfg.CacheDir, name), fs.rekeyPath(name), fs.rekeyPath(name+".old")
 	if !pathExists(next) {
+		if !pathExists(cur) && pathExists(old) {
+			// A copy that missed the new one.
+			return os.Rename(old, cur)
+		}
 		return nil
 	}
 	if pathExists(cur) {
@@ -382,19 +376,28 @@ func (fs *FS) rekeyDone() error {
 	if err := rekeyStep("clean up"); err != nil {
 		return err
 	}
-	return os.RemoveAll(fs.rekeyPath(""))
+	t0 := time.Now()
+	if err := os.RemoveAll(fs.rekeyPath("")); err != nil {
+		return err
+	}
+	fs.log.Printf("rekey: removed the old files in %v", time.Since(t0).Round(time.Millisecond))
+	return nil
 }
 
 // rekeyer builds the new files.
 type rekeyer struct {
 	fs *FS
 	j  *Journal
-	// whole: clean blocks can be believed (place.whole), at least for
-	// data files born at since or later: those are from the same copy as
-	// the identity file. Others may be from an earlier copy that rsync
-	// did not update, as cachefs keeps the mtime when it fetches blocks.
+	// whole: clean blocks can be believed (place.whole), if there is
+	// data in them (checkBlocks).
 	whole bool
+	// since: data files born then or later are from the same copy as the
+	// identity file.
 	since int64
+	// holes and dense: there are blocks that are not cached, and are
+	// holes or not. If all are holes, no copy has filled them with
+	// zeros, and a block without data can be told without reading.
+	holes, dense atomic.Bool
 
 	ents  map[uint64]*dataEnt // data/ by inode number
 	metas map[uint64]*oldMeta // meta/ by the inode number in the name
@@ -503,6 +506,14 @@ func (fs *FS) rekey(p place) error {
 	r.readMetas()
 	r.matchFiles()
 	r.matchRecords(p.id)
+	if r.whole {
+		if err := r.each(r.findHoles); err != nil {
+			return err
+		}
+		if r.dense.Load() || !r.holes.Load() {
+			fs.log.Printf("rekey: the copy may have zeros for data that is missing (it was made without --sparse): a part of every cached block is read")
+		}
+	}
 	if err := r.each(r.checkBlocks); err != nil {
 		return err
 	}
@@ -764,7 +775,6 @@ func (r *rekeyer) matchRecords(id *identity) {
 	for n, o := range r.objs {
 		r.resolve(n, o)
 	}
-	r.deviceAttrs()
 
 	// Records about one object keep one number, also when it is gone:
 	// compaction and the order of the flusher go by that. An object that
@@ -889,36 +899,6 @@ func (r *rekeyer) resolve(n *nsNode, o *rekeyObj) {
 	}
 }
 
-// deviceAttrs gives the empty files that stand for fifos and devices made
-// without root their attributes again: the records about them have no
-// inode numbers.
-func (r *rekeyer) deviceAttrs() {
-	if r.fs.isRoot {
-		return
-	}
-	tree := newNSTree()
-	made := map[*nsNode]*metaHdr{}
-	for _, rec := range r.j.pending {
-		n := tree.step(rec).obj
-		h := made[n]
-		switch typ := rec.Mode & unix.S_IFMT; {
-		case rec.Op == OpMknod && typ != 0 && typ != unix.S_IFREG:
-			made[n] = &metaHdr{flags: fOverride, ovMode: rec.Mode, ovUid: uint32(rec.Uid), ovGid: uint32(rec.Gid), ovRdev: rec.Rdev}
-		case rec.Op == OpChmod && h != nil:
-			h.ovMode = h.ovMode&unix.S_IFMT | rec.Mode&07777
-		case rec.Op == OpChown && h != nil:
-			h.ovUid, h.ovGid = uint32(rec.Uid), uint32(rec.Gid)
-		}
-	}
-	for n, h := range made {
-		for _, p := range tree.paths(n) {
-			if ent := r.at(p); ent != nil && ent.is(unix.S_IFREG) {
-				r.byIno[ent.ino] = &newMeta{ent: ent, h: *h, named: true}
-			}
-		}
-	}
-}
-
 // each calls fn for all new meta files, from several goroutines.
 func (r *rekeyer) each(fn func(m *newMeta) error) error {
 	next := make(chan *newMeta)
@@ -944,20 +924,57 @@ func (r *rekeyer) each(fn func(m *newMeta) error) error {
 	return errors.Join(errs...)
 }
 
+// openData opens the data file of m.
+func (r *rekeyer) openData(m *newMeta) (d dataMap, blocks int64, err error) {
+	fd, err := unix.Open(m.data, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return d, 0, fmt.Errorf("%s: %w", m.data, err)
+	}
+	return dataMap{fd: fd, bs: int(r.fs.bs)}, r.fs.numBlocks(m.ent.size), nil
+}
+
+// findHoles sets r.holes and r.dense.
+func (r *rekeyer) findHoles(m *newMeta) error {
+	if m.h.flags&fData == 0 {
+		return nil
+	}
+	d, blocks, err := r.openData(m)
+	if err != nil {
+		return err
+	}
+	defer unix.Close(d.fd)
+	for b := int64(0); b < blocks && !r.dense.Load(); b++ {
+		if getBits(m.bm, b) != bNone {
+			continue
+		}
+		if d.hole(b) {
+			r.holes.Store(true)
+		} else {
+			r.dense.Store(true)
+		}
+	}
+	return nil
+}
+
 // checkBlocks decides which blocks of a file are cached and dirty.
+//
+// rsync skips a file with the same size and mtime. cachefs sets the mtime
+// back when it has fetched a block, so an rsync over an older copy takes
+// the new meta file, but not the block: there is a hole, or zeros if the
+// file was not copied as a sparse one. That copy may have been copied
+// again, so all files are the same age now.
 func (r *rekeyer) checkBlocks(m *newMeta) error {
 	if m.h.flags&fData == 0 || m.ent.lone && !m.named && !hasBits(m.bm, bDirty) {
 		return nil
 	}
-	fd, err := unix.Open(m.data, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	d, blocks, err := r.openData(m)
 	if err != nil {
-		return fmt.Errorf("%s: %w", m.data, err)
+		return err
 	}
-	defer unix.Close(fd)
-	born := m.ent.bt.ns()
-	sure := r.whole && born >= r.since
+	defer unix.Close(d.fd)
 	believe := r.whole
-	if snap := m.h.flags&fSnap != 0; !sure && born != 0 && snap && m.h.snapCtime > born {
+	born := m.ent.bt.ns()
+	if born != 0 && m.h.flags&fSnap != 0 && m.h.snapCtime > born {
 		// Backing changed after this copy of the data was made.
 		believe = false
 	}
@@ -966,20 +983,24 @@ func (r *rekeyer) checkBlocks(m *newMeta) error {
 		// file does not know of was written while it was copied.
 		m.rebuild = true
 	}
-	d := dataMap{fd: fd, bs: int(r.fs.bs)}
-	blocks := r.fs.numBlocks(m.ent.size)
+	missing := d.empty
+	if r.holes.Load() && !r.dense.Load() {
+		missing = d.hole
+	}
+	// Zeros in a changed block may have been written, or the data is
+	// missing. A local change sets the mtime, so rsync has seen it.
+	sure := r.whole && born >= r.since
 	bm := make([]byte, (blocks+3)/4)
 	doubt := false
 	for b := int64(0); b < blocks; b++ {
 		v := getBits(m.bm, b)
 		switch {
 		case v == bClean:
-			if !believe || d.hole(b) || !sure && d.empty(b) {
+			if !believe || missing(b) {
 				v = bNone
 				r.dropped.Add(1)
 			}
 		case v == bDirty:
-			// Zeros may have been written, or the data is missing.
 			doubt = doubt || !sure && d.empty(b)
 		case m.rebuild && !d.empty(b):
 			v = bDirty

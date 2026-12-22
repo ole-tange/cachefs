@@ -275,8 +275,8 @@ func TestIdentitySameInodes(t *testing.T) {
 // Without birth times, a copy whose identity file, data/ and meta/ have
 // the old inode numbers by chance is known by the files in it.
 func TestIdentitySameInodesNoBirthTimes(t *testing.T) {
+	noBirthTimes(t) // until after the unmount
 	e := newEnv(t, Config{})
-	noBirthTimes(t)
 	e.aFile()
 	e.unmount()
 	old := e.cache
