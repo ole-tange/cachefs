@@ -72,6 +72,7 @@ const (
 	fOverride = 1 << 2 // ov* fields are the real attributes
 	fData     = 1 << 3 // bitmap and backingSize are valid
 	fSnap     = 1 << 4 // snap* describe the backing file
+	fAll      = 1<<5 - 1
 )
 
 type btime struct {
@@ -185,6 +186,12 @@ func decodeMeta(buf []byte, bs int64) (*metaHdr, []byte, error) {
 	if b := le.Uint32(buf[8:]); int64(b) != bs {
 		return nil, nil, fmt.Errorf("meta block size %d differs from configured %d", b, bs)
 	}
+	if f := le.Uint32(buf[12:]); f&^fAll != 0 {
+		return nil, nil, fmt.Errorf("unknown meta flags %#x", f)
+	}
+	if n := int64(le.Uint64(buf[16:])); n < 0 {
+		return nil, nil, fmt.Errorf("bad backing size %d in meta", n)
+	}
 	bl := int(le.Uint16(buf[88:]))
 	if bl > maxBino {
 		return nil, nil, errors.New("bad bino length")
@@ -277,7 +284,17 @@ func (fs *FS) linkIno(ino uint64) uint64 {
 }
 
 func (fs *FS) readMetaFile(ino uint64) (*metaHdr, []byte, error) {
-	buf, err := os.ReadFile(fs.metaPath(ino))
+	p := fs.metaPath(ino)
+	var st unix.Stat_t
+	if unix.Stat(p, &st) == nil && st.Size > 1<<20 {
+		// Damage can make it any size: do not read more than the data
+		// file has blocks for.
+		var d unix.Stat_t
+		if unix.Lstat(fs.linkPath(ino), &d) != nil || st.Size > metaHeaderSize+2*(fs.numBlocks(d.Size)/4+1)+1<<20 {
+			return nil, nil, fmt.Errorf("meta file of %d bytes for a file of %d bytes", st.Size, d.Size)
+		}
+	}
+	buf, err := os.ReadFile(p)
 	if err != nil {
 		return nil, nil, err
 	}

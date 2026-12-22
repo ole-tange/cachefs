@@ -254,16 +254,17 @@ func TestHeaderOfRemovedFile(t *testing.T) {
 
 // A data record whose cached data cannot be found, although the file is
 // still in the cache, is kept and shown, until the file is deleted. Here
-// its "<ino>.d" link was lost.
+// its "<ino>.d" link was lost while the cache is mounted. The next mount
+// makes the link again, and holds the changes.
 func TestUploadHeldWhenDataNotFound(t *testing.T) {
 	e := newEnv(t, Config{})
 	must(t, os.WriteFile(e.b("f"), []byte("old"), 0644))
 	e.mount()
 	must(t, os.WriteFile(e.m("f"), []byte("changed"), 0644))
 	e.unmount()
+	e.mount()
 	ino := statOf(t, filepath.Join(e.cache, "data/f")).Ino
 	must(t, os.Remove(filepath.Join(e.cache, "meta", fmt.Sprintf("%03x", ino&0xfff), fmt.Sprintf("%x.d", ino))))
-	e.mount()
 	must(t, os.Rename(e.m("f"), e.m("g"))) // the record says f
 	e.ctl("flush")
 	held := func() bool {
@@ -282,8 +283,13 @@ func TestUploadHeldWhenDataNotFound(t *testing.T) {
 	if n := pendingOps(e.fs.j); !strings.Contains(n, OpData) {
 		t.Fatalf("the record is gone: %q", n)
 	}
+	if b, _ := os.ReadFile(e.m("g")); string(b) != "changed" {
+		t.Fatalf("g is %q", b)
+	}
+	e.isHeld("damaged")
 	// Nothing to upload when the file is deleted.
 	must(t, os.Remove(e.m("g")))
+	e.ctl("resume")
 	e.syncSoon()
 	if e.fs.skippedUploads.Load() != 1 || held() {
 		t.Fatal(e.fs.Status())

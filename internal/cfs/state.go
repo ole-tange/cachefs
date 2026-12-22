@@ -318,7 +318,9 @@ func (st *fileState) materializeLocked() error {
 	st.gen = newGen()
 	st.flags |= fData
 	st.metaDirty = true
-	return nil
+	// The journal names the generation, and only the meta file knows the
+	// size in backing: after a crash both must be there.
+	return st.persistLocked(false)
 }
 
 func (fs *FS) putState(st *fileState) { fs.putStateTry(st, true) }

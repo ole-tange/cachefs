@@ -104,6 +104,11 @@ func (fs *FS) compare(st *fileState, b *unix.Stat_t, rel, brel string) bool {
 	if h.flags&fSnap != 0 {
 		changed = !fs.snapMatches(&h, b, h.snapMount == fs.mountID)
 		why = snapDiff(&h, b, h.snapMount == fs.mountID)
+		if !changed && h.flags&fData != 0 && (h.backingSize != h.snapSize || cst.Size != h.snapSize) {
+			// Without local changes all three are the same.
+			changed = true
+			why = fmt.Sprintf("the cache is damaged: size %d, %d and %d (data, meta, backing)", cst.Size, h.backingSize, b.Size)
+		}
 	} else {
 		// Older cache entry without a snapshot: compare with the
 		// cache copy, which got size and mtime from backing.

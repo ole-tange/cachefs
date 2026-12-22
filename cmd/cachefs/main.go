@@ -53,6 +53,7 @@ func main() {
 		paused     = flag.Bool("paused", false, "start with writing to BACKING paused (also: cat MOUNT/.cachefs/pause)")
 		version    = flag.Bool("version", false, "print the version and exit")
 		slowFlush  = flag.Bool("debug-slow-flush", false, "debug: apply at most ~30 operations per second to BACKING")
+		force      = flag.Bool("force", false, "mount although the journal in CACHE is damaged: what can be read of it is used, and nothing is written to BACKING before cat MOUNT/.cachefs/resume")
 		resume     = flag.Bool("resume", false, "clear a pause kept from an earlier mount")
 	)
 	flag.Usage = func() {
@@ -116,6 +117,10 @@ func main() {
 		cfs.LogName(args[0]), cfs.LogName(args[1]), cfs.LogName(args[2]))
 
 	mnt := absMount(args[2])
+	// Until the process ends.
+	if _, err := cfs.LockCache(args[1]); err != nil {
+		log.Fatal(err)
+	}
 	c, err := cfs.New(cfs.Config{
 		Backing:        args[0],
 		CacheDir:       args[1],
@@ -139,6 +144,7 @@ func main() {
 		Nearline:       *nearline,
 		NearlineAwake:  *nlAwake,
 		NoCopyXattrs:   !*copyXattr,
+		Force:          *force,
 	})
 	if err != nil {
 		log.Fatal(err)

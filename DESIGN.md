@@ -57,6 +57,8 @@ CACHE/
   paused             exists when flushing is paused
   rekey/             new files while the cache is rekeyed (see *Rekey*)
   unplaced/          changed files whose names a rekey could not find
+  lock               locked (flock) while the cache is mounted
+  journal.damaged-*/ the files of a damaged journal that was mounted with --force
 ```
 
 Older caches with 256 meta directories (`meta/xx`) are moved automatically to
@@ -689,6 +691,45 @@ Each call is a round trip over a network, so the flusher saves where it can:
   `00`) *before* punching a hole.
 * `/.cachefs/sync` writes everything to backing, fsyncs the uploaded files and
   calls `syncfs` on backing.
+* The meta file is also written when a file gets its first cached data (the
+  journal names its generation), and after an upload, before the record leaves
+  the journal.
+
+### Meta files older than the data
+
+If cachefs is killed between two checkpoints, the data and the journal have a
+change that the meta file does not know of. So after an unmount that was not
+clean, each file with a pending data record is looked at (`recoverChanged` in
+`damage.go`). If its meta file was not written after the last change of the data
+file (mtime against ctime), all data in the file counts as changed, and is
+uploaded. A block that is in backing but has a hole here was being written when
+cachefs was killed; it does not count. If the file system does not tell where
+holes are, blocks of zeros do not count either.
+
+### Damage
+
+Bits can flip, and blocks can get lost or end up in another place. These checks
+at mount keep such damage from reaching backing (`damage.go`):
+
+* **The journal.** Each line must be what cachefs writes, byte for byte: known
+  fields and operations, paths inside the file system, rising numbers. And
+  `journal.pos` must not be beyond the last line. Otherwise the mount is refused
+  with *run fsck, or use --force*, and nothing is changed. Half a line, or zeros,
+  at the end is what a crash leaves, and is ignored.
+* **`--force`** saves the journal files in `journal.damaged-<time>/`, uses the
+  lines that are sound, and holds the changes (see *Held changes*) until the user
+  reads `resume`.
+* **Files and names with pending changes**, after a clean unmount: the names must
+  be as the journal says, and the meta file and the `.d` link must fit. What is
+  lost is made again from the other parts, with all cached data in the file
+  counted as changed, and the changes are held.
+* **Files without changes**: if the sizes of the data file, in the meta file and
+  in its snapshot differ, the file is fetched again (`compare`). Not with
+  `--offline`.
+* **`lock`**: a second cachefs on the same cache is refused.
+
+Damage inside the data of a block, a flipped bit in a bitmap, and a wrong mode,
+time or attribute in the journal are not noticed. That needs checksums.
 
 ### Shutdown
 
@@ -1215,6 +1256,7 @@ read earlier, writes ahead of a stream, the rate cap and the control file.
 
 ## Known limitations and next steps
 
+* **There is no fsck yet**, though the message about a damaged journal names it.
 * **sshfs and hard links:** sshfs shows each name as its own inode with its own
   page cache. Data written via one name can look stale via another. Backing
   ends up correct, but hard links should be avoided on sshfs.
