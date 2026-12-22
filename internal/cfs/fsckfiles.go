@@ -439,6 +439,10 @@ func (w *fsckWorker) checkFile(s *fsckShard, f *fsckFile) {
 	// The cached data.
 	switch {
 	case h.flags&fData == 0:
+		if ms.Size > 1<<20 {
+			// Too large for a mount to read it, see readMetaFile.
+			say("M-LEN", c.class(false, rec != nil), fmt.Sprintf("its meta file has %d bytes, but it has no cached data", ms.Size))
+		}
 		if linked && e != nil {
 			say("D-MISSING", FsckInfo, "it has a link in meta/, but no cached data")
 		}

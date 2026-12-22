@@ -57,6 +57,10 @@ func tree(t *testing.T, root string) map[string]string {
 			m[rel] = "link to " + to
 			return err
 		default:
+			if size := statOf(t, p).Size; size > 1<<26 {
+				m[rel] = fmt.Sprintf("file: %d bytes", size)
+				return nil
+			}
 			b, err := os.ReadFile(p)
 			m[rel] = "file:" + string(b)
 			return err
@@ -604,6 +608,7 @@ func TestRepairMuchDamage(t *testing.T) {
 				same(t, "backing before resume", exact(t, e.back), back)
 				e.ctl("resume")
 			}
+			e.ctl("flush")
 			for end := time.Now().Add(20 * time.Second); e.fs.j.PendingCount() > 0; time.Sleep(5 * time.Millisecond) {
 				if time.Now().After(end) {
 					t.Fatalf("not all changes are written:\n%s\n%s", pendingOps(e.fs.j), e.ctl("status"))

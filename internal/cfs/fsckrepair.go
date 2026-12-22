@@ -85,7 +85,7 @@ type planner struct {
 	mention  map[string]bool // paths in the journal
 	taken    map[string]bool // paths in data/ that are free after the plan began
 	made     map[string]uint64
-	moved    map[string]bool // paths that go to old/ or lost/
+	moved    map[string]bool       // paths that go to old/ or lost/
 	dirs     map[string]bool       // in plan.Dirs
 	unlisted map[string]bool       // directories in data/ to be listed again
 	allDirs  bool                  // all of them
@@ -974,7 +974,7 @@ func (p *planner) relTo(abs string) string {
 func (p *planner) linkRel(ino uint64) string { return p.relTo(p.c.fs.linkPath(ino)) }
 func (p *planner) metaRel(ino uint64) string { return p.relTo(p.c.fs.metaPath(ino)) }
 
-// changedBlocks reports whether the meta file says that blocks are changed.
+// changed reports whether the meta file says that blocks are changed.
 func (f *repairFile) changed() bool { return f.h != nil && hasState(f.words, bDirty) }
 
 // about reports whether pending records are about the file or its names.
@@ -1097,11 +1097,12 @@ func (p *planner) nameLost(r replayProblem) error {
 		return p.forgetObject(r, n)
 	}
 	p.tellReplay(r, "the file gets the name back that it has in the journal")
+	had := f.names // without the new one
 	if err := p.name(r.path, f); err != nil {
 		return err
 	}
 	// Its other names are wrong, unless it has hard links in backing.
-	if f.h == nil || f.h.bino != "" || int(f.st.Nlink) > len(f.names)+1 {
+	if f.h == nil || f.h.bino != "" || int(f.st.Nlink) > len(had)+1 {
 		return nil
 	}
 	right := map[string]bool{}
@@ -1112,7 +1113,7 @@ func (p *planner) nameLost(r replayProblem) error {
 			}
 		}
 	}
-	for _, n := range f.names {
+	for _, n := range had {
 		if !right[n] && !p.taken[n] {
 			if err := p.unname(n, f); err != nil {
 				return err
@@ -1223,6 +1224,7 @@ func (p *planner) name(path string, f *repairFile) error {
 	p.tell(f.ino, "it gets the name back that it has in the journal")
 	p.step(phaseNames, repairStep{Do: stepLink, Path: planPath("data/" + path), To: planPath(p.linkRel(f.ino)), Ino: f.ino})
 	p.made[path], p.touched[f.ino] = f.ino, true
+	f.names = slices.Insert(slices.Clone(f.names), 0, path)
 	p.unlist(parentPath(path))
 	return nil
 }
@@ -1340,6 +1342,7 @@ func (p *planner) unname(path string, f *repairFile) error {
 		return err
 	}
 	p.taken[path], p.touched[f.ino] = true, true
+	f.names = slices.DeleteFunc(slices.Clone(f.names), func(n string) bool { return n == path })
 	p.unlist(parentPath(path))
 	p.step(phaseAway, repairStep{Do: stepUnlink, Path: planPath("data/" + path), To: planPath(p.linkRel(f.ino)), Ino: f.ino})
 	return nil
@@ -1938,7 +1941,7 @@ func (p *planner) changedFile(f *repairFile, unsure bool) error {
 	}
 	h.flags &^= fBlocks
 	h.backingSize = min(h.backingSize, size)
-	if h.version == 2 && h.flags&fSnap != 0 {
+	if h.version == 2 && h.flags&fSnap != 0 && h.snapSize >= 0 {
 		h.backingSize = min(h.backingSize, h.snapSize)
 	}
 	if h.atime == 0 {

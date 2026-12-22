@@ -256,6 +256,7 @@ var fsckFaults = []struct {
 	{"meta file cut", "M-LEN DIRTY edit", func(t *testing.T, e *env) { p, _ := e.metaFile("edit"); must(t, os.Truncate(p, 262)) }},
 	{"meta file longer", "M-LEN CLEAN clean", func(t *testing.T, e *env) { p, _ := e.metaFile("clean"); must(t, os.Truncate(p, 300)) }},
 	{"meta file huge", "M-LEN CLEAN clean", func(t *testing.T, e *env) { p, _ := e.metaFile("clean"); must(t, os.Truncate(p, 1<<43)) }},
+	{"meta file of a directory huge", "M-LEN CLEAN dir", func(t *testing.T, e *env) { p, _ := e.metaFile("dir"); must(t, os.Truncate(p, 1<<41)) }},
 	{"meta files swapped", "M-SUM CLEAN clean, M-SUM DIRTY edit", func(t *testing.T, e *env) {
 		p, _ := e.metaFile("clean")
 		q, _ := e.metaFile("edit")
