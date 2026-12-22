@@ -1,0 +1,31 @@
+# SPDX-FileCopyrightText: 2026 Ole Tange
+#
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+Source: cachefs
+Section: utils
+Maintainer: Ole Tange <github.com@tange.dk>
+# cachefs does not support 32-bit machines.
+Build-Depends: architecture-is-64-bit,
+               debhelper-compat (= 13),
+               dh-sequence-golang,
+               golang-any (>= 2:1.26~),
+               golang-github-hanwen-go-fuse-dev (>= 2.8),
+               golang-golang-x-sys-dev (>= 0.50)
+Standards-Version: 4.7.4
+Homepage: https://github.com/ole-tange/cachefs
+Vcs-Browser: https://github.com/ole-tange/cachefs
+Vcs-Git: https://github.com/ole-tange/cachefs.git
+XS-Go-Import-Path: ole.tange.dk/software/cachefs
+
+Package: cachefs
+Architecture: any
+# bash, find and perl-base, which has the modules, are always there.
+Depends: fuse3,
+         ${misc:Depends},
+         ${shlibs:Depends}
+Static-Built-Using: ${misc:Static-Built-Using}
+Description: FUSE file system that caches a slow directory on a fast disk
+ cachefs caches a slow directory (NFS, sshfs, USB disk, ...) in a fast
+ local directory. It fetches only the blocks that are read, writes changes
+ back in the background, and can be paused, e.g. on an expensive connection.

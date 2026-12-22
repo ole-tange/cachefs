@@ -1,0 +1,50 @@
+# SPDX-FileCopyrightText: 2026 Ole Tange
+#
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+# Contributor: Ole Tange <github.com@tange.dk>
+# Maintainer: Ole Tange <github.com@tange.dk>
+
+# "make apkbuild" fills in the version and the checksum.
+pkgname=cachefs
+pkgver=@VERSION@
+pkgrel=0
+pkgdesc="FUSE file system that caches a slow directory on a fast disk"
+url="https://github.com/ole-tange/cachefs"
+# cachefs does not support 32-bit machines
+arch="all !armhf !armv7 !x86"
+license="GPL-3.0-or-later"
+depends="bash fuse3 perl"
+makedepends="go"
+subpackages="$pkgname-doc"
+source="$pkgname-$pkgver.tar.gz::https://github.com/ole-tange/cachefs/archive/refs/tags/$pkgver.tar.gz"
+options="net" # go fetches the libraries
+
+export GOCACHE="${GOCACHE:-"$srcdir/go-cache"}"
+export GOTMPDIR="${GOTMPDIR:-"$srcdir"}"
+export GOMODCACHE="${GOMODCACHE:-"$srcdir/go"}"
+
+prepare() {
+	default_prepare
+	go mod download -modcacherw
+}
+
+build() {
+	make build man
+}
+
+check() {
+	# The tests mount FUSE file systems, which build machines do not allow.
+	./cachefs --version | grep -F "$pkgver"
+}
+
+package() {
+	# "-o build": do not build again.
+	make -o build install install-man DESTDIR="$pkgdir" PREFIX=/usr
+	install -Dm644 -t "$pkgdir"/usr/share/doc/$pkgname README.md DESIGN.md
+	install -Dm644 -t "$pkgdir"/usr/share/licenses/$pkgname packaging/copyright LICENSES/GPL-3.0-or-later.txt
+}
+
+sha512sums="
+@SHA512@  cachefs-@VERSION@.tar.gz
+"

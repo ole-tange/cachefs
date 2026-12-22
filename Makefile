@@ -12,13 +12,15 @@ GO ?= go
 # "make bump" sets it; do that in every commit that changes the program.
 VERSION ?= $(shell cat VERSION 2>/dev/null || echo 0)
 LDFLAGS = -X ole.tange.dk/software/cachefs/internal/cfs.Version=$(VERSION)
+# More -ldflags, for the packages of distributions.
+GO_LDFLAGS ?=
 
-.PHONY: bump all build test test-race test-long test-stress vet fmt reuse reuse-lint install uninstall clean packages deb rpm archlinux apk man install-man FORCE
+.PHONY: bump all build test test-race test-long test-stress vet fmt reuse reuse-lint install uninstall clean packages deb rpm archlinux apk man install-man source-packages tarball dsc srpm pkgbuild apkbuild FORCE
 
 all: build
 
 build:
-	$(GO) build -ldflags "$(LDFLAGS)" -o cachefs ./cmd/cachefs
+	$(GO) build -ldflags "$(LDFLAGS) $(GO_LDFLAGS)" -o cachefs ./cmd/cachefs
 
 # The tests mount FUSE file systems: run as root, or as a user who may
 # use /dev/fuse and fusermount3. CFS_TEST_BACKING=/dir puts the backing
@@ -108,6 +110,65 @@ deb rpm archlinux apk: $(ARCHES:%=dist/bin/%/cachefs)
 
 dist/bin/%/cachefs: FORCE
 	CGO_ENABLED=0 GOOS=linux GOARCH=$* $(GO) build -trimpath -ldflags "-s -w $(LDFLAGS)" -o $@ ./cmd/cachefs
+
+# Source packages, in dist/, from which the distributions build their own
+# packages: "make dsc" for Debian (needs dpkg-dev), "make srpm" for Fedora
+# (needs rpm-build; Debian: rpm), "make pkgbuild" for Arch Linux and "make
+# apkbuild" for Alpine. "make source-packages" makes all of them. The
+# release tarball is the last commit, without later changes.
+#
+# The recipes in packaging/ expect the release tarball at the address that
+# GitHub gives it when the commit has the tag VERSION, e.g. 20261257. The
+# version, the date and the checksums are filled in here.
+TARBALL = dist/cachefs-$(VERSION).tar.gz
+FILL_IN = sed -e 's|@VERSION@|$(VERSION)|g'
+DATE = LC_ALL=C date -u -d @$(SOURCE_DATE_EPOCH)
+# Always the same bytes for the same files.
+TAR = tar --sort=name --owner=0 --group=0 --numeric-owner --mtime=@$(SOURCE_DATE_EPOCH)
+
+source-packages: dsc srpm pkgbuild apkbuild
+
+tarball: $(TARBALL)
+
+$(TARBALL): FORCE
+	@[ "$$(git show HEAD:VERSION)" = "$(VERSION)" ] || { echo "VERSION is not committed" >&2; exit 1; }
+	mkdir -p dist
+	git archive --prefix=cachefs-$(VERSION)/ HEAD | gzip -n > $@
+
+# Debian has the libraries, so nothing else is needed. debian/ must be at
+# the top of the unpacked source, but Debian does not want it in the
+# tarball: it is kept in packaging/ and put in place here.
+dsc: $(TARBALL)
+	mkdir -p dist/debian/cachefs-$(VERSION)/debian/source
+	tar -xzf $(TARBALL) -C dist/debian
+	cp $(TARBALL) dist/cachefs_$(VERSION).orig.tar.gz
+	cp packaging/debian/* packaging/copyright dist/debian/cachefs-$(VERSION)/debian/
+	echo "3.0 (quilt)" > dist/debian/cachefs-$(VERSION)/debian/source/format
+	$(FILL_IN) -e "s|@DATE@|$$($(DATE) -R)|" packaging/debian/changelog > dist/debian/cachefs-$(VERSION)/debian/changelog
+	cd dist && dpkg-source -b debian/cachefs-$(VERSION)
+
+# Fedora lacks go-fuse, so the libraries are in a second tarball.
+srpm: $(TARBALL)
+	mkdir -p dist/fedora
+	tar -xzf $(TARBALL) -C dist/fedora
+	cd dist/fedora/cachefs-$(VERSION) && $(GO) mod vendor && \
+	  $(TAR) -c vendor | gzip -n > ../cachefs-$(VERSION)-vendor.tar.gz
+	cp $(TARBALL) dist/fedora/
+	$(FILL_IN) -e "s|@DATE@|$$($(DATE) '+%a %b %d %Y')|" packaging/cachefs.spec > dist/fedora/cachefs.spec
+	rpmbuild -bs --define "_sourcedir $(CURDIR)/dist/fedora" --define "_srcrpmdir $(CURDIR)/dist" dist/fedora/cachefs.spec
+
+# Arch and Alpine fetch the libraries when they build; go.sum has their
+# checksums. Build with "makepkg" in dist/arch, "abuild" in dist/alpine.
+pkgbuild: $(TARBALL)
+	mkdir -p dist/arch
+	cp $(TARBALL) dist/arch/
+	$(FILL_IN) -e "s|@SHA256@|$$(sha256sum < $(TARBALL) | cut -d' ' -f1)|" packaging/PKGBUILD > dist/arch/PKGBUILD
+	bash packaging/srcinfo dist/arch/PKGBUILD > dist/arch/.SRCINFO
+
+apkbuild: $(TARBALL)
+	mkdir -p dist/alpine
+	cp $(TARBALL) dist/alpine/
+	$(FILL_IN) -e "s|@SHA512@|$$(sha512sum < $(TARBALL) | cut -d' ' -f1)|" packaging/APKBUILD > dist/alpine/APKBUILD
 
 clean:
 	rm -f cachefs $(MANPAGES)

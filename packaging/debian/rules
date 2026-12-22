@@ -1,0 +1,27 @@
+#!/usr/bin/make -f
+
+# SPDX-FileCopyrightText: 2026 Ole Tange
+#
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+include /usr/share/dpkg/pkg-info.mk
+
+# scripts/embed.go puts this file in the program.
+export DH_GOLANG_INSTALL_EXTRA := scripts/list-open-files
+
+%:
+	dh $@ --builddirectory=_build --buildsystem=golang
+
+override_dh_auto_build:
+	dh_auto_build -- -ldflags "-X ole.tange.dk/software/cachefs/internal/cfs.Version=$(DEB_VERSION_UPSTREAM)"
+	$(MAKE) man
+
+# The tests mount FUSE file systems, which build machines do not allow.
+override_dh_auto_test:
+	find _build -path '*/bin/*' -name cachefs -type f -exec {} --version \; | grep -F $(DEB_VERSION_UPSTREAM)
+
+override_dh_auto_install:
+	dh_auto_install -- --no-source
+
+override_dh_clean:
+	dh_clean cachefs.1 cachefs-ino.1 list-open-files.1
