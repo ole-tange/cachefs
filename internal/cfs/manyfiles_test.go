@@ -239,3 +239,35 @@ func TestParallelReadsWhileListing(t *testing.T) {
 		e.unmount()
 	}
 }
+
+// A name that is looked up while its directory is being listed exists,
+// also when the listing ends between the look in the cache and the look
+// at whether the directory is listed.
+func TestLookupWhileListing(t *testing.T) {
+	e := newEnv(t, Config{})
+	const dirs, files = 300, 8
+	for d := range dirs {
+		must(t, os.Mkdir(e.b(fmt.Sprint(d)), 0755))
+		for f := range files {
+			must(t, os.WriteFile(e.b(fmt.Sprintf("%d/%d", d, f)), nil, 0644))
+		}
+	}
+	e.mount()
+	for d := range dirs {
+		var wg sync.WaitGroup
+		wg.Add(1 + files)
+		go func() {
+			defer wg.Done()
+			os.ReadDir(e.m(fmt.Sprint(d)))
+		}()
+		for f := range files {
+			go func() {
+				defer wg.Done()
+				if _, err := os.Lstat(e.m(fmt.Sprintf("%d/%d", d, f))); err != nil {
+					t.Error(err)
+				}
+			}()
+		}
+		wg.Wait()
+	}
+}

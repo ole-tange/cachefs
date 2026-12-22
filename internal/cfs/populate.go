@@ -269,7 +269,8 @@ func (fs *FS) lookupEntry(dirIno uint64, rel, name string) syscall.Errno {
 		return errnoOf(err)
 	}
 	if fs.isListed(rel) {
-		return syscall.ENOENT
+		// Look again: a listing may have made it and ended since.
+		return errnoOf(unix.Lstat(cp, &st))
 	}
 	l := fs.dirLock(dirIno)
 	l.Lock()
