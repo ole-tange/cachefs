@@ -819,6 +819,32 @@ func TestRenameFlags(t *testing.T) {
 	}
 }
 
+// Two files that swapped names, and are written to backing after a remount,
+// are not fetched again: the snapshot of the first one is made anew.
+func TestExchangeKeepsCached(t *testing.T) {
+	e := newEnv(t, Config{})
+	r := rand.New(rand.NewSource(1))
+	x := randBytes(r, 8000)
+	must(t, os.WriteFile(e.b("x"), x, 0644))
+	must(t, os.WriteFile(e.b("y"), randBytes(r, 3000), 0644))
+	e.mount()
+	must(t, e.fs.SetPaused(true))
+	os.ReadFile(e.m("x"))
+	must(t, unix.Renameat2(unix.AT_FDCWD, e.m("x"), unix.AT_FDCWD, e.m("y"), unix.RENAME_EXCHANGE))
+	e.unmount()
+	e.mount()
+	must(t, e.fs.SetPaused(false))
+	e.sync()
+	e.unmount()
+	e.mount()
+	if got, _ := os.ReadFile(e.m("y")); !bytes.Equal(got, x) {
+		t.Error("y differs")
+	}
+	if f := e.fetched(); f != 0 {
+		t.Errorf("fetched %d bytes again", f)
+	}
+}
+
 func readdirNames(t *testing.T, p string) string {
 	t.Helper()
 	es, err := os.ReadDir(p)

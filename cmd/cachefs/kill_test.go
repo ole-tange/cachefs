@@ -174,6 +174,46 @@ func TestKillAfterWrite(t *testing.T) {
 	}
 }
 
+// A file with two names is written by one, and that is removed: the change
+// is still there after kill -9.
+func TestKillAfterUnlinkOfLink(t *testing.T) {
+	for _, cached := range []bool{false, true} {
+		_, bin, back, cache, mnt := setup(t)
+		if err := os.WriteFile(filepath.Join(back, "x"), []byte("old data"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Link(filepath.Join(back, "x"), filepath.Join(back, "y")); err != nil {
+			t.Fatal(err)
+		}
+		opts := []string{"--block-size=4K", "--flush-delay=1h", "--read-ahead=0"}
+		d := start(t, bin, back, cache, mnt, opts...)
+		// The record has the name that was looked up last.
+		for _, n := range []string{"y", "x"} {
+			if _, err := os.Stat(filepath.Join(mnt, n)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if cached {
+			os.ReadFile(filepath.Join(mnt, "x"))
+			time.Sleep(3 * time.Second) // until the meta file is written
+		}
+		writeAt(t, filepath.Join(mnt, "x"), 0, []byte("NEW"))
+		if err := os.Remove(filepath.Join(mnt, "x")); err != nil {
+			t.Fatal(err)
+		}
+		d.kill()
+		d = start(t, bin, back, cache, mnt, opts...)
+		if b, err := os.ReadFile(filepath.Join(mnt, "y")); string(b) != "NEW data" {
+			t.Errorf("cached %v: the mount shows %q %v", cached, b, err)
+		}
+		d.sync()
+		d.stop()
+		if b, err := os.ReadFile(filepath.Join(back, "y")); string(b) != "NEW data" {
+			t.Errorf("cached %v: backing has %q %v\n%s", cached, b, err, d.log.String())
+		}
+	}
+}
+
 // Random changes, and kill -9 at random times: nothing is called damaged,
 // nothing that a system call reported as done is lost, and backing gets
 // all of it.

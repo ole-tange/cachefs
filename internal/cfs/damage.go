@@ -448,15 +448,28 @@ func (fs *FS) recoverChanged(clean bool) (changed bool, err error) {
 // that has the names paths. It returns what is damaged, and what is
 // damaged unless a crash did it.
 func (fs *FS) recoverFile(recs []*Record, paths []string, clean bool) (damage, odd string, err error) {
-	if len(paths) == 0 {
-		return "", "", nil // deleted since
-	}
 	ino := recs[len(recs)-1].Ino
-	name := paths[0]
 	var st unix.Stat_t
 	var bt btime
+	lives := false
+	if len(paths) == 0 {
+		// Deleted since. Or only this name of it: the journal does not
+		// tell of hard links that it did not make.
+		if bt, err = lstatx(fs.linkPath(ino), &st); err != nil || st.Ino != ino || st.Nlink <= 1 {
+			return "", "", nil
+		}
+		h, err := fs.readHeader(ino)
+		if err != nil || h.flags&fData != 0 && h.gen != recs[len(recs)-1].Gen {
+			return "", "", nil // a newer file with its inode number
+		}
+		lives, paths = true, []string{recs[len(recs)-1].P}
+	}
+	name := paths[0]
 	found, other := "", ""
 	for _, p := range paths {
+		if lives {
+			break
+		}
 		b, err := lstatx(fs.cpath(p), &st)
 		if err != nil {
 			continue
@@ -469,6 +482,7 @@ func (fs *FS) recoverFile(recs []*Record, paths []string, clean bool) (damage, o
 	}
 	linked := fs.linkIno(ino) == ino
 	switch {
+	case lives:
 	case found != "":
 		name = found
 	case other != "":

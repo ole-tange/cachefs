@@ -292,8 +292,8 @@ func (fs *FS) apply(r *Record) error {
 		}
 	}
 	p := r.P
-	if r.Op == OpRename && r.Flags&renameExchange == 0 {
-		p = r.P2
+	if r.Op == OpRename {
+		p = r.P2 // also if it swapped names with another one
 	}
 	// The inode of a create or removal is there for compaction; a new
 	// file gets its snapshot at its upload, a removed object has none.

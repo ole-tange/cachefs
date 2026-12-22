@@ -804,6 +804,9 @@ uploaded. A block that is in backing but has a hole here was being written when
 cachefs was killed; it does not count. If the file system does not tell where
 holes are, blocks of zeros do not count either.
 
+If the name in the record was removed meanwhile, but the file has another one (a
+hard link in backing), it is still looked at.
+
 The checksums of such a file are forgotten, also if the meta file seems to be
 new enough. They are made again when the blocks are written or uploaded. Files
 without a pending data record keep theirs, because the record is written before
