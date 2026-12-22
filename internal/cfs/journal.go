@@ -14,7 +14,9 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
+	"unicode/utf8"
 )
 
 // Journal operations. Namespace ops are replayed against the backing
@@ -68,6 +70,14 @@ type Record struct {
 	// RIno is the cache inode of the object a rename replaced (0: none,
 	// unknown, or not a regular file or directory).
 	RIno uint64 `json:"ri,omitempty"`
+	// RSize and RMtime are the size and mtime (ns) in backing of the
+	// regular file that this unlink or rename removes there; no RMtime:
+	// not known, then RSize is that in the cache. Mtime is the one it had
+	// in the cache: that of backing, if our own last change of the times
+	// has got there. Name is the target if it is a symlink. Only hold.go
+	// looks at them.
+	RSize  int64 `json:"rs,omitempty"`
+	RMtime int64 `json:"rm,omitempty"`
 	// Cancel and X are records compaction cancelled (they become noops)
 	// and rewrote together with this one: written in the same line, so
 	// a torn write keeps all of it or none. Only on disk.
@@ -85,6 +95,46 @@ const (
 	recRunning
 	recApplied // applied, waiting for older records before it is popped
 )
+
+// JSON cannot hold strings that are not UTF-8, but file names can be any
+// bytes (Latin-1, for instance). Such names are also written as bytes, in
+// fields that older versions ignore.
+type recordJSON struct {
+	*plainRecord
+	PB    []byte `json:"pb,omitempty"`
+	P2B   []byte `json:"p2b,omitempty"`
+	NameB []byte `json:"nb,omitempty"`
+}
+
+type plainRecord Record // without the methods
+
+func (r *Record) MarshalJSON() ([]byte, error) {
+	x := recordJSON{plainRecord: (*plainRecord)(r)}
+	raw := func(s string) []byte {
+		if utf8.ValidString(s) {
+			return nil
+		}
+		return []byte(s)
+	}
+	x.PB, x.P2B, x.NameB = raw(r.P), raw(r.P2), raw(r.Name)
+	return json.Marshal(x)
+}
+
+func (r *Record) UnmarshalJSON(b []byte) error {
+	x := recordJSON{plainRecord: (*plainRecord)(r)}
+	if err := json.Unmarshal(b, &x); err != nil {
+		return err
+	}
+	for _, f := range []struct {
+		s *string
+		b []byte
+	}{{&r.P, x.PB}, {&r.P2, x.P2B}, {&r.Name, x.NameB}} {
+		if f.b != nil {
+			*f.s = string(f.b)
+		}
+	}
+	return nil
+}
 
 // Journal is an append-only log of operations that still have to be
 // applied to the backing directory. Records with Seq <= applied have
@@ -105,9 +155,10 @@ type Journal struct {
 	renames int
 	// dataPend counts the data records per inode not popped yet.
 	dataPend map[uint64]int
-	dirtyW   bool  // buffered data not yet written+fsynced
-	closing  bool  // WaitChange returns at once
-	merged   int64 // records saved by compaction
+	dirtyW   bool         // buffered data not yet written+fsynced
+	writes   atomic.Int64 // changes of the journal files
+	closing  bool         // WaitChange returns at once
+	merged   int64        // records saved by compaction
 	// applying holds the backing paths of the namespace record the
 	// flusher is applying; readers holds the backing paths in use by
 	// readers. A reader and the flusher never work on related paths at
@@ -120,7 +171,36 @@ type Journal struct {
 	donePath string
 }
 
+// OpenJournal loads the journal in dir and makes it ready for appending.
 func OpenJournal(dir string) (*Journal, error) {
+	j, err := loadJournal(dir)
+	if err != nil {
+		return nil, err
+	}
+	// Rewrite the journal with only the pending records so a torn
+	// tail is removed before we start appending.
+	tmp := j.path + ".tmp"
+	if err := j.writeTo(tmp); err != nil {
+		return nil, err
+	}
+	if err := os.Rename(tmp, j.path); err != nil {
+		return nil, err
+	}
+	// The records it listed are gone from the rewritten journal.
+	if err := os.Truncate(j.donePath, 0); err != nil && !os.IsNotExist(err) {
+		return nil, err
+	}
+	j.f, err = os.OpenFile(j.path, os.O_WRONLY|os.O_APPEND, 0600)
+	if err != nil {
+		return nil, err
+	}
+	j.w = bufio.NewWriterSize(j.f, 256<<10)
+	return j, nil
+}
+
+// loadJournal reads the pending records of the journal in dir. It
+// changes nothing on disk.
+func loadJournal(dir string) (*Journal, error) {
 	j := &Journal{
 		path:    filepath.Join(dir, "journal"),
 		posPath: filepath.Join(dir, "journal.pos"),
@@ -142,6 +222,9 @@ func OpenJournal(dir string) (*Journal, error) {
 		for _, l := range strings.Fields(string(b)) {
 			if v, err := strconv.ParseUint(l, 10, 64); err == nil {
 				doneSet[v] = true
+				// A new record must not get a number that counts as
+				// done.
+				j.nextSeq = max(j.nextSeq, v+1)
 			}
 		}
 	}
@@ -207,14 +290,17 @@ func OpenJournal(dir string) (*Journal, error) {
 			j.dataPend[r.Ino]++
 		}
 	}
+	return j, nil
+}
 
-	// Rewrite the journal with only the pending records so a torn
-	// tail is removed before we start appending.
-	tmp := j.path + ".tmp"
-	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0600)
+// writeTo writes the pending records to a new file at path and fsyncs
+// it.
+func (j *Journal) writeTo(path string) error {
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0600)
 	if err != nil {
-		return nil, err
+		return err
 	}
+	defer f.Close()
 	w := bufio.NewWriter(f)
 	for _, r := range j.pending {
 		// What compaction at load cancelled is not written at all.
@@ -224,25 +310,9 @@ func OpenJournal(dir string) (*Journal, error) {
 		w.WriteByte('\n')
 	}
 	if err := w.Flush(); err != nil {
-		return nil, err
+		return err
 	}
-	if err := f.Sync(); err != nil {
-		return nil, err
-	}
-	f.Close()
-	if err := os.Rename(tmp, j.path); err != nil {
-		return nil, err
-	}
-	// The records it listed are gone from the rewritten journal.
-	if err := os.Truncate(j.donePath, 0); err != nil && !os.IsNotExist(err) {
-		return nil, err
-	}
-	j.f, err = os.OpenFile(j.path, os.O_WRONLY|os.O_APPEND, 0600)
-	if err != nil {
-		return nil, err
-	}
-	j.w = bufio.NewWriterSize(j.f, 256<<10)
-	return j, nil
+	return f.Sync()
 }
 
 // Append adds a record. The record is written to the OS page cache
@@ -269,6 +339,7 @@ func (j *Journal) Append(r *Record) error {
 		return err
 	}
 	j.dirtyW = true
+	j.writes.Add(1)
 	j.pending = append(j.pending, r)
 	if r.Op == OpData {
 		if j.dataPend == nil {
@@ -394,6 +465,7 @@ func (j *Journal) compactRename(r *Record) bool {
 			k.P2 = c
 			k.P2d = r.P2d
 			k.NW = r.NW
+			k.sameVictim(r)
 		} else {
 			k.P = c
 			k.Pd = r.P2d
@@ -642,7 +714,9 @@ func (j *Journal) removals(drop, over []int, dir bool) ([]int, []*Record) {
 		if dir {
 			op = OpRmdir
 		}
-		conv = append(conv, &Record{Seq: k.Seq, Time: k.Time, Op: op, P: k.P2, Ino: k.RIno, Pd: k.P2d})
+		c := &Record{Seq: k.Seq, Time: k.Time, Op: op, P: k.P2, Ino: k.RIno, Pd: k.P2d}
+		c.sameVictim(k)
+		conv = append(conv, c)
 	}
 	if len(over) > 0 {
 		sort.Sort(sort.Reverse(sort.IntSlice(drop)))
@@ -728,6 +802,11 @@ func (j *Journal) cancel(r *Record, idx []int, conv []*Record) {
 	}
 }
 
+// sameVictim says that r removes what x removes.
+func (r *Record) sameVictim(x *Record) {
+	r.RSize, r.RMtime, r.Mtime, r.Name = x.RSize, x.RMtime, x.Mtime, x.Name
+}
+
 // isChange reports whether op changes an object without changing any
 // name.
 func isChange(op string) bool {
@@ -766,6 +845,7 @@ func (j *Journal) rewriteRaw(b []byte) {
 	j.w.Write(b)
 	j.w.Flush()
 	j.dirtyW = true
+	j.writes.Add(1)
 }
 
 // Next picks the oldest record that can be applied now: it is idle,
@@ -855,6 +935,7 @@ func (j *Journal) Done(r *Record, err error, backoff time.Duration) error {
 		return nil
 	}
 	r.state = recApplied
+	defer j.writes.Add(1)
 	if len(j.pending) == 0 || j.pending[0] != r {
 		// Out of order: remember it in case we restart before the
 		// older records are done.
@@ -1134,6 +1215,73 @@ func (j *Journal) Survives(p string) (string, bool) {
 	return p, true
 }
 
+// before calls fn for the pending records, newest first, with the path
+// that the directory now at p had just after the record. It ends at the
+// record that made the directory.
+func (j *Journal) before(p string, fn func(r *Record, p string)) {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	for i := len(j.pending) - 1; i >= 0; i-- {
+		r := j.pending[i]
+		if r.state == recApplied {
+			continue
+		}
+		fn(r, p)
+		switch r.Op {
+		case OpRename:
+			if q, ok := replacePrefix(p, r.P2, r.P); ok {
+				p = q
+			} else if q, ok := replacePrefix(p, r.P, r.P2); ok && r.Flags&renameExchange != 0 {
+				p = q
+			}
+		case OpMkdir:
+			if related(r.P, p) && len(r.P) <= len(p) {
+				return
+			}
+		}
+	}
+}
+
+// ChangedNames returns the names in directory dir (as it is called now)
+// that pending records make, remove or move: the cache knows what they
+// are now, backing does not yet.
+func (j *Journal) ChangedNames(dir string) map[string]bool {
+	var names map[string]bool
+	j.before(dir, func(r *Record, dir string) {
+		if isChange(r.Op) {
+			return
+		}
+		ps := []string{r.P}
+		if r.Op == OpRename {
+			ps = append(ps, r.P2)
+		}
+		for _, p := range ps {
+			if p != "" && parentPath(p) == dir {
+				if names == nil {
+					names = map[string]bool{}
+				}
+				names[filepath.Base(p)] = true
+			}
+		}
+	})
+	return names
+}
+
+// MakesBelow reports whether pending records put something below
+// directory dir (as it is called now).
+func (j *Journal) MakesBelow(dir string) bool {
+	found := false
+	j.before(dir, func(r *Record, dir string) {
+		switch r.Op {
+		case OpMkdir, OpMknod, OpSymlink, OpLink:
+			found = found || strictlyBelow(r.P, dir)
+		case OpRename:
+			found = found || strictlyBelow(r.P2, dir)
+		}
+	})
+	return found
+}
+
 // Shutdown makes current and future WaitChange calls return at once.
 func (j *Journal) Shutdown() {
 	j.mu.Lock()
@@ -1214,4 +1362,95 @@ func (j *Journal) HasData(ino uint64) bool {
 	j.mu.Lock()
 	defer j.mu.Unlock()
 	return j.dataPend[ino] > 0
+}
+
+// dataRecords returns the pending data records. Only their Ino and Gen
+// may be read.
+func (j *Journal) dataRecords() (rs []*Record) {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	for _, r := range j.pending {
+		if r.Op == OpData && r.state != recApplied {
+			rs = append(rs, r)
+		}
+	}
+	return rs
+}
+
+// HasIno reports whether a record about inode ino is not done yet.
+func (j *Journal) HasIno(ino uint64) bool {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	for _, r := range j.pending {
+		if ino != 0 && (r.Ino == ino || r.RIno == ino) {
+			return true
+		}
+	}
+	return false
+}
+
+// Waiting reports whether record seq is in the journal and not applied.
+func (j *Journal) Waiting(seq uint64) bool {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	for _, r := range j.pending {
+		if r.Seq == seq {
+			return r.state != recApplied
+		}
+	}
+	return false
+}
+
+// NamesNow follows the file that is at r.P at pending record r forward
+// through the records after r, and returns the names it has in the cache
+// now, as far as the journal tells: none if it was deleted or replaced.
+// Names it had besides r.P before r are not known.
+func (j *Journal) NamesNow(r *Record) []string {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	names := []string{r.P}
+	after := false
+	for _, k := range j.pending {
+		if k == r {
+			after = true
+			continue
+		}
+		// Also records done already: the cache has them all.
+		if !after || k.Op == OpData {
+			continue
+		}
+		var next []string
+		for _, p := range names {
+			switch k.Op {
+			case OpUnlink, OpRmdir, OpMkdir, OpMknod, OpSymlink:
+				// A create needs a free name: the removal got lost
+				// in a crash.
+				if _, ok := replacePrefix(p, k.P, k.P); ok {
+					continue
+				}
+			case OpLink:
+				if p == k.P {
+					continue
+				}
+				if p == k.P2 {
+					next = append(next, k.P)
+				}
+			case OpRename:
+				if q, ok := replacePrefix(p, k.P, k.P2); ok {
+					p = q
+				} else if q, ok := replacePrefix(p, k.P2, k.P); ok {
+					if k.Flags&renameExchange != 0 {
+						p = q
+					} else if p != k.P2 || r.Ino == 0 || k.Ino != r.Ino {
+						continue // replaced
+					}
+					// Else both are names of the file, and
+					// rename(2) did nothing.
+				}
+			}
+			next = append(next, p)
+		}
+		names = next
+	}
+	return names
 }

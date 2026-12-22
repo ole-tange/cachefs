@@ -9,6 +9,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -148,7 +149,8 @@ type FS struct {
 	prefetchSem chan struct{}
 	snapMu      sync.Mutex
 	snapPend    map[uint64]string
-	rootIno     uint64 // inode of cache/data
+	snapBusy    map[uint64]int // taken from snapPend, being refreshed
+	rootIno     uint64         // inode of cache/data
 	log         *log.Logger
 	mcache      metaCache
 
@@ -169,15 +171,35 @@ type FS struct {
 	cacheID uint64
 	lruFrom string
 
+	// CACHE/identity (identity.go): what it says in this mount, why the
+	// cache was rekeyed at this mount ("": it was not moved), and the
+	// device number of the backing directory.
+	ident      identity
+	moved      string
+	backingDev uint64
+	// Its mtime (unix ns), and the writes to meta files and the journal
+	// when it was set (touchIdentity).
+	idStamp    int64
+	idWrites   int64
+	metaWrites atomic.Int64
+
 	dirLocks [256]sync.Mutex
-	listMu   sync.Mutex
-	listJobs map[uint64]*listJob
+	// linkLocks guard the entries of cache/links (see linkLock).
+	linkLocks [64]sync.Mutex
+	listMu    sync.Mutex
+	listJobs  map[uint64]*listJob
 
 	flushMu    sync.Mutex
-	flushErr   string
+	flushErr   string        // last error of the flusher ...
+	flushErrAt uint64        // ... and the record it was about
 	forceFlush atomic.Int32  // a blocking sync is running
 	flushUntil atomic.Uint64 // background flush: records up to this seq go now
 	paused     atomic.Bool
+	// hold, if not nil, keeps the flusher from writing anything (hold.go).
+	// holdMu guards changes of it. checkedAt is the flusher's.
+	hold      atomic.Pointer[hold]
+	holdMu    sync.Mutex
+	checkedAt time.Time
 	// Near-line mode: backing counts as awake until this time (unix
 	// ns); times it was woken.
 	awakeUntil    atomic.Int64
@@ -206,6 +228,10 @@ type FS struct {
 
 	validMu   sync.Mutex
 	validated map[uint64]bool
+	// adopted: cache files with several names from an earlier mount
+	// that were matched to a backing file in this one. Their other
+	// names are checked when they are looked up (hardlink.go).
+	adopted map[uint64]bool
 
 	statfsMu   sync.Mutex
 	statfsAt   time.Time
@@ -218,7 +244,7 @@ type FS struct {
 	curOps     map[uint64]curOp
 	flushedOps atomic.Int64
 	// skippedUploads counts data records not uploaded because the file
-	// was deleted before the flush.
+	// was deleted or replaced before the flush.
 	skippedUploads    atomic.Int64
 	mountID           uint64       // random, identifies this mount in snapshots
 	inoChanges        atomic.Int64 // backing objects found replaced
@@ -266,11 +292,13 @@ func New(cfg Config) (*FS, error) {
 		egid:        os.Getegid(),
 		umask:       getUmask(),
 		snapPend:    map[uint64]string{},
+		snapBusy:    map[uint64]int{},
 		prefetchSem: make(chan struct{}, prefetchJobs),
 		listJobs:    map[uint64]*listJob{},
 		log:         cfg.Logger,
 		states:      map[uint64]*fileState{},
 		validated:   map[uint64]bool{},
+		adopted:     map[uint64]bool{},
 		lru:         newLRU(cfg.ExtentBlocks),
 		stop:        make(chan struct{}),
 		bstats:      newBackingStats(),
@@ -279,9 +307,14 @@ func New(cfg Config) (*FS, error) {
 	}
 	fs.pf = newPrefetcher(fs)
 	fs.lru.setColdInsert(fs.pf.coldInsert())
-	// Placeholders left half made by a crash.
-	os.RemoveAll(fs.tmpDir)
-	for _, d := range []string{fs.dataDir, fs.metaDir, fs.linksDir, fs.tmpDir} {
+	if err := fs.checkFormat(); err != nil {
+		return nil, err
+	}
+	rekeyed, err := fs.resumeRekey()
+	if err != nil {
+		return nil, fmt.Errorf("rekey: %w", err)
+	}
+	for _, d := range []string{fs.dataDir, fs.metaDir, fs.linksDir} {
 		if err := os.MkdirAll(d, 0700); err != nil {
 			return nil, err
 		}
@@ -291,15 +324,42 @@ func New(cfg Config) (*FS, error) {
 		return nil, err
 	}
 	fs.rootIno = rst.Ino
-	if err := fs.checkBlockSize(); err != nil {
-		return nil, err
+	// Before anything in the cache changes: see if it was moved, take
+	// the LRU snapshot of a clean unmount, and remove the clean markers.
+	place, err := fs.findPlace()
+	if err != nil {
+		return nil, fmt.Errorf("identity: %w", err)
 	}
-	// Before anything in the cache changes: take the LRU snapshot of
-	// a clean unmount, and remove the clean marker.
+	fs.moved = place.moved
+	if !rekeyed && fs.moved != "" && !testHookNoRekey {
+		fs.log.Printf("the cache was moved, copied or restored (%s): its files are rekeyed to their new inode numbers", fs.moved)
+		if err := fs.rekey(place); err != nil {
+			return nil, fmt.Errorf("rekey: %w", err)
+		}
+		rekeyed = true
+	}
+	if place.otherBacking {
+		if err := fs.holdPending(true, 0, ""); err != nil {
+			return nil, fmt.Errorf("hold: %w", err)
+		}
+	}
 	fs.cacheID = fs.readCacheID()
-	snap, err := fs.takeLRUSnap()
+	snap, err := fs.takeLRUSnap(place.clean && !rekeyed)
 	if err != nil {
 		return nil, fmt.Errorf("clean marker: %w", err)
+	}
+	// Also placeholders left half made by a crash.
+	os.RemoveAll(fs.tmpDir)
+	if err := os.MkdirAll(fs.tmpDir, 0700); err != nil {
+		return nil, err
+	}
+	if err := fs.writeIdentity(); err != nil {
+		return nil, fmt.Errorf("identity: %w", err)
+	}
+	if rekeyed {
+		if err := fs.rekeyDone(); err != nil {
+			return nil, fmt.Errorf("rekey: %w", err)
+		}
 	}
 	if err := fs.ensureCacheID(); err != nil {
 		return nil, fmt.Errorf("cache id: %w", err)
@@ -311,7 +371,7 @@ func New(cfg Config) (*FS, error) {
 	if _, err := os.Stat(fs.pausePath()); err == nil {
 		fs.paused.Store(true)
 	}
-	if !fs.isListed("") {
+	if !fs.isListed("") && !(rekeyed && (fs.isRoot || fs.hasMeta(""))) {
 		// Fresh cache: the root gets the attributes of the backing root.
 		var st unix.Stat_t
 		if err := unix.Stat(fs.backing, &st); err == nil {
@@ -343,6 +403,9 @@ func New(cfg Config) (*FS, error) {
 	fs.mountID = newGen()
 	if err := fs.migrateMetaDirs(); err != nil {
 		return nil, fmt.Errorf("migrate meta: %w", err)
+	}
+	if err := fs.loadHold(); err != nil {
+		return nil, fmt.Errorf("hold: %w", err)
 	}
 	if snap != nil {
 		fs.useLRUSnap(snap)
@@ -378,22 +441,65 @@ func New(cfg Config) (*FS, error) {
 	return fs, nil
 }
 
-// checkBlockSize records the block size in the cache directory and
-// refuses to start with another one.
-func (fs *FS) checkBlockSize() error {
+// cacheFormat is the format of the cache directory. Raise it with every
+// change that older versions would misread or ignore to the harm of the
+// user's changes: versions that support less refuse to mount the cache.
+//
+//	1, 2  not written down: versions before 20261252
+//	3     identity, hold and rekey; names in the journal as bytes
+const cacheFormat = 3
+
+// checkFormat refuses a cache of a newer format or another block size,
+// and otherwise notes our format, before anything in the cache changes.
+//
+// Both are in the file "blocksize". Versions before 20261252 know only
+// the number, demand that the file holds nothing else, and show what it
+// holds when they refuse. So the text is for their users.
+func (fs *FS) checkFormat() error {
 	p := filepath.Join(fs.cfg.CacheDir, "blocksize")
-	want := fmt.Sprintf("%d\n", fs.bs)
 	b, err := os.ReadFile(p)
-	if os.IsNotExist(err) {
-		return writeFileAtomic(p, []byte(want))
+	if err != nil && !os.IsNotExist(err) {
+		return err
 	}
+	have := strings.TrimSpace(string(b))
+	want := fmt.Sprintf("%d (cache format %d: needs cachefs 20261252 or newer)", fs.bs, cacheFormat)
+	if err == nil && have != want {
+		size, more, _ := strings.Cut(have, " ")
+		if more != "" {
+			var format int
+			if _, err := fmt.Sscanf(more, "(cache format %d:", &format); err != nil {
+				return fmt.Errorf("the format of the cache is unknown: %s: %q", p, have)
+			}
+			if format > cacheFormat {
+				return fmt.Errorf("the cache has format %d, but this cachefs (version %s) supports at most format %d: use a newer cachefs", format, VersionString(), cacheFormat)
+			}
+		}
+		if size != strconv.FormatInt(fs.bs, 10) {
+			return fmt.Errorf("cache directory uses block size %s, configured %d", size, fs.bs)
+		}
+	}
+	if have == want {
+		return nil
+	}
+	if err := os.MkdirAll(fs.cfg.CacheDir, 0700); err != nil {
+		return err
+	}
+	tmp := p + ".tmp"
+	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0600)
 	if err != nil {
 		return err
 	}
-	if string(b) != want {
-		return fmt.Errorf("cache directory uses block size %s, configured %d", strings.TrimSpace(string(b)), fs.bs)
+	defer f.Close()
+	if _, err := f.WriteString(want + "\n"); err != nil {
+		return err
 	}
-	return nil
+	if err := f.Sync(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp, p); err != nil {
+		return err
+	}
+	return syncDir(fs.cfg.CacheDir)
 }
 
 // scanMeta walks the meta directory at startup to count cached blocks,
@@ -510,10 +616,24 @@ func (fs *FS) dirLock(ino uint64) *sync.Mutex {
 	return &fs.dirLocks[ino%uint64(len(fs.dirLocks))]
 }
 
-func (fs *FS) setFlushErr(s string) {
+// setFlushErr notes that record seq failed with error s.
+func (fs *FS) setFlushErr(seq uint64, s string) {
 	fs.flushMu.Lock()
-	fs.flushErr = s
+	fs.flushErr, fs.flushErrAt = s, seq
 	fs.flushMu.Unlock()
+}
+
+// flushError returns the last error of the flusher, "" when the record
+// it was about is done or no longer in the journal. Other records that
+// succeed do not hide it: one that is held back stays visible.
+func (fs *FS) flushError() string {
+	fs.flushMu.Lock()
+	s, seq := fs.flushErr, fs.flushErrAt
+	fs.flushMu.Unlock()
+	if s == "" || !fs.j.Waiting(seq) {
+		return ""
+	}
+	return s
 }
 
 // Start runs the background workers: flusher, checkpointer, evicter.
@@ -585,6 +705,9 @@ func (fs *FS) Stop() {
 		fs.log.Printf("journal close: %v", err)
 		ok = false
 	}
+	if !abandoned {
+		fs.touchIdentity()
+	}
 	switch {
 	case abandoned:
 		// It may still change the cache: no clean marker, so the
@@ -609,6 +732,7 @@ func (fs *FS) checkpointLoop() {
 			return
 		case <-t.C:
 			fs.checkpoint(false)
+			fs.touchIdentity()
 		case <-fs.ckptKick:
 			fs.checkpoint(false)
 		}
@@ -687,7 +811,7 @@ func (fs *FS) SetPaused(p bool) error {
 }
 
 // FlushInBackground makes the flusher write everything recorded so far
-// now, ignoring the delay and a pause.
+// now, ignoring the delay and a pause, but not a hold.
 func (fs *FS) FlushInBackground() {
 	fs.flushUntil.Store(fs.j.LastSeq())
 	fs.wakeFlusher()

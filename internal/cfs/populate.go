@@ -26,18 +26,25 @@ import (
 // means ENOENT. An unlisted directory only holds the entries that have
 // been looked up; other names are looked up in the backing directory.
 //
+// Changing a directory needs it listed. But after a move of the cache
+// (rekey.go) no directory is listed any more, also those with pending
+// changes: there the names that the journal has changed are left to the
+// cache (Journal.ChangedNames).
+//
 // Every entry in cache/data that came from the backing directory is a
 // "placeholder" with the right type, size, mode, owner and times.
 // Regular files are sparse; their data is fetched block by block.
 
 func (fs *FS) isListed(rel string) bool {
 	var st unix.Stat_t
-	bt, err := lstatx(fs.cpath(rel), &st)
-	if err != nil {
-		return false
-	}
-	h, ok := fs.metaFor(st.Ino, bt)
+	h, ok, _ := fs.statMeta(fs.cpath(rel), &st)
 	return ok && h.flags&fListed != 0
+}
+
+func (fs *FS) hasMeta(rel string) bool {
+	var st unix.Stat_t
+	_, ok, _ := fs.statMeta(fs.cpath(rel), &st)
+	return ok
 }
 
 func (fs *FS) setListed(rel string) error {
@@ -163,12 +170,25 @@ func (fs *FS) listDir(j *listJob, ino uint64, rel string) syscall.Errno {
 		var st unix.Stat_t
 		return unix.Lstat(fs.cpath(joinPath(rel, name)), &st) != nil
 	}
+	changed := fs.j.ChangedNames(rel)
+	// Names here already: from lookups, maybe in an earlier mount, or
+	// what a move of the cache left. Those that backing does not have are
+	// for mergeDir.
+	had := map[string]bool{}
+	if ents, err := os.ReadDir(fs.cpath(rel)); err == nil {
+		for _, e := range ents {
+			if !changed[e.Name()] {
+				had[e.Name()] = true
+			}
+		}
+	}
 	for {
 		names, err := d.Readdirnames(4096)
 		j.total.Add(int64(len(names)))
 		var todo []string
 		for _, name := range names {
-			if rel == "" && name == fs.cfg.CtlName {
+			delete(had, name)
+			if rel == "" && name == fs.cfg.CtlName || changed[name] {
 				j.seen.Add(1)
 				continue
 			}
@@ -221,12 +241,21 @@ func (fs *FS) listDir(j *listJob, ino uint64, rel string) syscall.Errno {
 	}
 	var bst unix.Stat_t
 	berr := unix.Lstat(fs.bpath(brel), &bst)
-	return errnoOf(fs.updateMetaPath(fs.cpath(rel), func(h *metaHdr) {
+	err = fs.updateMetaPath(fs.cpath(rel), func(h *metaHdr) {
 		h.flags |= fListed
-		if berr == nil {
-			h.setSnap(&bst, fs.mountID)
+		if len(had) > 0 {
+			// Without a snapshot the next readdir merges.
+			h.flags &^= fSnap
+		} else if berr == nil {
+			fs.setSnap(h, &bst)
 		}
-	}))
+	})
+	if err == nil && len(had) == 0 {
+		fs.validMu.Lock()
+		fs.validated[ino] = true
+		fs.validMu.Unlock()
+	}
+	return errnoOf(err)
 }
 
 // lookupEntry makes sure the entry name in directory rel exists in the
@@ -240,7 +269,8 @@ func (fs *FS) lookupEntry(dirIno uint64, rel, name string) syscall.Errno {
 		return errnoOf(err)
 	}
 	if fs.isListed(rel) {
-		return syscall.ENOENT
+		// Look again: a listing may have made it and ended since.
+		return errnoOf(unix.Lstat(cp, &st))
 	}
 	l := fs.dirLock(dirIno)
 	l.Lock()
@@ -255,7 +285,7 @@ func (fs *FS) lookupEntry(dirIno uint64, rel, name string) syscall.Errno {
 	if ok {
 		defer fs.j.Release(brel)
 	}
-	if !ok {
+	if !ok || fs.j.ChangedNames(rel)[name] {
 		return syscall.ENOENT
 	}
 	fs.touchBacking("look up", joinPath(rel, name))
@@ -286,21 +316,22 @@ func (fs *FS) placeholder(rel, brel, name string) syscall.Errno {
 // before its size is set, or "changed in backing" before its meta file
 // and times are written, which dropped its cached data.
 func (fs *FS) placeholderStat(rel, brel, name string, bst *unix.Stat_t) syscall.Errno {
-	bp := fs.bpath(joinPath(brel, name))
-	final := fs.cpath(joinPath(rel, name))
+	return fs.makePlaceholder(fs.bpath(joinPath(brel, name)), fs.cpath(joinPath(rel, name)), bst)
+}
+
+// makePlaceholder makes the placeholder of backing file bp with stat
+// bst at final, where nothing is yet.
+func (fs *FS) makePlaceholder(bp, final string, bst *unix.Stat_t) syscall.Errno {
 	if typ := bst.Mode & unix.S_IFMT; typ == unix.S_IFREG && bst.Nlink > 1 {
-		// Another name of an already cached file: one name less to
-		// come. A hard link is made in one step.
-		bino := fmt.Sprintf("%x-%x", bst.Dev, bst.Ino)
-		if err := unix.Link(filepath.Join(fs.linksDir, bino), final); err == nil {
-			fs.updateMetaPath(final, func(h *metaHdr) {
-				if h.unseen > 0 {
-					h.unseen--
-				}
-			})
-			return 0
-		} else if err == unix.EEXIST {
-			return syscall.EEXIST
+		// Another name of an already cached file: a hard link is made
+		// in one step. Otherwise the lock is kept until the new file
+		// is complete, as other names link to it.
+		key := fs.binoKey(bst)
+		l := fs.linkLock(key)
+		l.Lock()
+		defer l.Unlock()
+		if indexed, err := fs.linkIndexed(key, final, bst, bp); indexed {
+			return errnoOf(err)
 		}
 	}
 	cp := filepath.Join(fs.tmpDir, strconv.FormatUint(fs.tmpSeq.Add(1), 36))
@@ -390,7 +421,7 @@ func (fs *FS) placeholderStat(rel, brel, name string, bst *unix.Stat_t) syscall.
 	if override || bino != "" || blocks >= 0 || typ == unix.S_IFREG {
 		err := fs.updateMetaPath(cp, func(h *metaHdr) {
 			if typ == unix.S_IFREG {
-				h.setSnap(&st, fs.mountID)
+				fs.setSnap(h, &st)
 			}
 			if override {
 				h.flags |= fOverride
@@ -431,7 +462,7 @@ func (fs *FS) dropBino(bino, cp string) {
 		return
 	}
 	var a, b unix.Stat_t
-	lp := filepath.Join(fs.linksDir, bino)
+	lp := fs.indexPath(bino)
 	if unix.Lstat(cp, &a) == nil && unix.Lstat(lp, &b) == nil && a.Ino == b.Ino {
 		unix.Unlink(lp)
 	}
@@ -442,7 +473,7 @@ func (fs *FS) dropBino(bino, cp string) {
 // the index in cache/links (placeholderStat links further names).
 func (fs *FS) placeholderFile(cp string, st *unix.Stat_t) (bino string, errno syscall.Errno) {
 	if st.Nlink > 1 {
-		bino = fmt.Sprintf("%x-%x", st.Dev, st.Ino)
+		bino = fs.binoKey(st)
 	}
 	f, err := os.OpenFile(cp, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
 	if err != nil {
@@ -454,7 +485,7 @@ func (fs *FS) placeholderFile(cp string, st *unix.Stat_t) (bino string, errno sy
 		return "", errnoOf(err)
 	}
 	if bino != "" {
-		if err := unix.Link(cp, filepath.Join(fs.linksDir, bino)); err != nil {
+		if err := unix.Link(cp, fs.indexPath(bino)); err != nil {
 			bino = ""
 		}
 	}
@@ -512,11 +543,8 @@ func (fs *FS) fixStat(st *unix.Stat_t, bt btime) {
 		if fs.linkIno(st.Ino) == st.Ino {
 			st.Nlink--
 		}
-		if ok && h.bino != "" {
-			var s unix.Stat_t
-			if unix.Lstat(filepath.Join(fs.linksDir, h.bino), &s) == nil && s.Ino == st.Ino {
-				st.Nlink--
-			}
+		if ok && fs.indexIno(h.bino) == st.Ino {
+			st.Nlink--
 		}
 	}
 	if ok && h.flags&fBlocks != 0 {

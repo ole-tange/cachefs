@@ -66,7 +66,7 @@ A boolean option is turned on with `--name` and off with `--name=false`
 | `--flush-delay` | `5s` | how long changes wait before they are written to BACKING |
 | `--flush-jobs` | `8` | how many independent operations are written to BACKING at a time |
 | `--debug-slow-flush` | `false` | debug: sleep 1/30 s before each operation, so the flusher lags behind |
-| `--paused` / `--resume` | | start paused / clear a saved pause |
+| `--paused` / `--resume` | | start paused / clear a saved pause (not held changes, see *Moving the cache*) |
 | `--offline` | `false` | do not check cached files against BACKING after mount |
 | `--nearline` | `false` | for disks that spin down: touch BACKING only for what is not cached, and then write all pending changes (see below) |
 | `--nearline-awake` | `1m` | near-line: how long BACKING counts as awake after it was touched |
@@ -106,6 +106,54 @@ disks' spin-down time is the safe side. `.cachefs/sync` and `.cachefs/flush`
 still write at once, and `pause` also holds the writes after a wake.
 `status` shows `nearline asleep` or `awake Ns more`, and `nearline_wakes`.
 
+## Backup, moving and restoring the cache
+
+CACHE can be copied to another place, or restored from a backup. Unmount it
+first:
+
+```
+rsync -aHAXS --numeric-ids --delete --ignore-times CACHE/ COPY/
+```
+
+The files get new inode numbers in the copy. The next mount notices that and
+rekeys the cache by itself. It logs how long it took: about 10 seconds for
+100,000 small files. A cache that an older cachefs has copied works too.
+
+| Left out | Cost |
+|---|---|
+| `-H` | the cached data is fetched again (pending changes survive); the copy takes twice the space |
+| `-S` | the copy takes the full size of the files, also what is not cached, and the first mount is slower |
+| `-A`, `-X` | ACLs and other extended attributes are missing in the mount |
+| `--delete` | when COPY exists already: old files are left in it |
+| `--ignore-times` | when COPY exists already: faster, but some cached data may be missing and is fetched again |
+
+If the cache was mounted while it was copied, or was not unmounted cleanly, only
+the changes that were not written to BACKING yet are kept. The rest is fetched
+again. Do not use `--inplace` over an existing cache, and never use two copies of
+a cache with the same BACKING: they do not know of each other.
+
+**Pending changes** in the copy are compared with BACKING before they are written.
+If BACKING is as the cache last saw it, they are written as usual. If not (the
+backup is old, and the files were changed since), nothing is written, not even by
+`sync`. The mount works, and `status` has a line `held` that tells why:
+
+```
+cat MOUNTPOINT/.cachefs/status   # held: which file does not fit, and how many
+cat MOUNTPOINT/.cachefs/resume   # write the changes anyway, over what is in BACKING
+```
+
+To drop the held changes instead, unmount and start with an empty CACHE.
+
+An older cachefs refuses a cache that a newer one has used, if the format of the
+cache is newer than it supports. To go back to a version before 20261252, read
+`.cachefs/sync`, unmount, and start the older one with an empty CACHE.
+
+With `--offline` nothing is compared, so the changes are held until the next mount
+without it, or `resume`. With `--nearline` they are compared when BACKING is awake.
+
+If BACKING itself was restored, files with the same size and mtime count as
+unchanged, so their cached data is kept. Pending changes are compared as above.
+
 ## Many open files
 
 cachefs needs one open file of its own for every file that is open through
@@ -121,7 +169,7 @@ cat MOUNTPOINT/.cachefs/status   # status
 cat MOUNTPOINT/.cachefs/sync     # write everything to BACKING and wait
 cat MOUNTPOINT/.cachefs/flush    # write everything in the background
 cat MOUNTPOINT/.cachefs/pause    # stop writing to BACKING
-cat MOUNTPOINT/.cachefs/resume   # resume
+cat MOUNTPOINT/.cachefs/resume   # resume, or write held changes
 cat MOUNTPOINT/.cachefs/version  # version of the running cachefs
 cat MOUNTPOINT/.cachefs/prefetch # prefetch settings, key=value
 cat MOUNTPOINT/.cachefs/lru      # cached data, next to be evicted first: Start Size Name

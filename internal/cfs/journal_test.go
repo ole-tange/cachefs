@@ -1472,3 +1472,16 @@ func TestCompactRandom(t *testing.T) {
 	}
 	t.Logf("%d seeds, %d records saved", seeds, merged)
 }
+
+// Names that are not UTF-8 survive that the journal is written and read.
+func TestJournalNamesNotUTF8(t *testing.T) {
+	want := Record{Op: "rename", P: "a\xe6", P2: "\xf8/b"}
+	want.Name = "user.\xe5"
+	b, err := json.Marshal(&want)
+	must(t, err)
+	var got Record
+	must(t, json.Unmarshal(b, &got))
+	if got.P != want.P || got.P2 != want.P2 || got.Name != want.Name {
+		t.Errorf("got %q %q %q from %s", got.P, got.P2, got.Name, b)
+	}
+}

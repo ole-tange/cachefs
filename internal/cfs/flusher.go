@@ -38,6 +38,9 @@ func (fs *FS) flushLoop() {
 	var backoffMu sync.Mutex
 	backoff := time.Second
 	eligible := func(r *Record) bool {
+		if fs.hold.Load() != nil {
+			return false
+		}
 		if fs.forceFlush.Load() > 0 || r.Seq <= fs.flushUntil.Load() {
 			return true
 		}
@@ -59,6 +62,7 @@ func (fs *FS) flushLoop() {
 				return
 			default:
 			}
+			fs.checkHeld()
 			r = fs.j.Next(jobs*64, eligible)
 			if r != nil {
 				break
@@ -87,7 +91,11 @@ func (fs *FS) flushLoop() {
 			}
 			backoffMu.Lock()
 			b := backoff
-			if err != nil {
+			if errors.Is(err, errHeld) {
+				// Its own backoff: nothing is wrong with backing.
+				b = min(time.Second<<min(r.retries, 10), heldRetryMax)
+				r.retries++
+			} else if err != nil {
 				if backoff < time.Minute {
 					backoff *= 2
 				}
@@ -101,11 +109,10 @@ func (fs *FS) flushLoop() {
 			if err != nil {
 				msg := fmt.Sprintf("%s %q: %v", r.Op, r.P, err)
 				fs.log.Printf("flush: %s: %v (retrying in %v): %s", r.Op, err, b, recNames(r))
-				fs.setFlushErr(msg)
+				fs.setFlushErr(r.Seq, msg)
 				return
 			}
 			fs.flushedOps.Add(1)
-			fs.setFlushErr("")
 			if fs.cfg.Nearline {
 				// Backing spins while we write to it.
 				fs.extendAwake()
@@ -212,6 +219,14 @@ const uploadChunk = 64 << 10
 // errStopping aborts an upload at shutdown; the record stays queued.
 var errStopping = errors.New("stopping")
 
+// errHeld: the file of a data record cannot be found although it still
+// exists. The record is kept, so the change is not lost, and tried again
+// now and then.
+var errHeld = errors.New("the change is kept in the journal")
+
+// heldRetryMax is the longest pause between the tries of such a record.
+const heldRetryMax = time.Minute
+
 // ignore returns nil for errors that mean the record was already
 // applied (we may replay records after a crash).
 func ignore(err error, errs ...unix.Errno) error {
@@ -234,7 +249,15 @@ func (fs *FS) apply(r *Record) error {
 	if r.Op == OpData {
 		return fs.upload(r)
 	}
+	done := func() {}
+	switch r.Op {
+	case OpUnlink:
+		done = fs.losesName(r.Ino, r.P)
+	case OpRename:
+		done = fs.losesName(r.RIno, r.P2)
+	}
 	err := fs.applyNS(r)
+	done()
 	if err != nil {
 		return err
 	}
@@ -284,6 +307,59 @@ func (fs *FS) apply(r *Record) error {
 	return nil
 }
 
+// losesName is called before name p of cache inode ino is removed from
+// backing. If the file lives on under other names, it gets a new ctime by
+// that: the function returned, to be called afterwards, puts it in the
+// snapshot. It does not when the file was changed by someone else.
+func (fs *FS) losesName(ino uint64, p string) func() {
+	none := func() {}
+	h, ok := fs.snapOf(ino)
+	if !ok {
+		return none
+	}
+	fd, err := unix.Open(fs.bpath(p), unix.O_PATH|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return none
+	}
+	var b unix.Stat_t
+	if unix.Fstat(fd, &b) != nil || h.snapSize != b.Size || h.snapMtime != unix.TimespecToNsec(b.Mtim) {
+		unix.Close(fd)
+		return none
+	}
+	fs.snapMu.Lock()
+	delete(fs.snapPend, ino)
+	fs.snapMu.Unlock()
+	fs.refreshSnap(ino, &b, p)
+	return func() {
+		// Some network file systems cannot stat it any more. They have
+		// no real ctime either, so what we have will do.
+		unix.Fstat(fd, &b)
+		unix.Close(fd)
+		fs.storeSnap(ino, &b)
+	}
+}
+
+// snapOf returns the meta header of cache inode ino, if the file is still
+// there and has a snapshot.
+func (fs *FS) snapOf(ino uint64) (metaHdr, bool) {
+	if ino == 0 {
+		return metaHdr{}, false
+	}
+	fs.statesMu.Lock()
+	st := fs.states[ino]
+	fs.statesMu.Unlock()
+	if st != nil {
+		st.mu.Lock()
+		defer st.mu.Unlock()
+		return st.metaHdr, st.flags&fSnap != 0 && !st.removed
+	}
+	h, _, err := fs.readMetaFile(ino)
+	if err != nil {
+		return metaHdr{}, false
+	}
+	return *h, h.flags&fSnap != 0
+}
+
 // flushSnaps refreshes the deferred snapshots. Paths are the latest
 // ones recorded; an object gone since is skipped.
 func (fs *FS) flushSnaps() {
@@ -294,17 +370,34 @@ func (fs *FS) flushSnaps() {
 	fs.snapMu.Lock()
 	pend := fs.snapPend
 	fs.snapPend = map[uint64]string{}
+	for ino := range pend {
+		fs.snapBusy[ino]++
+	}
 	fs.snapMu.Unlock()
+	defer func() {
+		fs.snapMu.Lock()
+		for ino := range pend {
+			if fs.snapBusy[ino]--; fs.snapBusy[ino] <= 0 {
+				delete(fs.snapBusy, ino)
+			}
+		}
+		fs.snapMu.Unlock()
+	}()
 	for ino, p := range pend {
 		var b unix.Stat_t
 		if unix.Lstat(fs.bpath(p), &b) != nil {
-			// Gone under that name. A hard link may live on under
-			// another one we do not know: forget the snapshot, so the
-			// next check compares size and mtime only.
-			fs.dropSnap(ino)
 			continue
 		}
-		if t := b.Mode & unix.S_IFMT; t == unix.S_IFREG || t == unix.S_IFDIR {
+		switch b.Mode & unix.S_IFMT {
+		case unix.S_IFREG:
+			h, ok := fs.snapOf(ino)
+			if ok && h.snapMount == fs.mountID && h.snapIno != b.Ino && (h.snapSize != b.Size || h.snapMtime != unix.TimespecToNsec(b.Mtim)) {
+				// Not that file: the one in the record is gone from
+				// the cache, and a new file has its inode number.
+				continue
+			}
+			fs.refreshSnap(ino, &b, p)
+		case unix.S_IFDIR:
 			fs.refreshSnap(ino, &b, p)
 		}
 	}
@@ -317,48 +410,42 @@ func parentPath(p string) string {
 	return ""
 }
 
-// refreshSnap updates the backing snapshot of cache inode ino.
+// refreshSnap updates the backing snapshot of cache inode ino from b,
+// the stat of backing path p.
 func (fs *FS) refreshSnap(ino uint64, b *unix.Stat_t, p string) {
+	if bino := fs.storeSnap(ino, b); bino != "" && bino != fs.binoKey(b) {
+		// The backing file has another inode number than the one its
+		// names are looked up by.
+		fs.reindex(ino, fs.indexPath(bino), b, fs.bpath(p))
+	}
+}
+
+// storeSnap does that, and returns the file's hard link index entry.
+func (fs *FS) storeSnap(ino uint64, b *unix.Stat_t) (bino string) {
 	fs.statesMu.Lock()
 	st := fs.states[ino]
+	if st != nil {
+		st.refs++ // or it could be written and freed before we change it
+	}
 	fs.statesMu.Unlock()
 	if st != nil {
+		defer fs.putState(st)
 		st.mu.Lock()
-		st.setSnap(b, fs.mountID)
+		defer st.mu.Unlock()
+		fs.adopt(ino, &st.metaHdr)
+		fs.setSnap(&st.metaHdr, b)
 		st.metaDirty = true
-		st.mu.Unlock()
-		return
+		return st.bino
 	}
 	h, bm, err := fs.readMetaFile(ino)
 	if err != nil {
-		return
+		return ""
 	}
-	h.setSnap(b, fs.mountID)
+	fs.adopt(ino, h)
+	fs.setSnap(h, b)
 	fs.mcache.put(ino, h)
 	fs.writeMetaFile(ino, encodeMeta(fs.bs, h, bm), false)
-}
-
-// dropSnap forgets the backing snapshot of cache inode ino.
-func (fs *FS) dropSnap(ino uint64) {
-	fs.statesMu.Lock()
-	st := fs.states[ino]
-	fs.statesMu.Unlock()
-	if st != nil {
-		st.mu.Lock()
-		if st.flags&fSnap != 0 {
-			st.flags &^= fSnap
-			st.metaDirty = true
-		}
-		st.mu.Unlock()
-		return
-	}
-	h, bm, err := fs.readMetaFile(ino)
-	if err != nil || h.flags&fSnap == 0 {
-		return
-	}
-	h.flags &^= fSnap
-	fs.mcache.put(ino, h)
-	fs.writeMetaFile(ino, encodeMeta(fs.bs, h, bm), false)
+	return h.bino
 }
 
 // checkBackingIno logs when the backing file we upload to is not the
@@ -381,7 +468,7 @@ func (fs *FS) checkBackingIno(h *metaHdr, b *unix.Stat_t, p string) {
 	if h.flags&fSnap == 0 || h.snapIno == 0 || h.snapIno == b.Ino {
 		return
 	}
-	if h.snapMatches(b, false) {
+	if fs.snapMatches(h, b, false) {
 		if fs.inoRenumberLogged.CompareAndSwap(false, true) {
 			fs.log.Printf("flush: backing is inode %d, was %d, with the same size and times: the backing renumbers inodes (sshfs?), so only a changed file counts as replaced: %s", b.Ino, h.snapIno, logName(p))
 		}
@@ -532,13 +619,52 @@ func utimes(p string, r *Record) error {
 	return unix.UtimesNanoAt(unix.AT_FDCWD, p, ts, unix.AT_SYMLINK_NOFOLLOW)
 }
 
+// uploadLost is called when the cached data of data record r cannot be
+// found by its inode and generation. Mostly the file was deleted or
+// replaced since, and there is nothing to upload: nil. But if the file is
+// still in the cache (the inode numbers of the cache changed as it was
+// copied to another file system, or the "<ino>.d" link was lost or cannot
+// be opened), dropping the record would lose the change without a trace:
+// then it returns an error, so the record is kept.
+func (fs *FS) uploadLost(r *Record) error {
+	// The journal and the names in the cache agree under nsMu.
+	fs.nsMu.Lock()
+	defer fs.nsMu.Unlock()
+	for _, p := range fs.j.NamesNow(r) {
+		var s unix.Stat_t
+		bt, err := lstatx(fs.cpath(p), &s)
+		if e := errnoOf(err); e == unix.ENOENT || e == unix.ENOTDIR {
+			continue
+		} else if err != nil {
+			return fmt.Errorf("%q: %v; %w", p, err, errHeld)
+		}
+		if s.Mode&unix.S_IFMT != unix.S_IFREG {
+			continue
+		}
+		if s.Ino != r.Ino {
+			// A file with a meta file of its own is another one,
+			// put there by a change whose record was lost in a
+			// crash - unless the meta file of the one we look for
+			// is still there: deleting it removes that.
+			_, other := fs.headerNow(s.Ino, bt)
+			h, _, err := fs.readMetaFile(r.Ino)
+			if other && (err != nil || h.gen != r.Gen) {
+				fs.log.Printf("flush: data: another file is there now, skipped: %s", logName(p))
+				continue
+			}
+		}
+		return fmt.Errorf("%q is in the cache (inode %d), but not the data of inode %d, generation %x; %w", p, s.Ino, r.Ino, r.Gen, errHeld)
+	}
+	fs.skippedUploads.Add(1)
+	return nil
+}
+
 // upload writes the dirty blocks and the size of a file to the backing
 // file at r.P, where the file is at this point of the journal.
 func (fs *FS) upload(r *Record) error {
 	st := fs.stateByIno(r.Ino, r.Gen)
 	if st == nil {
-		fs.skippedUploads.Add(1)
-		return nil // deleted since
+		return fs.uploadLost(r)
 	}
 	defer fs.putState(st)
 	st.mu.Lock()
@@ -595,10 +721,25 @@ func (fs *FS) upload(r *Record) error {
 		st.mu.Unlock()
 		fs.checkBackingIno(&h, &ost, r.P)
 	}
+	// Given up halfway (unmount, or an error), the backing file is as we
+	// left it. The snapshot must say so: a moved cache holds changes of
+	// files that someone else has changed (hold.go).
+	halfway := false
+	defer func() {
+		var b unix.Stat_t
+		if halfway && unix.Fstat(bfd, &b) == nil {
+			st.mu.Lock()
+			fs.adopt(st.ino, &st.metaHdr)
+			fs.setSnap(&st.metaHdr, &b)
+			st.metaDirty = true
+			st.mu.Unlock()
+		}
+	}()
 	// Bytes beyond bsize were cut off locally at some point, so the
 	// backing file must lose them before it grows again. The backing
 	// size is not asked for: network file systems may report it stale.
 	if bsize < size {
+		halfway = true
 		if err := unix.Ftruncate(bfd, bsize); err != nil {
 			return err
 		}
@@ -632,6 +773,7 @@ func (fs *FS) upload(r *Record) error {
 			if e > m {
 				e = m
 			}
+			halfway = true
 			k, err := unix.Pwrite(bfd, buf[w:e], off+int64(w))
 			if err != nil {
 				return err
@@ -644,6 +786,7 @@ func (fs *FS) upload(r *Record) error {
 			}
 		}
 	}
+	halfway = true
 	if err := unix.Ftruncate(bfd, size); err != nil {
 		return err
 	}
@@ -658,6 +801,7 @@ func (fs *FS) upload(r *Record) error {
 	futimens(bfd, ts)
 	var bst unix.Stat_t
 	bstErr := unix.Fstat(bfd, &bst)
+	halfway = false
 
 	st.mu.Lock()
 	for _, d := range dirty {
@@ -670,8 +814,10 @@ func (fs *FS) upload(r *Record) error {
 		st.backingSize = size
 	}
 	if bstErr == nil {
-		st.setSnap(&bst, fs.mountID)
+		fs.adopt(st.ino, &st.metaHdr)
+		fs.setSnap(&st.metaHdr, &bst)
 	}
+	bino := st.bino
 	st.metaDirty = true
 	// Reopen the backing file for the next fetch: some network file
 	// systems (sshfs with hard links) only revalidate their caches on
@@ -681,11 +827,15 @@ func (fs *FS) upload(r *Record) error {
 		st.bfd = -1
 	}
 	st.mu.Unlock()
+	if bstErr == nil && bino != "" && bino != fs.binoKey(&bst) {
+		// The backing file is not the one its names were indexed by.
+		fs.reindex(st.ino, fmt.Sprintf("/proc/self/fd/%d", st.fd), &bst, fs.bpath(r.P))
+	}
 	return nil
 }
 
 // SyncAll writes everything to the backing directory and waits until
-// it is done (the "magic button").
+// it is done (the "magic button"). A hold is an error.
 func (fs *FS) SyncAll(timeout time.Duration) error {
 	fs.forceFlush.Add(1)
 	defer fs.forceFlush.Add(-1)
@@ -693,9 +843,13 @@ func (fs *FS) SyncAll(timeout time.Duration) error {
 		fs.extendAwake()
 	}
 	fs.checkpoint(false)
+	fs.retryCheck()
 	fs.wakeFlusher()
 	deadline := time.Now().Add(timeout)
 	for fs.j.PendingCount() > 0 {
+		if h := fs.hold.Load(); h.decided() {
+			return fmt.Errorf("%v; %s", h, howToRelease)
+		}
 		if time.Now().After(deadline) {
 			return fmt.Errorf("timeout, %d operations pending", fs.j.PendingCount())
 		}

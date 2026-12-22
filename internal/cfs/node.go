@@ -98,6 +98,13 @@ func (n *Node) Lookup(ctx context.Context, name string, out *fuse.EntryOut) (*fs
 	if e := n.statPath(joinPath(rel, name), &st); e != 0 {
 		return nil, e
 	}
+	if n.cfs.isAdopted(st.Ino) {
+		n.cfs.recheckName(n.ino(), joinPath(rel, name))
+		// Also when a listing gave it a new cache file meanwhile.
+		if e := n.statPath(joinPath(rel, name), &st); e != 0 {
+			return nil, e
+		}
+	}
 	out.Attr.FromStat(toSyscallStat(&st))
 	return n.newChild(ctx, &st), 0
 }
@@ -296,10 +303,10 @@ func (n *Node) regIno() uint64 {
 
 func (n *Node) Readdir(ctx context.Context) (fs.DirStream, syscall.Errno) {
 	rel := n.rel()
-	if e := n.cfs.validateDir(n, n.ino(), rel); e != 0 {
+	if e := n.cfs.ensureListedCtx(ctx, n.ino(), rel); e != 0 {
 		return nil, e
 	}
-	if e := n.cfs.ensureListedCtx(ctx, n.ino(), rel); e != 0 {
+	if e := n.cfs.validateDir(n, n.ino(), rel); e != 0 {
 		return nil, e
 	}
 	return fs.NewLoopbackDirStream(n.cfs.cpath(rel))
@@ -551,6 +558,24 @@ func (cfs *FS) removed(st *unix.Stat_t, h metaHdr, hasMeta bool) {
 	}
 }
 
+// noteVictim notes in r what the cache entry at cp, with stat st and meta
+// header h, looks like in backing. r removes it there.
+func (cfs *FS) noteVictim(r *Record, cp string, st *unix.Stat_t, h metaHdr, hasMeta bool) {
+	switch st.Mode & unix.S_IFMT {
+	case unix.S_IFLNK:
+		r.Name, _ = os.Readlink(cp)
+	case unix.S_IFREG:
+		r.RSize, r.Mtime = st.Size, unix.TimespecToNsec(st.Mtim)
+		if hasMeta {
+			// The snapshot of the last upload may only be in memory.
+			h, hasMeta = cfs.headerNow(st.Ino, h.bt)
+		}
+		if hasMeta && h.flags&fSnap != 0 {
+			r.RSize, r.RMtime = h.snapSize, h.snapMtime
+		}
+	}
+}
+
 // statMeta stats a cache entry and returns its meta header.
 func (cfs *FS) statMeta(cp string, st *unix.Stat_t) (metaHdr, bool, error) {
 	bt, err := lstatx(cp, st)
@@ -602,10 +627,12 @@ func (n *Node) Unlink(ctx context.Context, name string) syscall.Errno {
 	if err != nil {
 		return errnoOf(err)
 	}
+	r := &Record{Op: OpUnlink, P: rel, Ino: regIno(&st), Pd: n.ino()}
+	cfs.noteVictim(r, cp, &st, h, hasMeta)
 	if err := unix.Unlink(cp); err != nil {
 		return errnoOf(err)
 	}
-	cfs.j.Append(&Record{Op: OpUnlink, P: rel, Ino: regIno(&st), Pd: n.ino()})
+	cfs.j.Append(r)
 	cfs.removed(&st, h, hasMeta)
 	return 0
 }
@@ -676,7 +703,7 @@ func (n *Node) Rename(ctx context.Context, name string, newParent fs.InodeEmbedd
 	var victim unix.Stat_t
 	var vh metaHdr
 	var vHasMeta bool
-	hasVictim := false
+	hasVictim, sameFile := false, false
 	if flags&unix.RENAME_EXCHANGE == 0 {
 		var err error
 		vh, vHasMeta, err = cfs.statMeta(cfs.cpath(dstRel), &victim)
@@ -685,20 +712,24 @@ func (n *Node) Rename(ctx context.Context, name string, newParent fs.InodeEmbedd
 	if hasVictim {
 		var s unix.Stat_t
 		if unix.Lstat(cfs.cpath(src), &s) == nil && s.Ino == victim.Ino {
-			hasVictim = false // same file, rename is a no-op
+			hasVictim, sameFile = false, true
 		}
 	}
 	var srcSt, dstSt unix.Stat_t
 	unix.Lstat(cfs.cpath(src), &srcSt)
 	dstIsNew := flags&unix.RENAME_EXCHANGE == 0 && errnoOf(unix.Lstat(cfs.cpath(dstRel), &dstSt)) == unix.ENOENT
+	r := &Record{Op: OpRename, P: src, P2: dstRel, Flags: flags, Ino: regIno(&srcSt), Pd: n.ino(), P2d: np.ino(), NW: dstIsNew}
+	if hasVictim {
+		r.RIno = regIno(&victim)
+		cfs.noteVictim(r, cfs.cpath(dstRel), &victim, vh, vHasMeta)
+	}
 	if err := unix.Renameat2(unix.AT_FDCWD, cfs.cpath(src), unix.AT_FDCWD, cfs.cpath(dstRel), uint(flags)); err != nil {
 		return errnoOf(err)
 	}
-	var rino uint64
-	if hasVictim {
-		rino = regIno(&victim)
+	if sameFile {
+		return 0 // two names of one file: rename(2) has done nothing
 	}
-	cfs.j.Append(&Record{Op: OpRename, P: src, P2: dstRel, Flags: flags, Ino: regIno(&srcSt), Pd: n.ino(), P2d: np.ino(), NW: dstIsNew, RIno: rino})
+	cfs.j.Append(r)
 	if hasVictim {
 		cfs.removed(&victim, vh, vHasMeta)
 	}

@@ -21,12 +21,12 @@ import (
 //
 //	sync    reading it writes everything to the backing directory and
 //	        returns "ok" when done (the "magic button"); works while
-//	        paused too
+//	        paused too, but not while the changes are held (hold.go)
 //	flush   reading it starts writing everything in the background and
 //	        returns at once
 //	pause   reading it pauses writing to the backing directory (kept
 //	        across remounts)
-//	resume  reading it resumes writing
+//	resume  reading it resumes writing, or releases a hold
 //	status  counters
 //	version version of the running binary
 //	stacks  goroutine dump
@@ -208,13 +208,19 @@ func (f *ctlFile) Open(ctx context.Context, flags uint32) (fs.FileHandle, uint32
 	case "flush":
 		f.cfs.FlushInBackground()
 		content = "flushing in background\n"
-	case "pause", "resume":
-		if err := f.cfs.SetPaused(f.name == "pause"); err != nil {
+		if h := f.cfs.hold.Load(); h.decided() {
+			content = fmt.Sprintf("error: %v; %s\n", h, howToRelease)
+		}
+	case "pause":
+		content = "paused\n"
+		if err := f.cfs.SetPaused(true); err != nil {
 			content = fmt.Sprintf("error: %v\n", err)
-		} else if f.name == "pause" {
-			content = "paused\n"
+		}
+	case "resume":
+		if s, err := f.cfs.Resume(); err != nil {
+			content = fmt.Sprintf("error: %v\n", err)
 		} else {
-			content = "resumed\n"
+			content = s + "\n"
 		}
 	case "status":
 		content = f.cfs.Status()
@@ -280,9 +286,7 @@ func (h *ctlHandle) Read(ctx context.Context, dest []byte, off int64) (fuse.Read
 
 // Status returns the counters shown in the status file.
 func (cfs *FS) Status() string {
-	cfs.flushMu.Lock()
-	ferr := cfs.flushErr
-	cfs.flushMu.Unlock()
+	ferr := cfs.flushError()
 	cfs.statesMu.Lock()
 	nstates := len(cfs.states)
 	cfs.statesMu.Unlock()
@@ -292,12 +296,23 @@ func (cfs *FS) Status() string {
 		age = time.Since(oldest).Seconds()
 	}
 	head := cfs.j.Head()
-	flushing := n > 0 && (cfs.forceFlush.Load() > 0 || head != nil && head.Seq <= cfs.flushUntil.Load() ||
+	held := cfs.hold.Load()
+	flushing := n > 0 && held == nil && (cfs.forceFlush.Load() > 0 || head != nil && head.Seq <= cfs.flushUntil.Load() ||
 		!cfs.paused.Load() && cfs.backingAwake() && age >= cfs.cfg.FlushDelay.Seconds())
 	var b strings.Builder
 	p := func(k string, v any) { fmt.Fprintf(&b, "%-20s %v\n", k, v) }
 	p("version", VersionString())
 	p("paused", cfs.paused.Load())
+	if held != nil {
+		s := held.Error()
+		if held.decided() {
+			s += "; " + howToRelease
+		}
+		p("held", s)
+	}
+	if cfs.moved != "" {
+		p("moved", "rekeyed at this mount: "+cfs.moved)
+	}
 	if cfs.cfg.Nearline {
 		if left := cfs.awakeLeft(); left > 0 {
 			p("nearline", fmt.Sprintf("awake %.0fs more", left.Seconds()))

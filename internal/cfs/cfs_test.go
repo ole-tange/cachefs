@@ -70,27 +70,35 @@ func (e *env) mount() {
 	if cfg.FlushDelay == 0 {
 		cfg.FlushDelay = time.Hour // only explicit syncs
 	}
-	cfg.Logger = log.New(io.Discard, "", 0)
-	if testing.Verbose() {
-		cfg.Logger = log.New(os.Stderr, "cachefs: ", log.Lmicroseconds)
-	}
+	cfg.Logger = testLogger()
 	f, err := New(cfg)
 	if err != nil {
 		e.t.Fatal(err)
 	}
+	srv, err := mountForTest(f, e.mnt)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	f.Start()
+	e.fs, e.srv = f, srv
+}
+
+func testLogger() *log.Logger {
+	if testing.Verbose() {
+		return log.New(os.Stderr, "cachefs: ", log.Lmicroseconds)
+	}
+	return log.New(io.Discard, "", 0)
+}
+
+func mountForTest(f *FS, mnt string) (*fuse.Server, error) {
 	ttl := time.Hour
-	srv, err := fs.Mount(e.mnt, f.Root(), &fs.Options{
+	return fs.Mount(mnt, f.Root(), &fs.Options{
 		EntryTimeout: &ttl, AttrTimeout: &ttl, NegativeTimeout: &ttl,
 		NullPermissions: true,
 		MountOptions: fuse.MountOptions{
 			DirectMount: true, Options: []string{"default_permissions"}, MaxWrite: 1 << 20,
 		},
 	})
-	if err != nil {
-		e.t.Fatal(err)
-	}
-	f.Start()
-	e.fs, e.srv = f, srv
 }
 
 func (e *env) unmount() {
@@ -404,11 +412,16 @@ func TestRandomOps(t *testing.T) {
 		fmt.Sscan(v, &n)
 	}
 	for seed := int64(1); seed <= n; seed++ {
-		t.Run(fmt.Sprint("seed", seed), func(t *testing.T) { randomOps(t, seed) })
+		t.Run(fmt.Sprint("seed", seed), func(t *testing.T) {
+			randomOps(t, seed, func(e *env, _ *rand.Rand) {
+				e.unmount()
+				e.mount()
+			})
+		})
 	}
 }
 
-func randomOps(t *testing.T, seed int64) {
+func randomOps(t *testing.T, seed int64, remount func(e *env, r *rand.Rand)) {
 	e := newEnv(t, Config{BlockSize: 16 << 10, CacheSize: 256 << 10, ExtentBlocks: 2, ReadAhead: 1})
 	ref := t.TempDir()
 	r := rand.New(rand.NewSource(seed))
@@ -561,8 +574,7 @@ func randomOps(t *testing.T, seed int64) {
 			if trace {
 				t.Logf("remount")
 			}
-			e.unmount()
-			e.mount()
+			remount(e, r)
 		case k < 96:
 			e.fs.evictIfNeeded()
 		default: // append
@@ -1047,7 +1059,7 @@ func TestRenumberedBackingInoIsNotReplaced(t *testing.T) {
 	var b unix.Stat_t
 	must(t, unix.Lstat(e.b("f"), &b))
 	var h metaHdr
-	h.setSnap(&b, e.fs.mountID)
+	e.fs.setSnap(&h, &b)
 	h.snapIno = b.Ino + 1000
 	e.fs.checkBackingIno(&h, &b, "f")
 	if n := e.fs.inoChanges.Load(); n != 0 {
