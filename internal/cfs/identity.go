@@ -211,7 +211,10 @@ func (fs *FS) touchIdentity() {
 // why the cache must have been moved, "" if it was not.
 func (fs *FS) movedReason(id *identity) (string, error) {
 	if id == nil {
-		return fs.linksMoved(0), nil
+		if why := fs.linksMoved(0); why != "" {
+			return why, nil
+		}
+		return fs.journalMoved()
 	}
 	for _, x := range []struct {
 		path string
@@ -298,6 +301,31 @@ func (fs *FS) linksMoved(limit int64) string {
 		}
 	}
 	return "the meta files do not know the data directory"
+}
+
+// journalMoved tells by the pending changes whether the cache was moved.
+// In a copy made without hard links every ".d" file has lost its other
+// name. An older version takes them for deleted files, and removes them
+// and their meta files at its first mount: linksMoved has nothing to go
+// by then. But the files with the changes are still in data/, with other
+// inode numbers than in the journal.
+func (fs *FS) journalMoved() (string, error) {
+	j, err := loadJournal(fs.cfg.CacheDir)
+	if err != nil {
+		return "", err
+	}
+	for _, r := range j.dataRecords() {
+		if h, err := readMetaHdr(fs.metaPath(r.Ino), fs.bs); err == nil && h.gen == r.Gen {
+			continue
+		}
+		for _, p := range j.NamesNow(r) {
+			var st unix.Stat_t
+			if unix.Lstat(fs.cpath(p), &st) == nil && st.Mode&unix.S_IFMT == unix.S_IFREG && st.Ino != r.Ino {
+				return fmt.Sprintf("%s was inode %d when it was changed, and is inode %d", logName(p), r.Ino, st.Ino), nil
+			}
+		}
+	}
+	return "", nil
 }
 
 // scanMetaDir calls fn for each file in the directories in meta/, in the

@@ -843,6 +843,10 @@ The cache was moved if one of these is true:
   links fit. Therefore all links are looked at, once, at the first mount after
   the upgrade. In a cache without `.d` links, `data/` must have its meta file.
   An empty `clean` is believed here, if nothing has moved.
+* There is no usable `identity`, and a file with pending changes has another inode
+  number than in the journal, where no meta file with the generation in the
+  journal is. In a copy without hard links an older version takes the `.d` files
+  for those of deleted files and removes them, so the links tell nothing.
 
 If in doubt the cache is taken for moved: that costs time, while the opposite
 mistake could show and upload the wrong data.

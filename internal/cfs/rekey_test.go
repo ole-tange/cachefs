@@ -1064,6 +1064,43 @@ func TestRekeyTime(t *testing.T) {
 	}
 }
 
+// An older version takes the ".d" files of a copy without hard links for
+// deleted files and removes them. The changes are still in data/, and
+// must not be replaced by what is in backing.
+func TestRekeyLinksRemovedByOlderVersion(t *testing.T) {
+	e := newEnv(t, Config{})
+	must(t, os.WriteFile(e.b("f"), []byte("old"), 0644))
+	must(t, os.WriteFile(e.b("other"), []byte("not changed"), 0644))
+	e.mount()
+	e.readsAs("f", []byte("old"))
+	must(t, e.fs.SetPaused(true))
+	must(t, os.WriteFile(e.m("f"), []byte("changed"), 0644))
+	must(t, os.WriteFile(e.m("new"), []byte("made here"), 0644))
+	e.unmount()
+	e.olderVersion()
+	e.move(copyCmd("cp", "-r"))
+	os.Remove(filepath.Join(e.cache, "clean")) // copied while mounted
+	testHookNoRekey = true
+	defer func() { testHookNoRekey = false }()
+	e.mount() // still paused
+	e.readsAs("other", []byte("not changed"))
+	e.unmount()
+	testHookNoRekey = false
+	e.olderVersion()
+	must(t, os.Remove(filepath.Join(e.cache, "paused")))
+	e.mount()
+	e.isHeld()
+	e.readsAs("f", []byte("changed"))
+	e.readsAs("new", []byte("made here"))
+	e.ctl("resume")
+	e.sync()
+	for n, want := range map[string]string{"f": "changed", "new": "made here"} {
+		if got, err := os.ReadFile(e.b(n)); err != nil || string(got) != want {
+			t.Errorf("%s in backing: %q %v", n, got, err)
+		}
+	}
+}
+
 // The names in rekey/commit need not be UTF-8.
 func TestRekeyCommitNames(t *testing.T) {
 	c := rekeyCommit{Keep: []fileName{fileName("a\xe6")}, Relink: []relink{{P: fileName("\xf8"), Ino: 1}}}
