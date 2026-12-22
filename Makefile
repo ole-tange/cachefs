@@ -13,7 +13,7 @@ GO ?= go
 VERSION ?= $(shell cat VERSION 2>/dev/null || echo 0)
 LDFLAGS = -X ole.tange.dk/software/cachefs/internal/cfs.Version=$(VERSION)
 
-.PHONY: bump all build test test-race test-long test-stress vet fmt reuse reuse-lint install uninstall clean
+.PHONY: bump all build test test-race test-long test-stress vet fmt reuse reuse-lint install uninstall clean packages deb rpm archlinux apk FORCE
 
 all: build
 
@@ -68,8 +68,32 @@ install: build
 uninstall:
 	rm -f $(DESTDIR)$(BINDIR)/cachefs $(DESTDIR)$(BINDIR)/cachefs-ino $(DESTDIR)$(BINDIR)/list-open-files
 
+# Packages for Linux distributions, in dist/. "make packages" builds all
+# of them, "make deb" only the .deb, etc. The program in them is linked
+# statically, so one package fits all versions of a distribution. nfpm
+# builds the packages without the tools of the distributions; Go fetches
+# it, or set NFPM to one that is installed.
+ARCHES ?= amd64 arm64
+NFPM_VERSION ?= v2.49.2
+NFPM ?= $(GO) run github.com/goreleaser/nfpm/v2/cmd/nfpm@$(NFPM_VERSION)
+# The time stamp of the files in the packages, so that the same commit
+# gives the same packages.
+SOURCE_DATE_EPOCH ?= $(shell git log -1 --format=%ct 2>/dev/null || date -r VERSION +%s)
+
+packages: deb rpm archlinux apk
+
+deb rpm archlinux apk: $(ARCHES:%=dist/bin/%/cachefs)
+	for arch in $(ARCHES); do \
+	  ARCH=$$arch VERSION=$(VERSION) SOURCE_DATE_EPOCH=$(SOURCE_DATE_EPOCH) \
+	    $(NFPM) package -f packaging/nfpm.yaml -p $@ -t dist/ || exit 1; \
+	done
+
+dist/bin/%/cachefs: FORCE
+	CGO_ENABLED=0 GOOS=linux GOARCH=$* $(GO) build -trimpath -ldflags "-s -w $(LDFLAGS)" -o $@ ./cmd/cachefs
+
 clean:
 	rm -f cachefs
+	rm -rf dist
 
 # Set VERSION to today's YYYYMMDD, or one more than the current number
 # if that is not higher.
