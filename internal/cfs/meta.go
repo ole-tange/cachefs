@@ -487,7 +487,7 @@ func (fs *FS) writeMeta(ino uint64, h *metaHdr, words []uint32, pages bitset, sy
 		if _, err := f.WriteAt(appendWords(nil, words[word(n):word(end)]), n*metaPage); err != nil {
 			return err
 		}
-		n = end
+		n = end - 1
 	}
 	if size > metaPage {
 		if err := hook(); err != nil {

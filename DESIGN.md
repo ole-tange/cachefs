@@ -206,7 +206,7 @@ one the first page, which has the header, is written last. If cachefs is killed
 before that, the checksum of the words does not fit, and the words count as
 older than the data (see *Meta files older than the data*).
 
-Version 2 (before 20261257) had 2 bits per block at 256 (`11` was dirty) and no
+Version 2 (before 20261258) had 2 bits per block at 256 (`11` was dirty) and no
 checksums. Such a meta file is read as one where the sums are not made yet, and
 is written in the new form when it changes.
 
@@ -323,11 +323,11 @@ The format is in `blocksize`, because all versions read that file, and versions
 before 20261252, which know no format, demand that it holds the number only:
 
 ```
-1048576 (cache format 4: needs cachefs 20261257 or newer)
+1048576 (cache format 4: needs cachefs 20261258 or newer)
 ```
 
 They refuse with "cache directory uses block size 1048576 (cache format 4: needs
-cachefs 20261257 or newer), configured 1048576".
+cachefs 20261258 or newer), configured 1048576".
 
 Format 4 has the checksums. A cache of format 3 or older is used as it is: the
 journal is written anew at the first mount, and a meta file when it changes.

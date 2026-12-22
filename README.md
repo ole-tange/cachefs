@@ -164,7 +164,7 @@ cat MOUNTPOINT/.cachefs/resume   # write the changes anyway, over what is in BAC
 To drop the held changes instead, unmount and start with an empty CACHE.
 
 An older cachefs refuses a cache that a newer one has used, if the format of the
-cache is newer than it supports. That is so for all versions before 20261257: from
+cache is newer than it supports. That is so for all versions before 20261258: from
 then on the cache has checksums. To go back to one of them, read `.cachefs/sync`,
 unmount, and start the older one with an empty CACHE. A cache of an older version
 can be used without doing anything.
@@ -251,7 +251,7 @@ looked at the files in the mount and read `.cachefs/resume`. Other damage that
 is found in files with unwritten changes holds the changes in the same way, but
 needs no `--force`.
 
-Data from before 20261257 has no checksums until it is written or fetched again.
+Data from before 20261258 has no checksums until it is written or fetched again.
 After a power failure or `kill -9` nothing needs to be done.
 
 ## Test

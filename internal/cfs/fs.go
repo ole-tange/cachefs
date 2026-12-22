@@ -489,7 +489,7 @@ func New(cfg Config) (*FS, error) {
 const cacheFormat = 4
 
 // formatSince is the version that this format came with.
-const formatSince = 20261257
+const formatSince = 20261258
 
 // checkFormat refuses a cache of a newer format or another block size,
 // and otherwise notes our format, before anything in the cache changes.

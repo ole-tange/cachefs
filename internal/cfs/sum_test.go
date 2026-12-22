@@ -14,6 +14,7 @@ import (
 	"math/rand"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -23,7 +24,7 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// plainJournal returns the journal b as versions before 20261257 wrote it.
+// plainJournal returns the journal b as versions before 20261258 wrote it.
 func plainJournal(b []byte) string {
 	var out strings.Builder
 	for _, l := range bytes.SplitAfter(b, []byte("\n")) {
@@ -1122,4 +1123,32 @@ func TestLeftoverDataNotUploaded(t *testing.T) {
 	e.mount()
 	e.sync()
 	e.backingIs("f", want)
+}
+
+// More changed pages in a row than are written at a time.
+func TestMetaManyPages(t *testing.T) {
+	fs := &FS{metaDir: t.TempDir(), bs: 4096}
+	const ino = 77
+	words := make([]uint32, 700*metaPage/4)
+	h := &metaHdr{flags: fData, gen: 5}
+	if err := fs.writeMeta(ino, h, words, nil, false); err != nil {
+		t.Fatal(err)
+	}
+	pages := bitset{}
+	for b := range words {
+		words[b] = bDirty | uint32(b+1)<<2
+		pages.add((metaHeaderSize + 4*int64(b)) / metaPage)
+	}
+	h.wsum = hashWords(words)
+	if err := fs.writeMeta(ino, h, words, pages, false); err != nil {
+		t.Fatal(err)
+	}
+	buf, err := os.ReadFile(fs.metaPath(ino))
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, now, err := decodeMeta(buf, ino, fs.bs)
+	if err != nil || got.torn || !slices.Equal(now, words) {
+		t.Fatalf("the meta file is not what was written: %v, torn %v", err, got != nil && got.torn)
+	}
 }
