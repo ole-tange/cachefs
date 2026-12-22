@@ -1323,6 +1323,19 @@ func (j *Journal) HasData(ino uint64) bool {
 	return j.dataPend[ino] > 0
 }
 
+// dataRecords returns the pending data records. Only their Ino and Gen
+// may be read.
+func (j *Journal) dataRecords() (rs []*Record) {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	for _, r := range j.pending {
+		if r.Op == OpData && r.state != recApplied {
+			rs = append(rs, r)
+		}
+	}
+	return rs
+}
+
 // HasIno reports whether a record about inode ino is not done yet.
 func (j *Journal) HasIno(ino uint64) bool {
 	j.mu.Lock()

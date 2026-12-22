@@ -962,7 +962,10 @@ fit, or it cannot be known, the hold stays. The log and the line `held` in
 the log lists up to 100. `sync` and `flush` answer with the same text.
 
 `resume` releases the hold: everything is written, also over what is in backing
-now. It is apart from the user's own pause. If both are there, the first `resume`
+now. A file with changed data that is not as in its snapshot is then uploaded
+with all its cached blocks, not only the changed ones, or backing would get a mix
+of two versions. Blocks that are not cached stay as they are in backing, and the
+log says so. The hold is apart from the user's own pause. If both are there, the first `resume`
 ends the pause and tells about the hold, and the second one releases it. The
 option `--resume` only ends a pause.
 

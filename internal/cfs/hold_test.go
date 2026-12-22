@@ -5,6 +5,7 @@
 package cfs
 
 import (
+	"bytes"
 	"fmt"
 	"io/fs"
 	"math/rand"
@@ -1024,4 +1025,41 @@ func TestHoldRenameToSameFile(t *testing.T) {
 	e.mount()
 	e.flushesAlone()
 	same(t, "backing", describe(t, e.back), want)
+}
+
+// A held file that was changed in backing is written as a whole at
+// resume, not as a mix of both versions.
+func TestHoldResumeWritesWholeFile(t *testing.T) {
+	r := rand.New(rand.NewSource(1))
+	for _, now := range [][]byte{[]byte("short"), randBytes(r, 200<<10), randBytes(r, 900<<10)} {
+		t.Run(fmt.Sprint(len(now)), func(t *testing.T) {
+			e := newEnv(t, Config{})
+			want := randBytes(r, 500<<10)
+			must(t, os.WriteFile(e.b("f"), want, 0644))
+			e.mount()
+			e.readsAs("f", want)
+			f, err := os.OpenFile(e.m("f"), os.O_WRONLY, 0)
+			must(t, err)
+			_, err = f.WriteAt([]byte("ours"), 100<<10)
+			must(t, err)
+			must(t, f.Close())
+			copy(want[100<<10:], "ours")
+			e.unmount()
+			e.move(goCopy)
+			must(t, os.WriteFile(e.b("f"), now, 0644))
+			e.mount()
+			e.isHeld(whyChanged)
+			e.ctl("resume")
+			e.sync()
+			got, err := os.ReadFile(e.b("f"))
+			must(t, err)
+			if !bytes.Equal(got, want) {
+				t.Fatalf("backing has a mix: %d bytes, want %d", len(got), len(want))
+			}
+			e.readsAs("f", want)
+			if n := e.fs.dirtyBlocks.Load(); n != 0 {
+				t.Fatalf("%d dirty blocks left", n)
+			}
+		})
+	}
 }

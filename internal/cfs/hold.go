@@ -191,12 +191,67 @@ func (fs *FS) Resume() (string, error) {
 	case paused:
 		return fmt.Sprintf("resumed, but %v; %s", h, howToRelease), nil
 	}
+	fs.uploadWhole()
 	if !fs.setHold(h, nil) {
 		return "", errors.New("the hold could not be released, see the log")
 	}
 	fs.log.Printf("resume: the held changes are written now, although: %v", h)
 	fs.FlushInBackground()
 	return fmt.Sprintf("resumed: %d held operations are written now", fs.j.PendingCount()), nil
+}
+
+// uploadWhole is called before held changes are written. An upload writes
+// the changed blocks only. If somebody else has changed the file in
+// backing since it was cached, that would leave a mix of two versions
+// there. So the unchanged blocks that are cached count as changed too.
+func (fs *FS) uploadWhole() {
+	for _, r := range fs.j.dataRecords() {
+		st := fs.stateByIno(r.Ino, r.Gen)
+		if st == nil {
+			continue
+		}
+		fs.nsMu.Lock()
+		var rel, brel string
+		ok := false
+		for _, rel = range fs.j.NamesNow(r) {
+			// Not a name that only exists here yet.
+			if brel, ok = fs.j.ToBacking(rel); ok {
+				break
+			}
+		}
+		fs.nsMu.Unlock()
+		var b unix.Stat_t
+		if ok && unix.Lstat(fs.bpath(brel), &b) == nil {
+			if n := st.dirtyAll(&b); n > 0 {
+				fs.log.Printf("resume: %d blocks are not in the cache and stay as they are in backing, where the file has changed: the result is a mix: %s", n, logName(rel))
+			}
+		}
+		fs.putState(st)
+	}
+}
+
+// dirtyAll marks all cached blocks as changed, unless backing file b is
+// as when they were cached. It returns the number of blocks that are not
+// cached but should come from backing.
+func (st *fileState) dirtyAll(b *unix.Stat_t) (missing int) {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	fs := st.fs
+	if st.flags&fSnap != 0 && fs.snapMatches(&st.metaHdr, b, false) {
+		return 0
+	}
+	for i := range fs.numBlocks(st.sizeLocked()) {
+		switch {
+		case st.bits(i) == bClean:
+			st.setBits(i, bDirty)
+		case st.bits(i) == bNone && i*fs.bs < st.backingSize:
+			missing++
+		}
+	}
+	if err := st.persistLocked(true); err != nil {
+		fs.log.Printf("persist meta of ino %d: %v", st.ino, err)
+	}
+	return missing
 }
 
 // retryCheck lets the flusher try again at once if backing could not be

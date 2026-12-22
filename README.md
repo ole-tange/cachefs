@@ -106,19 +106,46 @@ disks' spin-down time is the safe side. `.cachefs/sync` and `.cachefs/flush`
 still write at once, and `pause` also holds the writes after a wake.
 `status` shows `nearline asleep` or `awake Ns more`, and `nearline_wakes`.
 
-## Moving the cache
+## Backup, moving and restoring the cache
 
-CACHE can be copied or moved (`rsync -aHS --delete`, unmounted), or restored from
-a backup. The next mount notices and adapts it, which takes a while with many
-files. Changes that were not yet written to BACKING are compared with it first.
-If they fit, they are written as usual. If a file they are about has changed
-since, or it cannot be known, nothing is written: the log and `held` in
-`.cachefs/status` say why, with an example, and `sync` answers with an error.
-`cat .cachefs/resume` then writes the changes anyway, over what is in BACKING.
-The same happens when BACKING is another directory than before (a restored
-backup, a new disk). With `--offline` nothing is compared, so the changes are held
-until the next mount without it, or `resume`; with `--nearline` they are compared
-when BACKING is awake.
+CACHE can be copied to another place, or restored from a backup. Unmount it
+first:
+
+```
+rsync -aHAXS --numeric-ids --delete --ignore-times CACHE/ COPY/
+```
+
+The files get new inode numbers in the copy. The next mount notices that and
+rekeys the cache by itself. It logs how long it took: about 10 seconds for
+100,000 small files. A cache that an older cachefs has copied works too.
+
+| Left out | Cost |
+|---|---|
+| `-H` | the cached data is fetched again (pending changes survive); the copy takes twice the space |
+| `-S` | the copy takes the full size of the files, also what is not cached, and the first mount is slower |
+| `-A`, `-X` | ACLs and other extended attributes are missing in the mount |
+| `--delete` | when COPY exists already: old files are left in it |
+| `--ignore-times` | when COPY exists already: faster, but some cached data may be missing and is fetched again |
+
+If the cache was mounted while it was copied, or was not unmounted cleanly, only
+the changes that were not written to BACKING yet are kept. The rest is fetched
+again. Do not use `--inplace` over an existing cache, and never use two copies of
+a cache with the same BACKING: they do not know of each other.
+
+**Pending changes** in the copy are compared with BACKING before they are written.
+If BACKING is as the cache last saw it, they are written as usual. If not (the
+backup is old, and the files were changed since), nothing is written, not even by
+`sync`. The mount works, and `status` has a line `held` that tells why:
+
+```
+cat MOUNTPOINT/.cachefs/status   # held: which file does not fit, and how many
+cat MOUNTPOINT/.cachefs/resume   # write the changes anyway, over what is in BACKING
+```
+
+To drop the held changes instead, unmount and start with an empty CACHE.
+
+If BACKING itself was restored, files with the same size and mtime count as
+unchanged, so their cached data is kept.
 
 ## Many open files
 
