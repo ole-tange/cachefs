@@ -166,8 +166,9 @@ func (st *fileState) invalidate(b *unix.Stat_t) {
 }
 
 // validateDir is called at the first readdir of a directory in a
-// mount. If the directory is listed and the backing directory is
-// unchanged since (mtime, ctime, size, inode), nothing happens.
+// mount, when it is listed. If that was done just now, or the backing
+// directory is unchanged since (mtime, ctime, size, inode), nothing
+// happens.
 // Otherwise the cache is merged with backing: names that appeared in
 // backing get placeholders, names that disappeared are removed from
 // the cache. Pending local changes are respected in both directions.
@@ -199,7 +200,6 @@ func (fs *FS) validateDir(n *Node, ino uint64, rel string) syscall.Errno {
 	}
 	h, ok := fs.metaFor(cst.Ino, bt)
 	if !ok || h.flags&fListed == 0 {
-		// Not listed: the first listing fetches everything anyway.
 		return 0
 	}
 	if h.flags&fSnap != 0 {
@@ -335,6 +335,10 @@ func (fs *FS) dropEntry(crel string) bool {
 	cp := fs.cpath(crel)
 	if fs.hasDirty(cp) {
 		fs.log.Printf("gone from backing but has local changes: kept: %s", logName(crel))
+		return false
+	}
+	if fs.j.MakesBelow(crel) {
+		fs.log.Printf("gone from backing but has new entries: kept: %s", logName(crel))
 		return false
 	}
 	var gone []unix.Stat_t

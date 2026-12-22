@@ -171,8 +171,8 @@ type FS struct {
 	lruFrom string
 
 	// CACHE/identity (identity.go): what it says in this mount, why the
-	// cache must have been moved ("": it was not), and the device number
-	// of the backing directory.
+	// cache was rekeyed at this mount ("": it was not moved), and the
+	// device number of the backing directory.
 	ident      identity
 	moved      string
 	backingDev uint64
@@ -301,9 +301,11 @@ func New(cfg Config) (*FS, error) {
 	}
 	fs.pf = newPrefetcher(fs)
 	fs.lru.setColdInsert(fs.pf.coldInsert())
-	// Placeholders left half made by a crash.
-	os.RemoveAll(fs.tmpDir)
-	for _, d := range []string{fs.dataDir, fs.metaDir, fs.linksDir, fs.tmpDir} {
+	rekeyed, err := fs.resumeRekey()
+	if err != nil {
+		return nil, fmt.Errorf("rekey: %w", err)
+	}
+	for _, d := range []string{fs.dataDir, fs.metaDir, fs.linksDir} {
 		if err := os.MkdirAll(d, 0700); err != nil {
 			return nil, err
 		}
@@ -317,21 +319,36 @@ func New(cfg Config) (*FS, error) {
 		return nil, err
 	}
 	// Before anything in the cache changes: see if it was moved, take
-	// the LRU snapshot of a clean unmount, and remove the clean marker.
+	// the LRU snapshot of a clean unmount, and remove the clean markers.
 	place, err := fs.findPlace()
 	if err != nil {
 		return nil, fmt.Errorf("identity: %w", err)
 	}
-	if fs.moved = place.moved; fs.moved != "" {
-		fs.log.Printf("the cache was moved, copied or restored (%s): its inode numbers do not fit any more, so cached data is not used", fs.moved)
+	fs.moved = place.moved
+	if !rekeyed && fs.moved != "" && !testHookNoRekey {
+		fs.log.Printf("the cache was moved, copied or restored (%s): its files are rekeyed to their new inode numbers", fs.moved)
+		if err := fs.rekey(place); err != nil {
+			return nil, fmt.Errorf("rekey: %w", err)
+		}
+		rekeyed = true
 	}
 	fs.cacheID = fs.readCacheID()
-	snap, err := fs.takeLRUSnap(place.clean && place.moved == "")
+	snap, err := fs.takeLRUSnap(place.clean && !rekeyed)
 	if err != nil {
 		return nil, fmt.Errorf("clean marker: %w", err)
 	}
+	// Also placeholders left half made by a crash.
+	os.RemoveAll(fs.tmpDir)
+	if err := os.MkdirAll(fs.tmpDir, 0700); err != nil {
+		return nil, err
+	}
 	if err := fs.writeIdentity(); err != nil {
 		return nil, fmt.Errorf("identity: %w", err)
+	}
+	if rekeyed {
+		if err := fs.rekeyDone(); err != nil {
+			return nil, fmt.Errorf("rekey: %w", err)
+		}
 	}
 	if err := fs.ensureCacheID(); err != nil {
 		return nil, fmt.Errorf("cache id: %w", err)
@@ -343,7 +360,7 @@ func New(cfg Config) (*FS, error) {
 	if _, err := os.Stat(fs.pausePath()); err == nil {
 		fs.paused.Store(true)
 	}
-	if !fs.isListed("") {
+	if !fs.isListed("") && !(rekeyed && (fs.isRoot || fs.hasMeta(""))) {
 		// Fresh cache: the root gets the attributes of the backing root.
 		var st unix.Stat_t
 		if err := unix.Stat(fs.backing, &st); err == nil {

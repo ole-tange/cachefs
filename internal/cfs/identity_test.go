@@ -60,8 +60,8 @@ func (e *env) olderVersion() {
 	}))
 }
 
-// mountedAs checks whether the cache is taken for moved, and where the
-// LRU is from.
+// mountedAs checks whether the cache was taken for moved, and where the
+// LRU is from. Either way the identity file must fit now.
 func (e *env) mountedAs(moved bool, lruFrom string) {
 	e.t.Helper()
 	if (e.fs.moved != "") != moved {
@@ -70,8 +70,12 @@ func (e *env) mountedAs(moved bool, lruFrom string) {
 	if e.fs.lruFrom != lruFrom {
 		e.t.Fatalf("LRU from %q, want %q", e.fs.lruFrom, lruFrom)
 	}
-	if id := e.identity(); (id.Self == fileID{}) != moved || (id.Data == fileID{}) != moved || (id.Meta == fileID{}) != moved {
-		e.t.Fatalf("moved %v, but the identity file says %+v", moved, id)
+	id := e.identity()
+	if why, err := e.fs.movedReason(&id); err != nil || why != "" {
+		e.t.Fatalf("moved %v, and now: %s %v", moved, why, err)
+	}
+	if e.exists("rekey") {
+		e.t.Fatal("rekey/ is left")
 	}
 }
 
@@ -210,10 +214,9 @@ func TestIdentityMoved(t *testing.T) {
 				e.cache = old + "2"
 				must(t, os.Mkdir(e.cache, 0755))
 				how.copy(t, old, e.cache)
-				// It stays moved until it is rekeyed.
-				for range 2 {
+				for i, from := range []string{"scan", "snapshot"} {
 					e.mount()
-					e.mountedAs(true, "scan")
+					e.mountedAs(i == 0, from)
 					e.readsAs("f", data)
 					e.unmount()
 				}
@@ -238,11 +241,14 @@ func TestIdentityMovedAndUsed(t *testing.T) {
 	old := e.cache
 	e.cache = old + "2"
 	copyCache(t, old, e.cache)
+	testHookNoRekey = true
+	defer func() { testHookNoRekey = false }()
 	e.mount()
 	for i := range 200 {
 		e.readsAs(fmt.Sprint(i), []byte("x"))
 	}
 	e.unmount()
+	testHookNoRekey = false
 	e.olderVersion()
 	e.mount()
 	e.mountedAs(true, "scan")

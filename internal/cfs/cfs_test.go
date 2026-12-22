@@ -70,27 +70,35 @@ func (e *env) mount() {
 	if cfg.FlushDelay == 0 {
 		cfg.FlushDelay = time.Hour // only explicit syncs
 	}
-	cfg.Logger = log.New(io.Discard, "", 0)
-	if testing.Verbose() {
-		cfg.Logger = log.New(os.Stderr, "cachefs: ", log.Lmicroseconds)
-	}
+	cfg.Logger = testLogger()
 	f, err := New(cfg)
 	if err != nil {
 		e.t.Fatal(err)
 	}
+	srv, err := mountForTest(f, e.mnt)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	f.Start()
+	e.fs, e.srv = f, srv
+}
+
+func testLogger() *log.Logger {
+	if testing.Verbose() {
+		return log.New(os.Stderr, "cachefs: ", log.Lmicroseconds)
+	}
+	return log.New(io.Discard, "", 0)
+}
+
+func mountForTest(f *FS, mnt string) (*fuse.Server, error) {
 	ttl := time.Hour
-	srv, err := fs.Mount(e.mnt, f.Root(), &fs.Options{
+	return fs.Mount(mnt, f.Root(), &fs.Options{
 		EntryTimeout: &ttl, AttrTimeout: &ttl, NegativeTimeout: &ttl,
 		NullPermissions: true,
 		MountOptions: fuse.MountOptions{
 			DirectMount: true, Options: []string{"default_permissions"}, MaxWrite: 1 << 20,
 		},
 	})
-	if err != nil {
-		e.t.Fatal(err)
-	}
-	f.Start()
-	e.fs, e.srv = f, srv
 }
 
 func (e *env) unmount() {

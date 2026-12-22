@@ -122,7 +122,36 @@ type Journal struct {
 	donePath string
 }
 
+// OpenJournal loads the journal in dir and makes it ready for appending.
 func OpenJournal(dir string) (*Journal, error) {
+	j, err := loadJournal(dir)
+	if err != nil {
+		return nil, err
+	}
+	// Rewrite the journal with only the pending records so a torn
+	// tail is removed before we start appending.
+	tmp := j.path + ".tmp"
+	if err := j.writeTo(tmp); err != nil {
+		return nil, err
+	}
+	if err := os.Rename(tmp, j.path); err != nil {
+		return nil, err
+	}
+	// The records it listed are gone from the rewritten journal.
+	if err := os.Truncate(j.donePath, 0); err != nil && !os.IsNotExist(err) {
+		return nil, err
+	}
+	j.f, err = os.OpenFile(j.path, os.O_WRONLY|os.O_APPEND, 0600)
+	if err != nil {
+		return nil, err
+	}
+	j.w = bufio.NewWriterSize(j.f, 256<<10)
+	return j, nil
+}
+
+// loadJournal reads the pending records of the journal in dir. It
+// changes nothing on disk.
+func loadJournal(dir string) (*Journal, error) {
 	j := &Journal{
 		path:    filepath.Join(dir, "journal"),
 		posPath: filepath.Join(dir, "journal.pos"),
@@ -144,6 +173,9 @@ func OpenJournal(dir string) (*Journal, error) {
 		for _, l := range strings.Fields(string(b)) {
 			if v, err := strconv.ParseUint(l, 10, 64); err == nil {
 				doneSet[v] = true
+				// A new record must not get a number that counts as
+				// done.
+				j.nextSeq = max(j.nextSeq, v+1)
 			}
 		}
 	}
@@ -209,14 +241,17 @@ func OpenJournal(dir string) (*Journal, error) {
 			j.dataPend[r.Ino]++
 		}
 	}
+	return j, nil
+}
 
-	// Rewrite the journal with only the pending records so a torn
-	// tail is removed before we start appending.
-	tmp := j.path + ".tmp"
-	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0600)
+// writeTo writes the pending records to a new file at path and fsyncs
+// it.
+func (j *Journal) writeTo(path string) error {
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0600)
 	if err != nil {
-		return nil, err
+		return err
 	}
+	defer f.Close()
 	w := bufio.NewWriter(f)
 	for _, r := range j.pending {
 		// What compaction at load cancelled is not written at all.
@@ -226,25 +261,9 @@ func OpenJournal(dir string) (*Journal, error) {
 		w.WriteByte('\n')
 	}
 	if err := w.Flush(); err != nil {
-		return nil, err
+		return err
 	}
-	if err := f.Sync(); err != nil {
-		return nil, err
-	}
-	f.Close()
-	if err := os.Rename(tmp, j.path); err != nil {
-		return nil, err
-	}
-	// The records it listed are gone from the rewritten journal.
-	if err := os.Truncate(j.donePath, 0); err != nil && !os.IsNotExist(err) {
-		return nil, err
-	}
-	j.f, err = os.OpenFile(j.path, os.O_WRONLY|os.O_APPEND, 0600)
-	if err != nil {
-		return nil, err
-	}
-	j.w = bufio.NewWriterSize(j.f, 256<<10)
-	return j, nil
+	return f.Sync()
 }
 
 // Append adds a record. The record is written to the OS page cache
@@ -1137,6 +1156,73 @@ func (j *Journal) Survives(p string) (string, bool) {
 		}
 	}
 	return p, true
+}
+
+// before calls fn for the pending records, newest first, with the path
+// that the directory now at p had just after the record. It ends at the
+// record that made the directory.
+func (j *Journal) before(p string, fn func(r *Record, p string)) {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	for i := len(j.pending) - 1; i >= 0; i-- {
+		r := j.pending[i]
+		if r.state == recApplied {
+			continue
+		}
+		fn(r, p)
+		switch r.Op {
+		case OpRename:
+			if q, ok := replacePrefix(p, r.P2, r.P); ok {
+				p = q
+			} else if q, ok := replacePrefix(p, r.P, r.P2); ok && r.Flags&renameExchange != 0 {
+				p = q
+			}
+		case OpMkdir:
+			if related(r.P, p) && len(r.P) <= len(p) {
+				return
+			}
+		}
+	}
+}
+
+// ChangedNames returns the names in directory dir (as it is called now)
+// that pending records make, remove or move: the cache knows what they
+// are now, backing does not yet.
+func (j *Journal) ChangedNames(dir string) map[string]bool {
+	var names map[string]bool
+	j.before(dir, func(r *Record, dir string) {
+		if isChange(r.Op) {
+			return
+		}
+		ps := []string{r.P}
+		if r.Op == OpRename {
+			ps = append(ps, r.P2)
+		}
+		for _, p := range ps {
+			if p != "" && parentPath(p) == dir {
+				if names == nil {
+					names = map[string]bool{}
+				}
+				names[filepath.Base(p)] = true
+			}
+		}
+	})
+	return names
+}
+
+// MakesBelow reports whether pending records put something below
+// directory dir (as it is called now).
+func (j *Journal) MakesBelow(dir string) bool {
+	found := false
+	j.before(dir, func(r *Record, dir string) {
+		switch r.Op {
+		case OpMkdir, OpMknod, OpSymlink, OpLink:
+			found = found || strictlyBelow(r.P, dir)
+		case OpRename:
+			found = found || strictlyBelow(r.P2, dir)
+		}
+	})
+	return found
 }
 
 // Shutdown makes current and future WaitChange calls return at once.

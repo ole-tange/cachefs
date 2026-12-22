@@ -310,6 +310,13 @@ func syncDir(dir string) error {
 
 func (fs *FS) lruSnapPath() string { return filepath.Join(fs.cfg.CacheDir, "lru.snap") }
 func (fs *FS) cleanPath() string   { return filepath.Join(fs.cfg.CacheDir, "clean") }
+
+// lateCleanPath is a second clean marker, only for copies of the cache:
+// rsync copies the directories in the order of their names, so this file
+// comes last and "clean" first. When both are from the same session, the
+// cache was not mounted while it was copied.
+func (fs *FS) lateCleanPath() string { return filepath.Join(fs.tmpDir, "clean") }
+
 func (fs *FS) cacheIDPath() string { return filepath.Join(fs.cfg.CacheDir, "cacheid") }
 
 // readCacheID returns the id in CACHE/cacheid, 0 if there is none.
@@ -437,19 +444,21 @@ func (fs *FS) writeLRUSnap() error {
 	if err := syncDir(fs.cfg.CacheDir); err != nil {
 		return err
 	}
-	f, err := os.OpenFile(fs.cleanPath(), os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0600)
-	if err != nil {
-		return err
-	}
-	_, err = fmt.Fprintln(f, fs.ident.Session)
-	if err == nil {
-		err = f.Sync()
-	}
-	if err2 := f.Close(); err == nil {
-		err = err2
-	}
-	if err != nil {
-		return err
+	for _, p := range []string{fs.lateCleanPath(), fs.cleanPath()} {
+		f, err := os.OpenFile(p, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0600)
+		if err != nil {
+			return err
+		}
+		_, err = fmt.Fprintln(f, fs.ident.Session)
+		if err == nil {
+			err = f.Sync()
+		}
+		if err2 := f.Close(); err == nil {
+			err = err2
+		}
+		if err != nil {
+			return err
+		}
 	}
 	if err := syncDir(fs.cfg.CacheDir); err != nil {
 		return err

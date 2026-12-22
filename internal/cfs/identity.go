@@ -51,7 +51,7 @@ type identity struct {
 	// Session is random, and new at every mount. CACHE/clean repeats
 	// it: a marker left by another session says nothing.
 	Session string `json:"session"`
-	// The place. All 0 in a cache that was moved and not rekeyed.
+	// The place.
 	Self fileID `json:"self"`
 	Data fileID `json:"data"`
 	Meta fileID `json:"meta"`
@@ -70,6 +70,10 @@ type place struct {
 	// clean: the last unmount was clean. Without an identity file it
 	// only says that there is a marker of an older version.
 	clean bool
+	// whole: the last unmount was clean, and as far as we can tell the
+	// cache was not mounted while it was copied: clean blocks can be
+	// believed after a move.
+	whole bool
 	// otherBacking: backing is surely another directory than at the
 	// last mount.
 	otherBacking bool
@@ -92,6 +96,8 @@ func (fs *FS) findPlace() (p place, err error) {
 		if p.clean = strings.TrimSpace(string(b)) == want; !p.clean {
 			fs.log.Printf("the clean marker is not from the last mount of this cache: not used")
 		}
+		late, _ := os.ReadFile(fs.lateCleanPath())
+		p.whole = p.clean && strings.TrimSpace(string(late)) == want
 	}
 	p.otherBacking, err = fs.identifyBacking(p.id)
 	return p, err
@@ -127,8 +133,7 @@ func (fs *FS) readIdentity() *identity {
 	return &id
 }
 
-// writeIdentity writes CACHE/identity with a new session. A cache that
-// is moved gets no place in it, so the next mount sees that too.
+// writeIdentity writes CACHE/identity with a new session.
 func (fs *FS) writeIdentity() error {
 	id := &fs.ident
 	id.Version = identityVersion
@@ -141,17 +146,14 @@ func (fs *FS) writeIdentity() error {
 		return err
 	}
 	defer f.Close()
-	id.Self, id.Data, id.Meta = fileID{}, fileID{}, fileID{}
-	if fs.moved == "" {
-		if id.Self, err = idOf(tmp); err != nil {
-			return err
-		}
-		if id.Data, err = idOf(fs.dataDir); err != nil {
-			return err
-		}
-		if id.Meta, err = idOf(fs.metaDir); err != nil {
-			return err
-		}
+	if id.Self, err = idOf(tmp); err != nil {
+		return err
+	}
+	if id.Data, err = idOf(fs.dataDir); err != nil {
+		return err
+	}
+	if id.Meta, err = idOf(fs.metaDir); err != nil {
+		return err
 	}
 	b, err := json.MarshalIndent(id, "", " ")
 	if err != nil {
@@ -210,9 +212,6 @@ func (fs *FS) touchIdentity() {
 func (fs *FS) movedReason(id *identity) (string, error) {
 	if id == nil {
 		return fs.linksMoved(0), nil
-	}
-	if id.Data == (fileID{}) {
-		return "seen at an earlier mount", nil
 	}
 	for _, x := range []struct {
 		path string

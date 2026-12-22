@@ -303,10 +303,10 @@ func (n *Node) regIno() uint64 {
 
 func (n *Node) Readdir(ctx context.Context) (fs.DirStream, syscall.Errno) {
 	rel := n.rel()
-	if e := n.cfs.validateDir(n, n.ino(), rel); e != 0 {
+	if e := n.cfs.ensureListedCtx(ctx, n.ino(), rel); e != 0 {
 		return nil, e
 	}
-	if e := n.cfs.ensureListedCtx(ctx, n.ino(), rel); e != 0 {
+	if e := n.cfs.validateDir(n, n.ino(), rel); e != 0 {
 		return nil, e
 	}
 	return fs.NewLoopbackDirStream(n.cfs.cpath(rel))

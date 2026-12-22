@@ -254,16 +254,15 @@ func TestHeaderOfRemovedFile(t *testing.T) {
 
 // A data record whose cached data cannot be found, although the file is
 // still in the cache, is kept and shown, until the file is deleted. Here
-// the cache was copied to other inode numbers.
+// its "<ino>.d" link was lost.
 func TestUploadHeldWhenDataNotFound(t *testing.T) {
 	e := newEnv(t, Config{})
 	must(t, os.WriteFile(e.b("f"), []byte("old"), 0644))
 	e.mount()
 	must(t, os.WriteFile(e.m("f"), []byte("changed"), 0644))
 	e.unmount()
-	old := e.cache
-	e.cache = old + "2"
-	copyCache(t, old, e.cache)
+	ino := statOf(t, filepath.Join(e.cache, "data/f")).Ino
+	must(t, os.Remove(filepath.Join(e.cache, "meta", fmt.Sprintf("%03x", ino&0xfff), fmt.Sprintf("%x.d", ino))))
 	e.mount()
 	must(t, os.Rename(e.m("f"), e.m("g"))) // the record says f
 	e.ctl("flush")
@@ -298,6 +297,11 @@ func TestUploadHeldWhenDataNotFound(t *testing.T) {
 // new inode numbers.
 func copyCache(t *testing.T, from, to string) {
 	t.Helper()
+	type dir struct {
+		to string
+		fi os.FileInfo
+	}
+	var dirs []dir // they get mode and times when they are full
 	seen := map[uint64]string{}
 	must(t, filepath.Walk(from, func(p string, fi os.FileInfo, err error) error {
 		if err != nil {
@@ -305,13 +309,21 @@ func copyCache(t *testing.T, from, to string) {
 		}
 		q := to + strings.TrimPrefix(p, from)
 		if fi.IsDir() {
-			return os.MkdirAll(q, fi.Mode().Perm())
+			dirs = append(dirs, dir{q, fi})
+			return os.MkdirAll(q, 0700)
 		}
 		ino := statOf(t, p).Ino
 		if o := seen[ino]; o != "" {
 			return os.Link(o, q)
 		}
 		seen[ino] = q
+		if fi.Mode()&os.ModeSymlink != 0 {
+			l, err := os.Readlink(p)
+			if err != nil {
+				return err
+			}
+			return os.Symlink(l, q)
+		}
 		b, err := os.ReadFile(p)
 		if err != nil {
 			return err
@@ -321,6 +333,11 @@ func copyCache(t *testing.T, from, to string) {
 		}
 		return os.Chtimes(q, fi.ModTime(), fi.ModTime())
 	}))
+	for i := len(dirs) - 1; i >= 0; i-- {
+		d := dirs[i]
+		must(t, os.Chmod(d.to, d.fi.Mode().Perm()))
+		must(t, os.Chtimes(d.to, d.fi.ModTime(), d.fi.ModTime()))
+	}
 }
 
 // syncSoon is sync that does not wait for a record that is held.

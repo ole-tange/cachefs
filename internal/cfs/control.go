@@ -296,6 +296,9 @@ func (cfs *FS) Status() string {
 	p := func(k string, v any) { fmt.Fprintf(&b, "%-20s %v\n", k, v) }
 	p("version", VersionString())
 	p("paused", cfs.paused.Load())
+	if cfs.moved != "" {
+		p("moved", "rekeyed at this mount: "+cfs.moved)
+	}
 	if cfs.cfg.Nearline {
 		if left := cfs.awakeLeft(); left > 0 {
 			p("nearline", fmt.Sprintf("awake %.0fs more", left.Seconds()))

@@ -26,18 +26,25 @@ import (
 // means ENOENT. An unlisted directory only holds the entries that have
 // been looked up; other names are looked up in the backing directory.
 //
+// Changing a directory needs it listed. But after a move of the cache
+// (rekey.go) no directory is listed any more, also those with pending
+// changes: there the names that the journal has changed are left to the
+// cache (Journal.ChangedNames).
+//
 // Every entry in cache/data that came from the backing directory is a
 // "placeholder" with the right type, size, mode, owner and times.
 // Regular files are sparse; their data is fetched block by block.
 
 func (fs *FS) isListed(rel string) bool {
 	var st unix.Stat_t
-	bt, err := lstatx(fs.cpath(rel), &st)
-	if err != nil {
-		return false
-	}
-	h, ok := fs.metaFor(st.Ino, bt)
+	h, ok, _ := fs.statMeta(fs.cpath(rel), &st)
 	return ok && h.flags&fListed != 0
+}
+
+func (fs *FS) hasMeta(rel string) bool {
+	var st unix.Stat_t
+	_, ok, _ := fs.statMeta(fs.cpath(rel), &st)
+	return ok
 }
 
 func (fs *FS) setListed(rel string) error {
@@ -163,12 +170,25 @@ func (fs *FS) listDir(j *listJob, ino uint64, rel string) syscall.Errno {
 		var st unix.Stat_t
 		return unix.Lstat(fs.cpath(joinPath(rel, name)), &st) != nil
 	}
+	changed := fs.j.ChangedNames(rel)
+	// Names here already: from lookups, maybe in an earlier mount, or
+	// what a move of the cache left. Those that backing does not have are
+	// for mergeDir.
+	had := map[string]bool{}
+	if ents, err := os.ReadDir(fs.cpath(rel)); err == nil {
+		for _, e := range ents {
+			if !changed[e.Name()] {
+				had[e.Name()] = true
+			}
+		}
+	}
 	for {
 		names, err := d.Readdirnames(4096)
 		j.total.Add(int64(len(names)))
 		var todo []string
 		for _, name := range names {
-			if rel == "" && name == fs.cfg.CtlName {
+			delete(had, name)
+			if rel == "" && name == fs.cfg.CtlName || changed[name] {
 				j.seen.Add(1)
 				continue
 			}
@@ -221,12 +241,21 @@ func (fs *FS) listDir(j *listJob, ino uint64, rel string) syscall.Errno {
 	}
 	var bst unix.Stat_t
 	berr := unix.Lstat(fs.bpath(brel), &bst)
-	return errnoOf(fs.updateMetaPath(fs.cpath(rel), func(h *metaHdr) {
+	err = fs.updateMetaPath(fs.cpath(rel), func(h *metaHdr) {
 		h.flags |= fListed
-		if berr == nil {
+		if len(had) > 0 {
+			// Without a snapshot the next readdir merges.
+			h.flags &^= fSnap
+		} else if berr == nil {
 			fs.setSnap(h, &bst)
 		}
-	}))
+	})
+	if err == nil && len(had) == 0 {
+		fs.validMu.Lock()
+		fs.validated[ino] = true
+		fs.validMu.Unlock()
+	}
+	return errnoOf(err)
 }
 
 // lookupEntry makes sure the entry name in directory rel exists in the
@@ -255,7 +284,7 @@ func (fs *FS) lookupEntry(dirIno uint64, rel, name string) syscall.Errno {
 	if ok {
 		defer fs.j.Release(brel)
 	}
-	if !ok {
+	if !ok || fs.j.ChangedNames(rel)[name] {
 		return syscall.ENOENT
 	}
 	fs.touchBacking("look up", joinPath(rel, name))
