@@ -546,26 +546,30 @@ func fstatx(fd int, st *unix.Stat_t) (btime, error) {
 // testHookNoBtime (tests): the file systems have no birth times.
 var testHookNoBtime atomic.Bool
 
+// setInt sets a field of Stat_t whose type depends on the architecture:
+// Nlink and Blksize are 64 bits on amd64 and 32 bits on arm64.
+func setInt[T uint64 | uint32 | int64 | int32](p *T, v uint32) { *p = T(v) }
+
 func statxAt(dirfd int, path string, flags int, st *unix.Stat_t) (btime, error) {
 	var x unix.Statx_t
 	if err := unix.Statx(dirfd, path, flags, unix.STATX_BASIC_STATS|unix.STATX_BTIME, &x); err != nil {
 		return btime{}, err
 	}
 	*st = unix.Stat_t{
-		Dev:     unix.Mkdev(x.Dev_major, x.Dev_minor),
-		Ino:     x.Ino,
-		Nlink:   uint64(x.Nlink),
-		Mode:    uint32(x.Mode),
-		Uid:     x.Uid,
-		Gid:     x.Gid,
-		Rdev:    unix.Mkdev(x.Rdev_major, x.Rdev_minor),
-		Size:    int64(x.Size),
-		Blksize: int64(x.Blksize),
-		Blocks:  int64(x.Blocks),
-		Atim:    unix.Timespec{Sec: x.Atime.Sec, Nsec: int64(x.Atime.Nsec)},
-		Mtim:    unix.Timespec{Sec: x.Mtime.Sec, Nsec: int64(x.Mtime.Nsec)},
-		Ctim:    unix.Timespec{Sec: x.Ctime.Sec, Nsec: int64(x.Ctime.Nsec)},
+		Dev:    unix.Mkdev(x.Dev_major, x.Dev_minor),
+		Ino:    x.Ino,
+		Mode:   uint32(x.Mode),
+		Uid:    x.Uid,
+		Gid:    x.Gid,
+		Rdev:   unix.Mkdev(x.Rdev_major, x.Rdev_minor),
+		Size:   int64(x.Size),
+		Blocks: int64(x.Blocks),
+		Atim:   unix.Timespec{Sec: x.Atime.Sec, Nsec: int64(x.Atime.Nsec)},
+		Mtim:   unix.Timespec{Sec: x.Mtime.Sec, Nsec: int64(x.Mtime.Nsec)},
+		Ctim:   unix.Timespec{Sec: x.Ctime.Sec, Nsec: int64(x.Ctime.Nsec)},
 	}
+	setInt(&st.Nlink, x.Nlink)
+	setInt(&st.Blksize, x.Blksize)
 	if x.Mask&unix.STATX_BTIME == 0 || testHookNoBtime.Load() {
 		return btime{}, nil
 	}

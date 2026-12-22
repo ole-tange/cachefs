@@ -1,0 +1,60 @@
+# SPDX-FileCopyrightText: 2026 Ole Tange
+#
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+# The binary packages, made by nfpm (https://nfpm.goreleaser.com) from
+# "make packages", which sets VERSION and ARCH. Paths are relative to
+# the top of the source tree.
+
+name: cachefs
+arch: ${ARCH}
+version: ${VERSION}
+version_schema: none
+release: 1
+section: utils
+priority: optional
+maintainer: Ole Tange <github.com@tange.dk>
+homepage: https://github.com/ole-tange/cachefs
+license: GPL-3.0-or-later
+description: |-
+  FUSE file system that caches a slow directory on a fast disk
+  cachefs caches a slow directory (NFS, sshfs, USB disk, ...) in a fast
+  local directory. It fetches only the blocks that are read, writes changes
+  back in the background, and can be paused, e.g. on an expensive connection.
+
+contents:
+  - {src: "dist/bin/${ARCH}/cachefs", expand: true, dst: /usr/bin/cachefs, file_info: {mode: 0755}}
+  - {src: scripts/cachefs-ino, dst: /usr/bin/cachefs-ino, file_info: {mode: 0755}}
+  - {src: scripts/list-open-files, dst: /usr/bin/list-open-files, file_info: {mode: 0755}}
+  - {src: README.md, dst: /usr/share/doc/cachefs/README.md, file_info: {mode: 0644}}
+  - {src: DESIGN.md, dst: /usr/share/doc/cachefs/DESIGN.md, file_info: {mode: 0644}}
+  # An rpm must own its directories, or they stay when it is removed.
+  - {dst: /usr/share/doc/cachefs, type: dir, packager: rpm, file_info: {mode: 0755}}
+  - {dst: /usr/share/licenses/cachefs, type: dir, packager: rpm, file_info: {mode: 0755}}
+  # The licenses: Debian has one place for them, the others another.
+  - {src: packaging/copyright, dst: /usr/share/doc/cachefs/copyright, packager: deb, file_info: {mode: 0644}}
+  - {src: packaging/copyright, dst: /usr/share/licenses/cachefs/copyright, packager: rpm, type: license, file_info: {mode: 0644}}
+  - {src: packaging/copyright, dst: /usr/share/licenses/cachefs/copyright, packager: archlinux, file_info: {mode: 0644}}
+  - {src: packaging/copyright, dst: /usr/share/licenses/cachefs/copyright, packager: apk, file_info: {mode: 0644}}
+  - {src: LICENSES/GPL-3.0-or-later.txt, dst: /usr/share/licenses/cachefs/GPL-3.0-or-later.txt, packager: rpm, type: license, file_info: {mode: 0644}}
+  - {src: LICENSES/GPL-3.0-or-later.txt, dst: /usr/share/licenses/cachefs/GPL-3.0-or-later.txt, packager: archlinux, file_info: {mode: 0644}}
+  - {src: LICENSES/GPL-3.0-or-later.txt, dst: /usr/share/licenses/cachefs/GPL-3.0-or-later.txt, packager: apk, file_info: {mode: 0644}}
+
+# cachefs needs fusermount3 (fuse3), and perl to tell what keeps a mount
+# busy. cachefs-ino needs bash and find; list-open-files needs perl with
+# Cwd, Errno (for %!) and File::Glob (for glob).
+overrides:
+  deb:
+    # bash, find and perl-base, which has the modules, are always there.
+    depends: [fuse3]
+  rpm:
+    # Fedora splits perl; dnf finds the packages that have the modules.
+    depends: [fuse3, bash, findutils, /usr/bin/perl, perl(Cwd), perl(Errno), perl(File::Glob)]
+  archlinux:
+    depends: [fuse3, bash, findutils, perl]
+  apk:
+    # The find in busybox is enough.
+    depends: [fuse3, bash, perl]
+
+archlinux:
+  packager: Ole Tange <github.com@tange.dk>
