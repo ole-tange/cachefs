@@ -45,3 +45,6 @@ func logName(p string) string {
 	}
 	return p
 }
+
+// LogName is logName for the log lines of the command.
+func LogName(p string) string { return logName(p) }
