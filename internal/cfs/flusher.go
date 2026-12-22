@@ -660,6 +660,10 @@ func (fs *FS) uploadLost(r *Record) error {
 	return nil
 }
 
+// testHookUpload, if set (tests), runs when an upload has written the
+// blocks but not finished.
+var testHookUpload func(st *fileState)
+
 // upload writes the dirty blocks and the size of a file to the backing
 // file at r.P, where the file is at this point of the journal.
 func (fs *FS) upload(r *Record) error {
@@ -789,6 +793,9 @@ func (fs *FS) upload(r *Record) error {
 				return errStopping
 			}
 		}
+	}
+	if testHookUpload != nil {
+		testHookUpload(st)
 	}
 	halfway = true
 	if err := unix.Ftruncate(bfd, size); err != nil {

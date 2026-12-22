@@ -317,7 +317,7 @@ func (st *fileState) checkBlocks(b0, b1 int64, accept bool) (errno syscall.Errno
 		close(c)
 		st.mu.Unlock()
 		if len(dropped) > 0 {
-			st.logSums("dropped, and fetched again when it is read", dropped)
+			st.logSums("dropped, it is fetched again", dropped)
 		}
 		switch {
 		case len(bad) == 0:
@@ -368,15 +368,13 @@ func (st *fileState) zeroLocked(b int64) {
 // logSums logs blocks that do not fit their checksum, and what is done.
 func (st *fileState) logSums(what string, blocks []int64) {
 	fs := st.fs
-	n := fs.sumErrors.Add(int64(len(blocks)))
-	switch {
-	case n > maxLogged+int64(len(blocks)):
-		return
-	case n > maxLogged:
-		fs.log.Printf("checksum: more blocks are wrong, they are not logged any more (status has the number)")
-		return
+	k := int64(len(blocks))
+	switch n := fs.sumErrors.Add(k); {
+	case n <= maxLogged:
+		fs.log.Printf("checksum: the cached data at %s is wrong: %s: %s", fs.blockList(blocks), what, st.nameForLog())
+	case n-k <= maxLogged:
+		fs.log.Printf("checksum: more blocks are wrong, they are not logged any more (checksum_errors in the status has the number)")
 	}
-	fs.log.Printf("checksum: the cached data is damaged at %s: %s: %s", fs.blockList(blocks), what, st.nameForLog())
 }
 
 // blockList names blocks by their offset, for a message.
@@ -399,7 +397,7 @@ func (st *fileState) nameForLog() string {
 // holds all pending changes.
 func (st *fileState) badChange(b int64, known bool) {
 	if !known {
-		st.logSums("it is a change that is not in backing", []int64{b})
+		st.logSums("it is a change, and the cache is damaged", []int64{b})
 	}
 	st.fs.badMu.Lock()
 	st.fs.badFiles[st.ino] = true
@@ -416,6 +414,12 @@ func (fs *FS) acceptDamage() {
 			n := int64(len(st.words))
 			st.mu.Unlock()
 			st.checkBlocks(0, n, true)
+			// Or the next mount finds the old sums if we are killed.
+			st.mu.Lock()
+			if err := st.persistLocked(true); err != nil {
+				fs.log.Printf("persist meta of ino %d: %v", st.ino, err)
+			}
+			st.mu.Unlock()
 			fs.putState(st)
 		}
 	}

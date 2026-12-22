@@ -367,6 +367,7 @@ func (cfs *FS) Status() string {
 	p("compacted_ops", cfs.j.Merged())
 	p("skipped_uploads", cfs.skippedUploads.Load())
 	p("backing_ino_changes", cfs.inoChanges.Load())
+	p("checksum_errors", cfs.sumErrors.Load())
 	p("flush_ops_per_s", fmt.Sprintf("%.1f", cfs.flushRate()))
 	return b.String()
 }

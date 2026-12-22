@@ -475,6 +475,11 @@ func randomOps(t *testing.T, seed int64, remount func(e *env, r *rand.Rand)) {
 		}
 	}
 	for step := 0; step < 400; step++ {
+		if step%20 == 0 {
+			e.liveSums()
+			e.fs.checkpoint(r.Intn(2) == 0)
+			e.liveSums()
+		}
 		files := paths(ref, false)
 		dirs := append([]string{""}, paths(ref, true)...)
 		pickFile := func() string {

@@ -433,7 +433,7 @@ func New(cfg Config) (*FS, error) {
 		return nil, fmt.Errorf("migrate meta: %w", err)
 	}
 	if !rekeyed && !testHookNoRekey { // that looked at every file already
-		changed, err := fs.recoverChanged(snap != nil)
+		changed, err := fs.recoverChanged(place.clean)
 		if err != nil {
 			return nil, fmt.Errorf("pending changes: %w", err)
 		}
@@ -589,6 +589,7 @@ func (fs *FS) scanMeta() error {
 				continue
 			}
 			if strings.HasSuffix(name, ".tmp") {
+				os.Remove(filepath.Join(sub, name)) // left by a crash
 				continue
 			}
 			if _, err := fmt.Sscanf(name, "%x", &ino); err != nil {

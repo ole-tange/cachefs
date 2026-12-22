@@ -136,7 +136,7 @@ func scanJournal(p string) (*journalScan, error) {
 			}
 			follows, chain = true, ck.own
 			s.good = append(s.good, body)
-		case end || bytes.IndexByte(line, 0) >= 0:
+		case (end || bytes.Contains(line, []byte{0, 0})) && !newlineLost(line):
 			// Half a line, or blocks that did not reach the disk in a
 			// power failure.
 			if torn == "" {
@@ -150,6 +150,13 @@ func scanJournal(p string) (*journalScan, error) {
 			return s, nil
 		}
 	}
+}
+
+// newlineLost reports whether line is a whole line of the journal with
+// another byte instead of the newline: a crash does not leave that.
+func newlineLost(line []byte) bool {
+	_, ck := openLine(line[:len(line)-1])
+	return ck.good
 }
 
 // parseRecord parses a line of the journal, and tells why it cannot be
@@ -516,7 +523,9 @@ func (fs *FS) recoverFile(recs []*Record, paths []string, clean bool) (damage, o
 		damage = fmt.Sprintf("the meta file of the changed file %q has blocks in a state that does not exist", name)
 		all = true
 	case h.torn, h.version != 2 && int64(h.nwords) != fs.numBlocks(st.Size):
-		odd = fmt.Sprintf("the meta file of the changed file %q does not fit its checksum or the file", name)
+		if clean { // else a crash can do that
+			damage = fmt.Sprintf("the meta file of the changed file %q does not fit its checksum or the file", name)
+		}
 		all = true
 	}
 	if h == nil || h.bt != bt {
@@ -574,11 +583,16 @@ func (fs *FS) recoverFile(recs []*Record, paths []string, clean bool) (damage, o
 func (fs *FS) changedBlocks(fd int, size int64, h *metaHdr, words []uint32, sums bool) ([]uint32, int) {
 	holes := fs.seesHoles()
 	d := dataMap{fd: fd, bs: int(fs.bs)}
+	odd := h.torn || slices.ContainsFunc(words, impossible)
 	out := make([]uint32, fs.numBlocks(size))
 	n := 0
 	for i := range out {
 		b := int64(i)
 		w := wordAt(words, b)
+		if isCached(w) && (odd || wordState(w) == bClean) && holes && b*fs.bs < h.backingSize && d.hole(b) {
+			// Not a change: what is written or fetched is no hole.
+			w = 0
+		}
 		if isCached(w) {
 			if wordState(w) != bDirty {
 				n++

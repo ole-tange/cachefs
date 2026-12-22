@@ -898,6 +898,9 @@ func (r *rekeyer) resolve(n *nsNode, o *rekeyObj) {
 		r.doubt(paths[0])
 		if m.h.flags&fData == 0 {
 			m.h.flags |= fData
+			for i := range m.words {
+				m.words[i] &^= sumMask // of another generation
+			}
 			m.h.gen, m.h.backingSize = o.gens[0], ent.size
 			m.data = r.fs.cpath(ent.paths[0])
 		}
