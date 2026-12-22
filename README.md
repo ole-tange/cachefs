@@ -40,6 +40,24 @@ for `/cmd/cachefs`) must answer with:
 While the repository is private, tell Go not to use the public proxy:
 `GOPRIVATE=ole.tange.dk/software/cachefs go install ...`.
 
+### Packages
+
+```
+make packages   # .deb, .rpm, Arch Linux and Alpine packages in dist/
+make deb        # only one kind: deb, rpm, archlinux or apk
+```
+
+This needs only Go and network access, not the tools of the distributions. It
+makes packages for amd64 and arm64; `ARCHES=amd64` makes them for one. They are
+not signed. Install the one for your distribution:
+
+```
+sudo apt install ./cachefs_*_amd64.deb                     # Debian, Ubuntu
+sudo dnf install ./cachefs-*.x86_64.rpm                    # Fedora
+sudo pacman -U cachefs-*-x86_64.pkg.tar.zst                # Arch Linux
+sudo apk add --allow-untrusted ./cachefs_*_x86_64.apk      # Alpine
+```
+
 ## Usage
 
 ```
