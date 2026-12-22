@@ -53,8 +53,12 @@ func (fs *FS) touchBacking(why, rel string) {
 	woke := fs.extendAwake()
 	if woke {
 		fs.nearlineWakes.Add(1)
-		fs.log.Printf("near-line: backing is touched (%s); writing %d pending operations: %s",
-			why, fs.j.PendingCount(), logName(rel))
+		do := "writing"
+		if fs.paused.Load() || fs.hold.Load().decided() {
+			do = "not writing"
+		}
+		fs.log.Printf("near-line: backing is touched (%s); %s %d pending operations: %s",
+			why, do, fs.j.PendingCount(), logName(rel))
 	}
 	if !fs.paused.Load() {
 		if last := fs.j.LastSeq(); fs.flushUntil.Load() < last {

@@ -125,6 +125,7 @@ func (fs *FS) compare(st *fileState, b *unix.Stat_t, rel, brel string) bool {
 		return false
 	}
 	fs.log.Printf("changed in backing since it was cached (%s): dropping cached data: %s", why, logName(rel))
+	fs.changedWhileHeld(st.ino, rel)
 	st.invalidate(b)
 	if h.bino != "" || b.Nlink > 1 {
 		// It may be another file now: other names belong to it.

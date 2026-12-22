@@ -66,7 +66,7 @@ A boolean option is turned on with `--name` and off with `--name=false`
 | `--flush-delay` | `5s` | how long changes wait before they are written to BACKING |
 | `--flush-jobs` | `8` | how many independent operations are written to BACKING at a time |
 | `--debug-slow-flush` | `false` | debug: sleep 1/30 s before each operation, so the flusher lags behind |
-| `--paused` / `--resume` | | start paused / clear a saved pause |
+| `--paused` / `--resume` | | start paused / clear a saved pause (not held changes, see *Moving the cache*) |
 | `--offline` | `false` | do not check cached files against BACKING after mount |
 | `--nearline` | `false` | for disks that spin down: touch BACKING only for what is not cached, and then write all pending changes (see below) |
 | `--nearline-awake` | `1m` | near-line: how long BACKING counts as awake after it was touched |
@@ -106,6 +106,20 @@ disks' spin-down time is the safe side. `.cachefs/sync` and `.cachefs/flush`
 still write at once, and `pause` also holds the writes after a wake.
 `status` shows `nearline asleep` or `awake Ns more`, and `nearline_wakes`.
 
+## Moving the cache
+
+CACHE can be copied or moved (`rsync -aHS --delete`, unmounted), or restored from
+a backup. The next mount notices and adapts it, which takes a while with many
+files. Changes that were not yet written to BACKING are compared with it first.
+If they fit, they are written as usual. If a file they are about has changed
+since, or it cannot be known, nothing is written: the log and `held` in
+`.cachefs/status` say why, with an example, and `sync` answers with an error.
+`cat .cachefs/resume` then writes the changes anyway, over what is in BACKING.
+The same happens when BACKING is another directory than before (a restored
+backup, a new disk). With `--offline` nothing is compared, so the changes are held
+until the next mount without it, or `resume`; with `--nearline` they are compared
+when BACKING is awake.
+
 ## Many open files
 
 cachefs needs one open file of its own for every file that is open through
@@ -121,7 +135,7 @@ cat MOUNTPOINT/.cachefs/status   # status
 cat MOUNTPOINT/.cachefs/sync     # write everything to BACKING and wait
 cat MOUNTPOINT/.cachefs/flush    # write everything in the background
 cat MOUNTPOINT/.cachefs/pause    # stop writing to BACKING
-cat MOUNTPOINT/.cachefs/resume   # resume
+cat MOUNTPOINT/.cachefs/resume   # resume, or write held changes
 cat MOUNTPOINT/.cachefs/version  # version of the running cachefs
 cat MOUNTPOINT/.cachefs/prefetch # prefetch settings, key=value
 cat MOUNTPOINT/.cachefs/lru      # cached data, next to be evicted first: Start Size Name

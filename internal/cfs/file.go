@@ -344,7 +344,9 @@ func (st *fileState) fetch(b0, b1 int64, prefetch bool) syscall.Errno {
 	if err := st.materializeLocked(); err != nil {
 		return errnoOf(err)
 	}
-	if st.flags&fSnap == 0 && bstErr == nil {
+	// Not while changes are held: those of a file without a snapshot would
+	// seem to fit (hold.go).
+	if st.flags&fSnap == 0 && bstErr == nil && fs.hold.Load() == nil {
 		fs.setSnap(&st.metaHdr, &bst)
 	}
 	defer st.keepMtimeLocked()()

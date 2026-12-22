@@ -69,6 +69,13 @@ type Record struct {
 	// RIno is the cache inode of the object a rename replaced (0: none,
 	// unknown, or not a regular file or directory).
 	RIno uint64 `json:"ri,omitempty"`
+	// RSize and RMtime are the size and mtime (ns) in backing of the
+	// regular file that this unlink or rename removes there; no RMtime:
+	// not known. Mtime is the one it had in the cache: that of backing,
+	// if our own last change of the file has got there. Name is the
+	// target if it is a symlink. Only hold.go looks at them.
+	RSize  int64 `json:"rs,omitempty"`
+	RMtime int64 `json:"rm,omitempty"`
 	// Cancel and X are records compaction cancelled (they become noops)
 	// and rewrote together with this one: written in the same line, so
 	// a torn write keeps all of it or none. Only on disk.
@@ -416,6 +423,7 @@ func (j *Journal) compactRename(r *Record) bool {
 			k.P2 = c
 			k.P2d = r.P2d
 			k.NW = r.NW
+			k.sameVictim(r)
 		} else {
 			k.P = c
 			k.Pd = r.P2d
@@ -664,7 +672,9 @@ func (j *Journal) removals(drop, over []int, dir bool) ([]int, []*Record) {
 		if dir {
 			op = OpRmdir
 		}
-		conv = append(conv, &Record{Seq: k.Seq, Time: k.Time, Op: op, P: k.P2, Ino: k.RIno, Pd: k.P2d})
+		c := &Record{Seq: k.Seq, Time: k.Time, Op: op, P: k.P2, Ino: k.RIno, Pd: k.P2d}
+		c.sameVictim(k)
+		conv = append(conv, c)
 	}
 	if len(over) > 0 {
 		sort.Sort(sort.Reverse(sort.IntSlice(drop)))
@@ -748,6 +758,11 @@ func (j *Journal) cancel(r *Record, idx []int, conv []*Record) {
 	if r == nil {
 		j.merged++
 	}
+}
+
+// sameVictim says that r removes what x removes.
+func (r *Record) sameVictim(x *Record) {
+	r.RSize, r.RMtime, r.Mtime, r.Name = x.RSize, x.RMtime, x.Mtime, x.Name
 }
 
 // isChange reports whether op changes an object without changing any

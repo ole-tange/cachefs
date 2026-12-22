@@ -49,6 +49,7 @@ CACHE/
   blocksize          the block size the cache was created with
   cacheid            random id of this cache, created at the first mount
   identity           which place and which backing the cache belongs to (see *Moved cache*)
+  hold               why pending changes are not written after a move (see *Held changes*)
   lru.snap           LRU snapshot written at clean unmount (see *LRU snapshot*)
   clean              exists after a clean unmount, until the next mount changes anything;
                      holds the session in identity
@@ -854,7 +855,7 @@ hard links.
 1. build `rekey/meta`, `rekey/links` and `rekey/journal`; `syncfs`
 2. write `rekey/commit` (JSON), with the inode numbers and birth times of itself
    and of `data/`, and what is left to do in `data/`; fsync
-3. pause if there are pending operations
+3. hold the changes if there are pending operations (see *Held changes*)
 4. `meta` to `rekey/meta.old`, `rekey/meta` to `meta`; the same with `links`;
    `rekey/journal` to `journal`. The records keep their numbers, so
    `journal.pos` and `journal.done` stay right
@@ -921,11 +922,10 @@ with pending changes are kept. A changed file whose name nothing tells is saved
 as `unplaced/<generation>`. If the meta file of a file with a data record is
 lost, all data in the file that is not zero counts as changed.
 
-Backing may have changed since the copy was made, so nothing is written to it at
-first: the rekey creates `paused` if the journal has records, and it is up to
-the user to `resume`. The text in `paused` has the number of files whose changes
-may be incomplete (dirty blocks that are zero, lost data or meta files) and one
-of them. This is only the ordinary pause: `sync` and `flush` write everything.
+Backing may have changed since the copy was made, so nothing is written to it
+until the changes were compared with it (see *Held changes*). The rekey notes the
+number of files whose changes may be incomplete (dirty blocks that are zero, lost
+data or meta files) and one of them, and then the hold stays.
 
 Without root, the mode and owner of a directory are in its meta file only. For
 directories above files that are kept, they are taken from backing. If backing
@@ -945,6 +945,71 @@ If a birth time is unknown (sshfs and other FUSE file systems, or a snapshot of
 an older version), nothing is relaxed: the inode number does not tell, as such
 file systems number their root anew at each mount. The same goes for a backup
 restored into the same backing directory.
+
+### Held changes
+
+After a move, or when backing is another directory than before, the pending
+changes may be old: a backup of the cache can have changes that the cache itself
+wrote to backing long ago, and that others have built on since. Writing them
+again would overwrite newer files. So they are *held* (`hold.go`): the flusher
+starts no record, whoever asks for it (the delay, `sync`, `flush`, a near-line
+wake), until the changes were compared with backing. If all fit, the hold ends
+and they are written as usual, without the user doing anything. If one does not
+fit, or it cannot be known, the hold stays. The log and the line `held` in
+`status` tell the number of changes that do not fit, why, and one of the files;
+the log lists up to 100. `sync` and `flush` answer with the same text.
+
+`resume` releases the hold: everything is written, also over what is in backing
+now. It is apart from the user's own pause. If both are there, the first `resume`
+ends the pause and tells about the hold, and the second one releases it. The
+option `--resume` only ends a pause.
+
+`CACHE/hold` keeps the hold across mounts, and moves with the cache. It is
+written (with fsync) before the new `identity`, which no longer shows that
+something was moved. An older version of cachefs does not know the file, and
+writes the changes. A hold with a change that did not fit is not looked at again
+in later mounts: a file that was opened meanwhile has a new snapshot, so it would
+seem to fit. One where nothing was compared yet (see below) is, and if a file
+with a pending change is found changed in backing before that, the hold stays.
+
+**The comparison** runs in the background, with up to 32 calls at a time, one or
+a few for each file and name. The mount works meanwhile, and the log tells every
+10 seconds how far it is. The records are replayed on the tree of names that the
+rekey uses, which tells what each object is called in backing before all of them.
+
+| Pending | must be in backing |
+|---|---|
+| change of a file (data, mode, owner, times, xattrs), or a rename or link of it | a file as in its snapshot: size, mtime and ctime (not ctime if the snapshot is of another backing directory). Without a snapshot: empty, if it was made here |
+| change of a symlink | a symlink with the same target |
+| change of a directory, new names in it | a directory. Its times do not count: they change with every flush |
+| a new name (create, link, rename) | nothing; for a new directory also a directory, for a new file also an empty file |
+| removal, or replacement by a rename | nothing, or what was there: size and mtime in the record (`rs`, `rm`), the target of a symlink (`n`), a directory with nothing in it but what earlier records remove |
+
+A file with the size and mtime that the cache has is fine in all cases, as are a
+new symlink with the same target and a link that is there already: then the
+original of the copy has written the change, and it is just written again. If it
+has renamed or replaced something, the old name is gone or is another file, and
+the changes are held, although nothing would be lost. A linked file (one with an
+entry in `links/`) may have a new ctime, as each name that comes or goes gives
+it one.
+
+`rs` and `rm` are the snapshot of the file at the time of the removal. If the
+flusher had already set its mtime then, the snapshot is older; so the record also
+has the mtime in the cache (`mt`). Compaction moves these fields along when it
+turns a rename into a removal or merges two renames. Older versions ignore them.
+Removals in a journal of an older version do not have them: they are held, unless
+the file is gone or empty.
+
+An upload that stops halfway (unmount) leaves a file that is neither old nor new.
+It gets a new snapshot, so that the rest is written after a move.
+
+If backing cannot be asked (an I/O error), or is another directory than before and
+empty (not mounted?), the changes stay held, and it is tried again every minute
+and at a `sync`. While changes are held, reading a file that has no snapshot
+does not give it one. With `--offline` nothing is compared, so
+they stay held; the next mount without `--offline` does it, or `resume` writes
+them as they are. With `--nearline` it waits until backing is awake, or until a
+`sync` or `flush`.
 
 ## Eviction
 
@@ -986,11 +1051,11 @@ with `cat`:
 
 | File | Effect |
 |---|---|
-| `sync` | Blocks until everything is written to backing; also works while paused. Answers `ok` and the time |
-| `flush` | Starts writing everything journalled so far, in the background; returns at once |
+| `sync` | Blocks until everything is written to backing; also works while paused. Answers `ok` and the time, or an error if the changes are held (see *Held changes*) |
+| `flush` | Starts writing everything journalled so far, in the background; returns at once. An error if the changes are held |
 | `pause` | Pauses writing to backing (kept across unmount/mount) |
-| `resume` | Resumes |
-| `status` | Version, pause, why the cache was rekeyed at this mount (only if it was), flushing, pending operations and files, age, dirty/cached/fetched/uploaded bytes, prefetch counters, backing bandwidth and latency, active streams (one line each), evicted blocks, errors, operation in progress with duration and upload progress, done/running/compacted operations, skipped uploads, inode changes in backing, operations per second |
+| `resume` | Resumes. Without a pause it releases held changes |
+| `status` | Version, pause, why changes are held (only if they are), why the cache was rekeyed at this mount (only if it was), flushing, pending operations and files, age, dirty/cached/fetched/uploaded bytes, prefetch counters, backing bandwidth and latency, active streams (one line each), evicted blocks, errors, operation in progress with duration and upload progress, done/running/compacted operations, skipped uploads, inode changes in backing, operations per second |
 | `prefetch` | Prefetch settings, `key=value`; writable (see *Streaming and prefetch*) |
 | `version` | Version of the running cachefs |
 | `stacks` | Goroutine dump (for bug reports) |
@@ -1069,7 +1134,12 @@ has pending changes of every kind in several ways (rsync and `cp` with and
 without hard links and holes, in Go, over an older copy, back over the same
 directory, while mounted, between two new ext4 file systems that reuse the inode
 numbers), and compare the mount and backing with how the mount was. They stop
-the rekey before each step, and mount there or in another copy. A copy of
+the rekey before each step, and mount there or in another copy. The hold tests
+move a cache with changes of every kind, also after stopping the flusher
+anywhere, and check that all is written without help; let the original of a copy
+write its changes and then change the same files again, and check that nothing of
+backing is touched by the copy, not even a time, until `resume`; and compare
+random compacted and partly flushed journals with the model of backing. A copy of
 100,000 files is timed by hand (`CFS_TEST_REKEY_FILES`). The compaction tests replay
 journals (random ones made from a model of the cache, and a real `.vidlist`
 updater's) in a model of backing, with and without compaction, with a flusher
@@ -1128,8 +1198,13 @@ read earlier, writes ahead of a stream, the rate cap and the control file.
   same as in the last copy, also if its contents changed and the mtime was set
   back. That is seen by the birth time of the data file, but not if that copy
   was copied once more (a backup that is restored). Use `rsync -aHS --delete` (`-X` for xattrs in cached
-  files) on an unmounted cache. Two copies of one cache with pending changes
-  both write them to backing, and neither can know of the other.
+  files) on an unmounted cache. Two copies of one cache that are used at the same
+  time cannot know of each other: only the pending changes that a copy had when
+  it was made are compared with backing, at its first mount.
+* **Held changes** are not told apart further: `resume` writes all of them. A file
+  that was removed or renamed in backing gets its pending data written nowhere
+  (logged; the data stays in the cache). What was made in the copy and removed
+  again in backing comes back, as nothing shows that it was there.
 * **Metadata is not evicted** – only file data. Placeholders for very large
   trees stay.
 * **Without hole punching** eviction cannot free space (logged). A fallback

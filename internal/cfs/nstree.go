@@ -9,7 +9,8 @@ import "strings"
 // nsTree replays the pending records of the journal on the names they
 // mention, without looking at any file system. It tells which object a
 // record is about: where that object is in backing before the records,
-// and where it is in the cache after them. Rekeying (rekey.go) uses it.
+// and where it is in the cache after them. Rekeying (rekey.go) and the
+// check of the pending records (hold.go) use it.
 type nsTree struct {
 	root *nsNode
 }
@@ -18,6 +19,8 @@ type nsTree struct {
 type nsNode struct {
 	// old: it is in backing at path back. Otherwise a pending record
 	// makes it (made), or the journal does not say where it comes from.
+	// If it is made, back is where it is in backing if that record was
+	// applied already, "" if that is not known.
 	old, made bool
 	back      string
 	// kids are the names in the directory seen so far; nil: the name
@@ -46,6 +49,16 @@ func (d *nsNode) child(name string) *nsNode {
 	}
 	d.put(name, c)
 	return c
+}
+
+// free returns the backing path that must be free when a record gives the
+// new name name to something in directory d: "" if a record before it
+// freed the name, or if the path is not known.
+func (d *nsNode) free(name string) string {
+	if c, seen := d.kids[name]; seen && c == nil || !d.old && d.back == "" {
+		return ""
+	}
+	return joinPath(d.back, name)
 }
 
 // put sets what is at name in directory d (nil: nothing).
@@ -108,46 +121,73 @@ type nsStep struct {
 	// over is what a rename replaces at P2 (for an exchange: what it
 	// swaps with), nil if P2 was a new name.
 	over *nsNode
+	// taken is the backing path that a new name takes (see free), or that
+	// of a removed name that no record made.
+	taken string
+	// lost: a record is missing before this one. It is about an object
+	// that no record left there, or gives something a name in use.
+	lost bool
 }
 
 // step replays record r.
-func (t *nsTree) step(r *Record) nsStep {
+func (t *nsTree) step(r *Record) (s nsStep) {
 	if r.P == "" {
 		return nsStep{dir: t.root, obj: t.root}
 	}
 	dir, name := t.split(r.P)
-	s := nsStep{dir: dir}
+	s.dir = dir
+	take := func(d *nsNode, name string) {
+		s.taken = d.free(name)
+		s.lost = s.lost || d.kids[name] != nil
+	}
+	// remove returns what is at name in d. The records that made it may
+	// have been cancelled without those that remove it. Then nothing is
+	// there.
+	remove := func(d *nsNode, name string) *nsNode {
+		free := d.free(name)
+		n := d.child(name)
+		if !n.old && !n.made {
+			s.taken = free
+		}
+		return n
+	}
+	change := func(n *nsNode) *nsNode {
+		s.lost = s.lost || !n.old && !n.made
+		return n
+	}
 	switch r.Op {
 	case OpMkdir, OpMknod, OpSymlink:
-		s.obj = &nsNode{made: true}
+		take(dir, name)
+		s.obj = &nsNode{made: true, back: s.taken}
 		dir.put(name, s.obj)
 	case OpLink:
-		s.obj = t.at(r.P2)
+		s.obj = change(t.at(r.P2))
+		take(dir, name)
 		dir.put(name, s.obj)
 	case OpUnlink, OpRmdir:
-		s.obj = dir.child(name)
+		s.obj = remove(dir, name)
 		dir.put(name, nil)
 	case OpRename:
-		s.obj = dir.child(name)
+		s.obj = change(dir.child(name))
 		dir2, name2 := t.split(r.P2)
 		s.dir2 = dir2
 		if r.Flags&renameExchange != 0 {
-			s.over = dir2.child(name2)
+			s.over = change(dir2.child(name2))
 			dir.put(name, s.over)
 			dir2.put(name2, s.obj)
 			break
 		}
-		if !r.NW {
-			if s.over = dir2.child(name2); s.over == s.obj {
-				// Two names of one file: rename(2) does nothing.
-				s.over = nil
-				break
-			}
+		if r.NW {
+			take(dir2, name2)
+		} else if s.over = remove(dir2, name2); s.over == s.obj {
+			// Two names of one file: rename(2) does nothing.
+			s.over = nil
+			break
 		}
 		dir.put(name, nil)
 		dir2.put(name2, s.obj)
 	default:
-		s.obj = dir.child(name)
+		s.obj = change(dir.child(name))
 	}
 	return s
 }

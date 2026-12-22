@@ -130,16 +130,8 @@ func (fs *FS) rekeyForward(c *rekeyCommit, here bool) error {
 		return err
 	}
 	if c.Pending > 0 {
-		// Backing may have changed since the copy was made, so nothing
-		// is written there until the user says so. This is only the
-		// ordinary pause: sync and flush still write everything. The
-		// check of the pending records against backing, which is to
-		// come, closes that.
-		msg := fmt.Sprintf("paused: the cache was moved with %d pending operations\n", c.Pending)
-		if c.Doubt > 0 {
-			msg += fmt.Sprintf("changes of %d files may be incomplete, one is %q\n", c.Doubt, c.Example)
-		}
-		if err := writeFileAtomic(fs.pausePath(), []byte(msg)); err != nil {
+		// Backing may have changed since the copy was made.
+		if err := fs.holdPending(false, c.Doubt, c.Example); err != nil {
 			return err
 		}
 	}

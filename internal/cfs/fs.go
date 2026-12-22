@@ -194,6 +194,11 @@ type FS struct {
 	forceFlush atomic.Int32  // a blocking sync is running
 	flushUntil atomic.Uint64 // background flush: records up to this seq go now
 	paused     atomic.Bool
+	// hold, if not nil, keeps the flusher from writing anything (hold.go).
+	// holdMu guards changes of it. checkedAt is the flusher's.
+	hold      atomic.Pointer[hold]
+	holdMu    sync.Mutex
+	checkedAt time.Time
 	// Near-line mode: backing counts as awake until this time (unix
 	// ns); times it was woken.
 	awakeUntil    atomic.Int64
@@ -332,6 +337,11 @@ func New(cfg Config) (*FS, error) {
 		}
 		rekeyed = true
 	}
+	if place.otherBacking {
+		if err := fs.holdPending(true, 0, ""); err != nil {
+			return nil, fmt.Errorf("hold: %w", err)
+		}
+	}
 	fs.cacheID = fs.readCacheID()
 	snap, err := fs.takeLRUSnap(place.clean && !rekeyed)
 	if err != nil {
@@ -392,6 +402,9 @@ func New(cfg Config) (*FS, error) {
 	fs.mountID = newGen()
 	if err := fs.migrateMetaDirs(); err != nil {
 		return nil, fmt.Errorf("migrate meta: %w", err)
+	}
+	if err := fs.loadHold(); err != nil {
+		return nil, fmt.Errorf("hold: %w", err)
 	}
 	if snap != nil {
 		fs.useLRUSnap(snap)
@@ -754,7 +767,7 @@ func (fs *FS) SetPaused(p bool) error {
 }
 
 // FlushInBackground makes the flusher write everything recorded so far
-// now, ignoring the delay and a pause.
+// now, ignoring the delay and a pause, but not a hold.
 func (fs *FS) FlushInBackground() {
 	fs.flushUntil.Store(fs.j.LastSeq())
 	fs.wakeFlusher()

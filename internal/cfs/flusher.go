@@ -38,6 +38,9 @@ func (fs *FS) flushLoop() {
 	var backoffMu sync.Mutex
 	backoff := time.Second
 	eligible := func(r *Record) bool {
+		if fs.hold.Load() != nil {
+			return false
+		}
 		if fs.forceFlush.Load() > 0 || r.Seq <= fs.flushUntil.Load() {
 			return true
 		}
@@ -59,6 +62,7 @@ func (fs *FS) flushLoop() {
 				return
 			default:
 			}
+			fs.checkHeld()
 			r = fs.j.Next(jobs*64, eligible)
 			if r != nil {
 				break
@@ -670,10 +674,25 @@ func (fs *FS) upload(r *Record) error {
 		st.mu.Unlock()
 		fs.checkBackingIno(&h, &ost, r.P)
 	}
+	// Given up halfway (unmount, or an error), the backing file is as we
+	// left it. The snapshot must say so: a moved cache holds changes of
+	// files that someone else has changed (hold.go).
+	halfway := false
+	defer func() {
+		var b unix.Stat_t
+		if halfway && unix.Fstat(bfd, &b) == nil {
+			st.mu.Lock()
+			fs.adopt(st.ino, &st.metaHdr)
+			fs.setSnap(&st.metaHdr, &b)
+			st.metaDirty = true
+			st.mu.Unlock()
+		}
+	}()
 	// Bytes beyond bsize were cut off locally at some point, so the
 	// backing file must lose them before it grows again. The backing
 	// size is not asked for: network file systems may report it stale.
 	if bsize < size {
+		halfway = true
 		if err := unix.Ftruncate(bfd, bsize); err != nil {
 			return err
 		}
@@ -707,6 +726,7 @@ func (fs *FS) upload(r *Record) error {
 			if e > m {
 				e = m
 			}
+			halfway = true
 			k, err := unix.Pwrite(bfd, buf[w:e], off+int64(w))
 			if err != nil {
 				return err
@@ -719,6 +739,7 @@ func (fs *FS) upload(r *Record) error {
 			}
 		}
 	}
+	halfway = true
 	if err := unix.Ftruncate(bfd, size); err != nil {
 		return err
 	}
@@ -733,6 +754,7 @@ func (fs *FS) upload(r *Record) error {
 	futimens(bfd, ts)
 	var bst unix.Stat_t
 	bstErr := unix.Fstat(bfd, &bst)
+	halfway = false
 
 	st.mu.Lock()
 	for _, d := range dirty {
@@ -766,7 +788,7 @@ func (fs *FS) upload(r *Record) error {
 }
 
 // SyncAll writes everything to the backing directory and waits until
-// it is done (the "magic button").
+// it is done (the "magic button"). A hold is an error.
 func (fs *FS) SyncAll(timeout time.Duration) error {
 	fs.forceFlush.Add(1)
 	defer fs.forceFlush.Add(-1)
@@ -774,9 +796,13 @@ func (fs *FS) SyncAll(timeout time.Duration) error {
 		fs.extendAwake()
 	}
 	fs.checkpoint(false)
+	fs.retryCheck()
 	fs.wakeFlusher()
 	deadline := time.Now().Add(timeout)
 	for fs.j.PendingCount() > 0 {
+		if h := fs.hold.Load(); h.decided() {
+			return fmt.Errorf("%v; %s", h, howToRelease)
+		}
 		if time.Now().After(deadline) {
 			return fmt.Errorf("timeout, %d operations pending", fs.j.PendingCount())
 		}

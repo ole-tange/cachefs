@@ -324,6 +324,9 @@ func copyCache(t *testing.T, from, to string) {
 			}
 			return os.Symlink(l, q)
 		}
+		if fi.Mode()&os.ModeNamedPipe != 0 {
+			return unix.Mkfifo(q, uint32(fi.Mode().Perm()))
+		}
 		b, err := os.ReadFile(p)
 		if err != nil {
 			return err

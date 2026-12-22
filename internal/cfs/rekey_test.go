@@ -187,17 +187,19 @@ func (e *env) manyChanges() string {
 	return describe(t, e.mnt)
 }
 
-// flushMoved lets the pending changes go to backing, which must not have
-// happened yet.
+// flushMoved lets the pending changes go to backing, where nothing else
+// has changed: nothing holds them.
 func (e *env) flushMoved(want string) {
 	t := e.t
 	t.Helper()
 	same(t, "mount after the move", describe(t, e.mnt), want)
-	if _, err := os.Stat(e.b("gone")); err != nil || !e.fs.paused.Load() {
-		t.Fatal("pending changes are not held although the cache was moved")
+	if _, err := os.Stat(e.b("gone")); err != nil {
+		t.Fatal(err)
 	}
-	e.ctl("resume")
 	e.sync()
+	if e.exists("hold") {
+		t.Fatal("the hold is left")
+	}
 	if s := e.fs.Status(); e.fs.skippedUploads.Load() != 0 || !strings.Contains(s, "flush_error          \"\"") {
 		t.Fatal(s)
 	}
@@ -243,8 +245,8 @@ func TestRekeyKeepsCache(t *testing.T) {
 			if n := e.fs.cachedBlocks.Load(); n != cached || e.fs.dirtyBlocks.Load() != 0 {
 				t.Fatalf("%d blocks cached, %d dirty, want %d", n, e.fs.dirtyBlocks.Load(), cached)
 			}
-			if e.fs.paused.Load() {
-				t.Fatal("paused without pending changes")
+			if e.fs.hold.Load() != nil || e.exists("hold") {
+				t.Fatal("held without pending changes")
 			}
 			if s := e.ctl("status"); !strings.Contains(s, "\nmoved ") {
 				t.Fatal(s)
@@ -327,14 +329,15 @@ func TestRekeyPending(t *testing.T) {
 	})
 }
 
-// extMount makes a small ext4 file system and mounts it at dir.
-func extMount(t *testing.T, dir string) {
+// extMount makes a small ext4 file system, with these options for mkfs,
+// and mounts it at dir.
+func extMount(t *testing.T, dir string, opts ...string) {
 	t.Helper()
 	img := dir + ".img"
 	must(t, os.WriteFile(img, nil, 0600))
 	must(t, os.Truncate(img, 64<<20))
 	must(t, os.MkdirAll(dir, 0755))
-	for _, c := range [][]string{{"mkfs.ext4", "-q", "-F", img}, {"mount", "-o", "loop", img, dir}} {
+	for _, c := range [][]string{append(append([]string{"mkfs.ext4", "-q", "-F"}, opts...), img), {"mount", "-o", "loop", img, dir}} {
 		if out, err := exec.Command(c[0], c[1:]...).CombinedOutput(); err != nil {
 			t.Skipf("%v: %v %s", c, err, out)
 		}
@@ -492,7 +495,6 @@ func TestRekeyAfterOlderVersion(t *testing.T) {
 			if n := e.fetched() - was; n != 0 && !identity {
 				t.Errorf("%d bytes fetched of plain/f", n)
 			}
-			e.ctl("resume")
 			e.sync()
 			if e.fs.skippedUploads.Load() != 0 {
 				t.Fatal(e.fs.Status())
@@ -743,7 +745,6 @@ func TestRekeyLiveCopy(t *testing.T) {
 				t.Fatalf("%d blocks cached, %d dirty, want 3", n, e.fs.dirtyBlocks.Load())
 			}
 			same(t, "mount", describe(t, e.mnt), want)
-			e.ctl("resume")
 			e.sync()
 			same(t, "backing", describe(t, e.back), want)
 			same(t, "mount after the flush", describe(t, e.mnt), want)
@@ -820,7 +821,6 @@ func TestRekeyBackingChanged(t *testing.T) {
 	if l, _ := os.Readlink(e.m("a/link")); l != "y" {
 		t.Fatalf("a/link -> %s", l)
 	}
-	e.ctl("resume")
 	e.sync()
 	same(t, "backing", describe(t, e.back), describe(t, e.mnt))
 }
@@ -889,6 +889,7 @@ func TestRekeyLostMeta(t *testing.T) {
 	}
 	e.mount()
 	same(t, "mount", describe(t, e.mnt), want)
+	e.isHeld("not known", `one: "f"`)
 	e.ctl("resume")
 	e.sync()
 	same(t, "backing", describe(t, e.back), want)
@@ -966,7 +967,6 @@ func TestRekeyNotRoot(t *testing.T) {
 	e.mount()
 	e.mountedAs(true, "scan")
 	same(t, "after the move", stat(), want)
-	e.ctl("resume")
 	e.sync()
 	same(t, "after the flush", stat(), want)
 }

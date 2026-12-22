@@ -14,11 +14,13 @@ import (
 // Reads from the backing directory go through backingPread and opens
 // of backing files for reading through backingOpen, so tests can make
 // the backing directory slow (see throttle in the tests), and advice
-// on a backing fd through backingFadvise.
+// on a backing fd through backingFadvise. backingLstat is only used by
+// the check of held changes (hold.go).
 var (
 	backingPread   = unix.Pread
 	backingOpen    = unix.Open
 	backingFadvise = unix.Fadvise
+	backingLstat   = unix.Lstat
 )
 
 // backingStats measures the backing directory as a whole (one per
