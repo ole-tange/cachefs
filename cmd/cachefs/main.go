@@ -173,9 +173,6 @@ func main() {
 	if n := nofile; n < 1<<18 {
 		log.Printf("open files limit %d: at most about %d files can be open at once (raise the hard limit, e.g. LimitNOFILE= or ulimit -Hn)", n, n/2)
 	}
-	// The mount answers requests from here on.
-	log.Printf("CacheFS version %s: ready", cfs.VersionString())
-
 	// SIGUSR1 writes a goroutine dump to the log, for bug reports.
 	usr1 := make(chan os.Signal, 1)
 	signal.Notify(usr1, syscall.SIGUSR1)
@@ -204,6 +201,8 @@ func main() {
 		log.Printf("forced exit; pending operations are kept for the next mount")
 		os.Exit(1)
 	}()
+	// The mount answers requests, and signals are handled, from here on.
+	log.Printf("CacheFS version %s: ready", cfs.VersionString())
 	server.Wait()
 	log.Printf("unmounted; stopping")
 	c.Stop()
