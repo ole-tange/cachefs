@@ -234,6 +234,23 @@ func TestHardLinkOwnChangesStayOneFile(t *testing.T) {
 	})
 }
 
+// The state of a file that was removed is no use, but looking at it must
+// not lock it twice.
+func TestHeaderOfRemovedFile(t *testing.T) {
+	bt := btime{sec: 1}
+	fs := &FS{states: map[uint64]*fileState{5: {metaHdr: metaHdr{bt: bt}, removed: true}}}
+	done := make(chan bool)
+	go func() {
+		fs.headerNow(5, bt)
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("headerNow hangs")
+	}
+}
+
 // A data record whose cached data cannot be found, although the file is
 // still in the cache, is kept and shown, until the file is deleted. Here
 // the cache was copied to other inode numbers.

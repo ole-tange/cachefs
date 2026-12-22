@@ -60,9 +60,10 @@ func (fs *FS) headerNow(ino uint64, bt btime) (metaHdr, bool) {
 	fs.statesMu.Unlock()
 	if st != nil {
 		st.mu.Lock()
-		defer st.mu.Unlock()
-		if st.bt == bt && !st.removed {
-			return st.metaHdr, true
+		h, ok := st.metaHdr, st.bt == bt && !st.removed
+		st.mu.Unlock()
+		if ok {
+			return h, true
 		}
 	}
 	return fs.metaFor(ino, bt)
