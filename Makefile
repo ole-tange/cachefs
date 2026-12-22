@@ -13,7 +13,7 @@ GO ?= go
 VERSION ?= $(shell cat VERSION 2>/dev/null || echo 0)
 LDFLAGS = -X ole.tange.dk/software/cachefs/internal/cfs.Version=$(VERSION)
 
-.PHONY: bump all build test test-race test-long test-stress vet fmt reuse reuse-lint install uninstall clean packages deb rpm archlinux apk FORCE
+.PHONY: bump all build test test-race test-long test-stress vet fmt reuse reuse-lint install uninstall clean packages deb rpm archlinux apk man install-man FORCE
 
 all: build
 
@@ -65,8 +65,26 @@ install: build
 	install -D -m 0755 scripts/cachefs-ino $(DESTDIR)$(BINDIR)/cachefs-ino
 	install -D -m 0755 scripts/list-open-files $(DESTDIR)$(BINDIR)/list-open-files
 
+# The man pages. pod2man comes with perl (Fedora: perl-podlators).
+MANDIR ?= $(PREFIX)/share/man
+POD2MAN ?= pod2man
+MANPAGES = cachefs.1 cachefs-ino.1 list-open-files.1
+
+man: $(MANPAGES)
+
+cachefs.1 cachefs-ino.1: %.1: man/%.pod VERSION
+	$(POD2MAN) --center=cachefs --release=$(VERSION) $< $@
+
+list-open-files.1: scripts/list-open-files VERSION
+	$(POD2MAN) --center=cachefs --release=$(VERSION) $< $@
+
+install-man: man
+	install -d $(DESTDIR)$(MANDIR)/man1
+	install -m 0644 $(MANPAGES) $(DESTDIR)$(MANDIR)/man1/
+
 uninstall:
 	rm -f $(DESTDIR)$(BINDIR)/cachefs $(DESTDIR)$(BINDIR)/cachefs-ino $(DESTDIR)$(BINDIR)/list-open-files
+	rm -f $(MANPAGES:%=$(DESTDIR)$(MANDIR)/man1/%)
 
 # Packages for Linux distributions, in dist/. "make packages" builds all
 # of them, "make deb" only the .deb, etc. The program in them is linked
@@ -92,7 +110,7 @@ dist/bin/%/cachefs: FORCE
 	CGO_ENABLED=0 GOOS=linux GOARCH=$* $(GO) build -trimpath -ldflags "-s -w $(LDFLAGS)" -o $@ ./cmd/cachefs
 
 clean:
-	rm -f cachefs
+	rm -f cachefs $(MANPAGES)
 	rm -rf dist
 
 # Set VERSION to today's YYYYMMDD, or one more than the current number

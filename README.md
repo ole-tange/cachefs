@@ -19,6 +19,7 @@ See [DESIGN.md](DESIGN.md) for how it works.
 make            # builds ./cachefs
 make test       # runs the test suite (needs FUSE)
 sudo make install
+sudo make install-man   # man pages (needs pod2man from perl)
 ```
 
 Requires Linux with FUSE (`/dev/fuse`, and `fusermount3` when not run as root).
