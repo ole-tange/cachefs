@@ -470,8 +470,10 @@ Writes always go to the cache file. Blocks that are only partly overwritten are
 fetched first. Affected blocks are marked `11`, and their version counter is
 incremented. If the file does not already have a pending `data` record, one is
 written to the journal with the file's current path, inode and generation. The
-path is found via `/proc/self/fd` for the cache file (otherwise via the FUSE
-tree). Writes to an `O_APPEND` handle go to the cache's size, not the kernel's
+path is found via `/proc/self/fd` for the cache file. If the name it was opened
+by is gone, but it has other names (hard links in backing), one is taken from the
+FUSE tree, or searched for in `data/`. A name in a directory that was never listed
+is not known: then nothing is uploaded, and the log says so. Writes to an `O_APPEND` handle go to the cache's size, not the kernel's
 offset, as the kernel's idea of the size may be stale if the file was changed
 in backing before `open`.
 

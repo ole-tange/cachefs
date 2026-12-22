@@ -478,3 +478,33 @@ func TestNamesNow(t *testing.T) {
 		}
 	}
 }
+
+// A name of an open file is removed or replaced. What is written to the
+// file then must reach backing under its other name, also if that was
+// never looked up.
+func TestHardLinkNameGoneWhileOpen(t *testing.T) {
+	for _, how := range []string{"removed", "replaced"} {
+		t.Run(how, func(t *testing.T) {
+			e := newEnv(t, Config{})
+			must(t, os.WriteFile(e.b("a"), []byte("0123456789"), 0644))
+			must(t, os.Link(e.b("a"), e.b("b")))
+			e.mount()
+			f, err := os.OpenFile(e.m("a"), os.O_RDWR, 0)
+			must(t, err)
+			if how == "removed" {
+				must(t, os.Remove(e.m("a")))
+			} else {
+				must(t, os.WriteFile(e.m("new"), []byte("other"), 0644))
+				must(t, os.Rename(e.m("new"), e.m("a")))
+			}
+			_, err = f.WriteAt([]byte("XX"), 2)
+			must(t, err)
+			must(t, f.Close())
+			e.fs.FlushInBackground()
+			waitFor(t, func() bool { return e.fs.j.PendingCount() == 0 })
+			if b, err := os.ReadFile(e.b("b")); err != nil || string(b) != "01XX456789" {
+				t.Errorf("b in backing: %q %v", b, err)
+			}
+		})
+	}
+}
