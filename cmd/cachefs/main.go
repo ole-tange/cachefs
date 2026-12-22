@@ -111,6 +111,10 @@ func main() {
 		ci = -1 // Config: 0 is the default, negative is 0
 	}
 
+	// Before cfs.New, which may take long (meta files, migration).
+	log.Printf("CacheFS version %s: mounting %s with cache %s on %s", cfs.VersionString(),
+		cfs.LogName(args[0]), cfs.LogName(args[1]), cfs.LogName(args[2]))
+
 	mnt := absMount(args[2])
 	c, err := cfs.New(cfs.Config{
 		Backing:        args[0],
@@ -166,12 +170,11 @@ func main() {
 		log.Fatalf("mount: %v", err)
 	}
 	c.Start()
-	log.Printf("cachefs %s: backing: %s", cfs.VersionString(), args[0])
-	log.Printf("cachefs %s: cache: %s", cfs.VersionString(), args[1])
-	log.Printf("cachefs %s: mounted: %s", cfs.VersionString(), args[2])
 	if n := nofile; n < 1<<18 {
 		log.Printf("open files limit %d: at most about %d files can be open at once (raise the hard limit, e.g. LimitNOFILE= or ulimit -Hn)", n, n/2)
 	}
+	// The mount answers requests from here on.
+	log.Printf("CacheFS version %s: ready", cfs.VersionString())
 
 	// SIGUSR1 writes a goroutine dump to the log, for bug reports.
 	usr1 := make(chan os.Signal, 1)
