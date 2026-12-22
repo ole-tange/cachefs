@@ -605,14 +605,14 @@ func (fs *FS) recoverFile(recs []*Record, paths []string, clean bool) (damage, o
 	case found != "":
 		name = found
 	case other != "":
-		return "", fmt.Sprintf("%q is not the file that was changed", other), nil
+		return "", fmt.Sprintf("%q is not the file that was changed", other), fs.setAside(ino)
 	case !linked:
 		return "", "", nil // the upload tells (uploadLost)
 	default:
 		// The name is lost. Or it was just removed, and that is not in
 		// the journal: then nobody was told that it is removed.
 		if os.Link(fs.linkPath(ino), fs.cpath(name)) != nil {
-			return "", fmt.Sprintf("the changed file %q has lost its name", name), nil
+			return "", fmt.Sprintf("the changed file %q has lost its name", name), fs.setAside(ino)
 		}
 		fs.log.Printf("a changed file had no name, put back: %s", logName(name))
 		odd = fmt.Sprintf("the changed file %q had lost its name", name)
@@ -631,39 +631,12 @@ func (fs *FS) recoverFile(recs []*Record, paths []string, clean bool) (damage, o
 
 	gen := recs[len(recs)-1].Gen
 	h, words, err := fs.readMetaFile(ino)
-	all := false // all data in the file may be changed
-	sums := true // the checksums can be right
-	switch {
-	case err != nil && !errors.Is(err, os.ErrNotExist):
-		damage = fmt.Sprintf("the meta file of the changed file %q: %v", name, err)
-	case err != nil:
-		damage = fmt.Sprintf("the meta file of the changed file %q is lost", name)
-	case h.bt != bt:
-		damage = fmt.Sprintf("the meta file of the changed file %q is that of another file", name)
-	case h.flags&fData == 0:
-		odd = fmt.Sprintf("the meta file of the changed file %q says that nothing is cached", name)
-		all = true
-		h.flags |= fData
-		h.gen, h.backingSize, words = gen, st.Size, nil
-		if h.flags&fSnap != 0 {
-			h.backingSize = h.snapSize
-		}
-	case h.gen != gen:
-		damage = fmt.Sprintf("the meta file of the changed file %q is of other data", name)
-		all = true
-		h.gen, sums = gen, false
-	case slices.ContainsFunc(words, impossible):
-		damage = fmt.Sprintf("the meta file of the changed file %q has blocks in a state that does not exist", name)
-		all = true
-	case h.torn, h.version != 2 && int64(h.nwords) != fs.numBlocks(st.Size):
-		if clean { // else a crash can do that
-			damage = fmt.Sprintf("the meta file of the changed file %q does not fit its checksum or the file", name)
-		}
-		all = true
-	}
-	if h == nil || h.bt != bt {
-		// Its size in backing is not known either: not to be cut there.
-		h, words, all = &metaHdr{flags: fData, bt: bt, gen: gen, backingSize: st.Size}, nil, true
+	j := fs.judgeMeta(name, h, words, err, bt, gen, st.Size, clean)
+	h, words = j.h, j.words
+	all, sums := j.all, j.sums
+	damage = j.damage
+	if j.odd != "" {
+		odd = j.odd
 	}
 	if !clean {
 		// Written after the last change of the data, it knows all. Other
@@ -698,7 +671,7 @@ func (fs *FS) recoverFile(recs []*Record, paths []string, clean bool) (damage, o
 		h.dataCtime = unix.TimespecToNsec(st.Ctim)
 		return damage, odd, fs.writeMeta(ino, h, words, nil, true)
 	}
-	words, n := fs.changedBlocks(fd, st.Size, h, words, sums)
+	words, n := fs.changedBlocks(fd, st.Size, h, words, sums, seesHoles(fs.tmpDir))
 	h.flags &^= fBlocks
 	// If it was just cut, what is beyond must not be fetched again.
 	h.backingSize = min(h.backingSize, st.Size)
@@ -719,6 +692,75 @@ func (fs *FS) recoverFile(recs []*Record, paths []string, clean bool) (damage, o
 	return damage, odd, nil
 }
 
+// setAside gives a changed file a name in CACHE/unplaced if it has none but
+// that in meta/. scanMeta would take it for a deleted file.
+func (fs *FS) setAside(ino uint64) error {
+	var st unix.Stat_t
+	if unix.Lstat(fs.linkPath(ino), &st) != nil || st.Ino != ino || st.Nlink > 1 {
+		return nil
+	}
+	dir := filepath.Join(fs.cfg.CacheDir, "unplaced")
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return err
+	}
+	p := filepath.Join(dir, fmt.Sprintf("inode-%d", ino))
+	for pathExists(p) { // of another file, long ago
+		p += "x"
+	}
+	fs.log.Printf("a changed file has no name: saved: %s", logName(p))
+	return os.Link(fs.linkPath(ino), p)
+}
+
+// judged is what can be used of the meta file of a changed file.
+type judged struct {
+	h     *metaHdr
+	words []uint32
+	all   bool // all data in the file may be changed
+	sums  bool // the checksums can be right
+	// damage is what is wrong, odd what is wrong unless a crash did it.
+	damage, odd string
+}
+
+// judgeMeta looks at h, words and err, which readMetaFile returned for the
+// changed file name. The file has the birth time bt and the given size, and
+// the journal says that gen is its generation.
+func (fs *FS) judgeMeta(name string, h *metaHdr, words []uint32, err error, bt btime, gen uint64, size int64, clean bool) judged {
+	j := judged{h: h, words: words, sums: true}
+	switch {
+	case err != nil && !errors.Is(err, os.ErrNotExist):
+		j.damage = fmt.Sprintf("the meta file of the changed file %q: %v", name, err)
+	case err != nil:
+		j.damage = fmt.Sprintf("the meta file of the changed file %q is lost", name)
+	case h.bt != bt:
+		j.damage = fmt.Sprintf("the meta file of the changed file %q is that of another file", name)
+	case h.flags&fData == 0:
+		j.odd = fmt.Sprintf("the meta file of the changed file %q says that nothing is cached", name)
+		j.all = true
+		h.flags |= fData
+		h.gen, h.backingSize, j.words = gen, size, nil
+		if h.flags&fSnap != 0 {
+			h.backingSize = h.snapSize
+		}
+	case h.gen != gen:
+		j.damage = fmt.Sprintf("the meta file of the changed file %q is of other data", name)
+		j.all = true
+		h.gen, j.sums = gen, false
+	case slices.ContainsFunc(words, impossible):
+		j.damage = fmt.Sprintf("the meta file of the changed file %q has blocks in a state that does not exist", name)
+		j.all = true
+	case h.torn, h.version != 2 && int64(h.nwords) != fs.numBlocks(size):
+		if clean { // else a crash can do that
+			j.damage = fmt.Sprintf("the meta file of the changed file %q does not fit its checksum or the file", name)
+		}
+		j.all = true
+	}
+	if h == nil || h.bt != bt {
+		// Its size in backing is not known either: not to be cut there.
+		j.h, j.words, j.all = &metaHdr{flags: fData, bt: bt, gen: gen, backingSize: size}, nil, true
+	}
+	return j
+}
+
 // olderMeta reports whether a meta file with header h and stat ms can be
 // older than the data file with stat st.
 func olderMeta(h *metaHdr, ms, st *unix.Stat_t) bool {
@@ -731,9 +773,8 @@ func olderMeta(h *metaHdr, ms, st *unix.Stat_t) bool {
 
 // changedBlocks returns words, those of the file fd, with all blocks that
 // hold data marked as changed, and how many were not before. sums: the
-// checksums are kept.
-func (fs *FS) changedBlocks(fd int, size int64, h *metaHdr, words []uint32, sums bool) ([]uint32, int) {
-	holes := fs.seesHoles()
+// checksums are kept. holes: see seesHoles.
+func (fs *FS) changedBlocks(fd int, size int64, h *metaHdr, words []uint32, sums, holes bool) ([]uint32, int) {
 	d := dataMap{fd: fd, bs: int(fs.bs)}
 	odd := h.torn || slices.ContainsFunc(words, impossible)
 	out := make([]uint32, fs.numBlocks(size))
@@ -795,9 +836,9 @@ func (fs *FS) usableWords(fd int, size int64, words []uint32) ([]uint32, int) {
 }
 
 // seesHoles reports whether the file system of the cache tells where the
-// holes of a file are.
-func (fs *FS) seesHoles() bool {
-	f, err := os.CreateTemp(fs.tmpDir, "holes")
+// holes of a file are. It makes a file in dir to find out.
+func seesHoles(dir string) bool {
+	f, err := os.CreateTemp(dir, "holes")
 	if err != nil {
 		return false
 	}

@@ -316,7 +316,7 @@ func (st *fileState) loadWords(words []uint32, size int64) {
 		// Damaged after the mount looked at it, or not looked at.
 		fs.accountWords(words, -1)
 		if fs.j != nil && fs.j.HasData(st.ino) {
-			words, _ = fs.changedBlocks(st.fd, size, &st.metaHdr, words, true)
+			words, _ = fs.changedBlocks(st.fd, size, &st.metaHdr, words, true, seesHoles(fs.tmpDir))
 			fs.log.Printf("damaged: the meta file of inode %d, which has pending changes", st.ino)
 			fs.holdNow(fmt.Sprintf("the meta file of a changed file (inode %d) does not fit its checksum", st.ino))
 		} else {

@@ -432,3 +432,36 @@ func TestPunchingMarkIsRemoved(t *testing.T) {
 	copy(old[5*4096:], "a change")
 	e.backingIs("f", old)
 }
+
+// A changed file whose name is lost, and cannot be put back, is kept.
+func TestChangedFileWithoutName(t *testing.T) {
+	for _, how := range []string{"directory lost", "other file"} {
+		t.Run(how, func(t *testing.T) {
+			e := newEnv(t, Config{BlockSize: 64 << 10})
+			e.spoiled = true
+			must(t, os.Mkdir(e.b("dir"), 0755))
+			must(t, os.WriteFile(e.b("dir/f"), pattern(1, 9000), 0644))
+			e.mount()
+			e.edit("dir/f", 0, []byte("a change"))
+			ino := e.ino("dir/f")
+			must(t, e.fs.j.Sync())
+			e.crash()
+			if how == "other file" {
+				must(t, os.Remove(e.file("data/dir/f")))
+				must(t, os.WriteFile(e.file("data/dir/f"), []byte("other"), 0644))
+			} else {
+				must(t, os.RemoveAll(e.file("data/dir")))
+			}
+			for range 2 { // the second mount does not remove it either
+				if err := e.newErr(false); err != nil {
+					t.Fatal(err)
+				}
+				b, err := os.ReadFile(e.file(fmt.Sprintf("unplaced/inode-%d", ino)))
+				if err != nil || !bytes.HasPrefix(b, []byte("a change")) {
+					t.Fatalf("%.20q %v", b, err)
+				}
+			}
+			e.backingIs("dir/f", pattern(1, 9000))
+		})
+	}
+}
