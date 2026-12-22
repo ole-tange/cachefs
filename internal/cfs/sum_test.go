@@ -368,6 +368,7 @@ func (e *env) patchWords(name string, reseal bool, fn func(words []byte)) {
 // healed says that the damage was found: from now on all must fit again.
 func (e *env) healed() {
 	e.spoiled = false
+	e.mayFind += " B-COUNT" // lru.snap has the count from before
 	if e.fs != nil {
 		e.fs.sumErrors.Store(0)
 	}

@@ -228,6 +228,7 @@ func TestIdentityMoved(t *testing.T) {
 // An older version has used the copy: some inode numbers fit.
 func TestIdentityMovedAndUsed(t *testing.T) {
 	e := newEnv(t, Config{})
+	e.mayFind = "D-INO E-NLINK B-COUNT"
 	for i := range 200 {
 		must(t, os.WriteFile(e.b(fmt.Sprint(i)), []byte("x"), 0644))
 	}

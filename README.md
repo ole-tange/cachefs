@@ -62,6 +62,7 @@ sudo apk add --allow-untrusted ./cachefs_*_x86_64.apk      # Alpine
 
 ```
 cachefs [options] BACKING CACHE MOUNTPOINT
+cachefs fsck [options] CACHE                 # check a cache that is not mounted
 ```
 
 Options are written `--name VALUE` or `--name=VALUE`, before or after the
@@ -241,11 +242,11 @@ BACKING. What happens depends on what is damaged:
   mount:
 
 ```
-the cache is damaged: line 2 of the journal: it does not fit its checksum: run fsck, or use --force
+the cache is damaged: line 2 of the journal: it does not fit its checksum: run fsck, or use --force to mount it anyway (cachefs fsck CACHE tells more)
 ```
 
-There is no fsck for the cache yet. With `--force` cachefs mounts with the
-changes that can still be read. The damaged files are kept in
+`cachefs fsck` tells what is damaged (see below), but it cannot repair it. With
+`--force` cachefs mounts with the changes that can still be read. The damaged files are kept in
 `CACHE/journal.damaged-<time>/`. Nothing is written to BACKING until you have
 looked at the files in the mount and read `.cachefs/resume`. Other damage that
 is found in files with unwritten changes holds the changes in the same way, but
@@ -253,6 +254,48 @@ needs no `--force`.
 
 Data from before 20261258 has no checksums until it is written or fetched again.
 After a power failure or `kill -9` nothing needs to be done.
+
+### Checking the cache
+
+```
+cachefs fsck [--read-data] [--show-pending] [--json] [-j N] CACHE
+```
+
+checks a cache that is not mounted. It only reads: it repairs nothing, changes
+nothing in CACHE and does not touch BACKING.
+
+| Option | Meaning |
+|---|---|
+| `--read-data` | also read all cached data from the disk, and compare it with its checksums |
+| `--show-pending` | list the changes that the next mount would write to BACKING |
+| `--json` | write one JSON object per line: findings, then pending changes, then a summary |
+| `-j N` | check N files at a time (default 8, but read the data of one; more is faster on an SSD) |
+
+```
+$ cachefs fsck --read-data /var/cache/photos
+C-DATA      CLEAN 2025/img_1234.jpg: block 3 (at 3145728): the cached data does not fit its checksum
+C-DATA      DIRTY notes.txt: block 0 (at 0): the cached data does not fit its checksum
+4711 files and directories, 1 changes pending, 2 findings (0 INFO, 1 CLEAN, 1 DIRTY, 0 FATAL). Nothing was changed.
+```
+
+Each line has a code (listed in DESIGN.md, *fsck*), how bad it is, the name and
+what is wrong:
+
+* `INFO`: no damage. After a crash some things do not fit, and the next mount puts
+  them right.
+* `CLEAN`: only data that is also in BACKING. It is fetched again.
+* `DIRTY`: changes that are not in BACKING yet are lost or in danger.
+* `FATAL`: this could not be checked, for instance because it cannot be read.
+
+The exit code is 0 if there is nothing but `INFO`, 4 for errors, 8 if it could not
+check all (also if the cache is mounted), 16 for wrong options and 32 if it was
+interrupted. They are added together.
+
+100,000 files of 8 KB take about a second, or 4 if nothing is in memory. With
+`--read-data` it takes as long as the disk needs to read them. Run it as the user
+that mounts the cache, or as root. A cachefs before
+20261255 took no lock, so its process is looked for; if not all processes can be
+seen, the output says so.
 
 ## Test
 

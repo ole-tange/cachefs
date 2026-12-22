@@ -39,6 +39,8 @@ type env struct {
 	// unsummed: not all blocks have a checksum, because they are from an
 	// older version or a crash.
 	spoiled, unsummed bool
+	// mayFind: codes of errors that fsck may find after what the test did.
+	mayFind string
 }
 
 func newEnv(t *testing.T, cfg Config) *env {
@@ -120,12 +122,16 @@ func (e *env) unmount() {
 	}
 	e.srv.Wait()
 	e.fs.Stop()
+	if e.fs.forced {
+		e.mayFind += " R-NOREC J-REPLAY B-COUNT" // records were lost
+	}
 	if n := e.fs.sumErrors.Load(); n != 0 && !e.spoiled {
 		e.t.Errorf("%d blocks did not fit their checksum", n)
 	}
 	e.srv, e.fs = nil, nil
 	if e.exists("clean") && !e.spoiled {
 		e.checkSums()
+		e.noErrors()
 	}
 }
 

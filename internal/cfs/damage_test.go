@@ -219,6 +219,7 @@ func TestDamagedMetaOfChangedFile(t *testing.T) {
 // A record that is about another file than before.
 func TestDamagedPathInJournal(t *testing.T) {
 	e := newEnv(t, Config{})
+	e.mayFind = "J-REPLAY"
 	e.changedFile()
 	e.setJournal(strings.Replace(e.journal(), `"p":"f"`, `"p":"g"`, 1))
 	e.mount()
@@ -226,6 +227,7 @@ func TestDamagedPathInJournal(t *testing.T) {
 	e.unmount()
 
 	e = newEnv(t, Config{})
+	e.mayFind = "J-REPLAY"
 	for _, f := range []string{"a", "c"} {
 		must(t, os.WriteFile(e.b(f), []byte(f), 0644))
 	}

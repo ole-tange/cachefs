@@ -444,6 +444,9 @@ func TestHoldStaleBackup(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			t.Parallel()
 			e := newEnv(t, Config{})
+			if c.name == "edit, removed" {
+				e.mayFind = "R-NOREC" // the change stays in the cache
+			}
 			e.staleBackup(c.change, c.later)
 			e.cfg.FlushDelay = time.Millisecond
 			e.mount()

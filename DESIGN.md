@@ -822,8 +822,8 @@ damage from reaching backing (`damage.go`, `seal.go`):
 * **The journal.** Each line must be what cachefs writes, byte for byte: known
   fields and operations, paths inside the file system, rising numbers, the right
   checksums (see *Checksums of the journal*). And `journal.pos` must not be beyond
-  the last line. Otherwise the mount is refused with *run fsck, or use --force*,
-  and nothing is changed. Half a line, or zeros, at the end is what a crash
+  the last line. Otherwise the mount is refused with *run fsck, or use --force*
+  (see *fsck*), and nothing is changed. Half a line, or zeros, at the end is what a crash
   leaves, and is ignored.
 * **`manifest`** is written at a clean unmount, just before `clean`: the size and
   CRC32C of `journal`, `journal.pos` and `journal.done`, whether `paused` existed,
@@ -851,6 +851,97 @@ damage from reaching backing (`damage.go`, `seal.go`):
 
 After a crash, a meta file that does not fit the data is no damage, and is
 repaired without a hold.
+
+### fsck
+
+`cachefs fsck CACHE` checks a cache that is not mounted (`fsck.go`,
+`fsckjournal.go` and `fsckfiles.go` in `internal/cfs`, and `cmd/cachefs/fsck.go`).
+It only reads: it opens nothing for writing, makes no file, and asks for no new
+atime (`O_NOATIME`, for the owner and root). It does not repair, and does not know
+or need BACKING. It takes the lock if `lock` is there. As versions before 20261255
+took no lock, it also looks in `/proc/*/fd` for a process that has the journal
+open. A cache of a newer format is refused.
+
+`NewFsck` opens the cache and `Run` checks it. Each finding is a `Finding`: the
+code, the class, the inode, the name, the blocks, the line and number of the
+record, and a text. The phases are:
+
+1. The small files: `identity`, `clean`, `manifest`, `rekey/`, `hold`, `paused`.
+2. The journal, with the reader the mount uses (`scanLines`).
+3. The names in `data/`, noted as 32 bytes per inode, with no names.
+4. Each name that the journal leaves behind must be there, with the right inode.
+   The names are found by replaying the journal in a tree of its own (`nsTree`).
+5. The files, directory by directory of `meta/`: header, words, holes, the `.d`
+   link, and with `--read-data` the data.
+6. `lru.snap`.
+7. A second walk through `data/` finds the names of the inodes that something was
+   found about.
+
+**How strict.** After a clean unmount all must fit. After a crash much does not,
+and the next mount puts it right: that is `INFO`. In a cache that was moved the
+inode numbers mean nothing until the next mount, so only what does not need them
+is checked. The files are not checked (`U-UNCHECKED`) if a rekey was stopped
+halfway or the meta files are in the old layout.
+
+**Untrusted sizes.** What is read can have any size and content. Small files are
+read up to 1 MiB, a line of the journal up to 64 MiB, the words of a meta file only
+as far as the data file has blocks, and the hole of a journal that was extended is
+not read. At most 1,048,576 findings wait for a name, and one has at most 1000 runs
+of blocks. Symlinks are not followed.
+
+| Code | Class | Crash | What is wrong |
+|---|---|---|---|
+| M-DECODE | C/D | yes | the meta file cannot be used (too short, bad magic, version or block size); a crash can leave only an empty one |
+| M-SUM | C/D | yes | the checksum of the header (never by a crash) or of the words is wrong |
+| M-LEN | C/D | yes | the number of words does not fit the size of the file |
+| M-BTIME | C/D | | the meta file is that of another file; INFO if that one is gone |
+| M-TYPE | CLEAN | | a meta file with blocks or a listing for something that has none |
+| M-NAME | CLEAN | | a name in `meta/` that is no inode number, or is in the wrong directory; INFO for temporary files |
+| M-ORPHAN | INFO | | the file is gone |
+| M-STALE | INFO | yes | the meta file is older than the changed data (see *Meta files older than the data*) |
+| M-OLD | INFO | | how many meta files have version 2 |
+| B-RESV | C/D | | an impossible word |
+| B-BEYOND | C/D | yes | a word for a block after the end of the file |
+| B-HOLE | C/D | yes | a cached block is a hole, and its checksum is not that of zeros |
+| B-DATA00 | C/D | yes | data in a block that is not cached |
+| B-COUNT | CLEAN | | the numbers of blocks in `lru.snap` are not those of the meta files; DIRTY if changed blocks are missing |
+| B-NOSUM | INFO | | how many files have blocks without a checksum |
+| S-SIZE | CLEAN | yes | the data file and its meta file differ in size; INFO if only the snapshot of backing differs |
+| S-BSIZE | C/D | yes | more is said to be in backing than can be |
+| S-NOSNAP | INFO | | cached data without a snapshot of backing |
+| D-MISSING | C/D | | cached blocks, but no `.d`; INFO for a `.d` without cached blocks |
+| D-INO | C/D | | `.d` is another file, or no file |
+| D-ORPHAN | C/D | yes | cached data without a name in `data/` |
+| E-NOMETA | C/D | | a file in `data/` without a meta file; INFO if it is empty |
+| E-NLINK | CLEAN | yes | the number of links does not fit the names |
+| L-BINO | CLEAN | yes | the name in `links/` is bad, lost, or another file |
+| R-NOREC | DIRTY | | changed blocks, but no `data` record: they are never uploaded |
+| R-GEN | DIRTY | yes | the `data` record is of another generation of the data |
+| J-PARSE, J-SUM, J-CHAIN, J-PATH, J-SEQ | DIRTY | | a line that is no record, has a wrong checksum, does not follow the one before, has a bad path, or a number that does not rise |
+| J-TAIL | DIRTY | yes | half a line at the end; INFO if `manifest` tells that nothing is lost |
+| J-POS | DIRTY | | `journal.pos` is damaged, or beyond the last record |
+| J-DONE | CLEAN | yes | damaged or unknown lines in `journal.done` |
+| J-REPLAY | DIRTY | yes | the names are not as the journal says |
+| J-MANIFEST | DIRTY | | the journal is not as at the last unmount; CLEAN if `manifest` itself is damaged or lost |
+| C-DATA, C-READ | C/D | yes | the data does not fit its checksum, or cannot be read (never by a crash); only with `--read-data` |
+| U-LRU | CLEAN | | `lru.snap` is damaged or lost; INFO if it has data that is not cached |
+| U-SIZE, U-IDENT, U-CLEAN | CLEAN | | `blocksize`, `identity` or a clean marker is damaged; INFO if the last unmount was not clean |
+| U-MOVED | INFO | | the cache was moved or copied |
+| U-REKEY | DIRTY | | the commit of a rekey is damaged; INFO if the rekey just was not finished |
+| U-HOLD, U-PAUSED | C/D | | `hold` is damaged, `paused` is lost; INFO if the changes are held or paused |
+| U-KEPT, U-EXTRA | INFO | | files kept after damage, or unknown files |
+| U-LOCK | INFO | | it is not sure that the cache is not mounted; FATAL if it was mounted meanwhile |
+| U-READ | FATAL | | a file or directory cannot be read |
+| U-UNCHECKED | INFO | | the files were not checked, and why |
+
+C/D is DIRTY if the file has changes that are not in backing, otherwise CLEAN.
+With *yes* a crash can leave it, and it is INFO if the last unmount was not clean.
+
+**What it cannot see:** damage in blocks without a checksum, and in meta files of
+version 2 where all is possible; names that were swapped, and attributes, in files
+without pending changes (only backing can tell); a `hold` that was removed; a
+cache that was put back to an older state as a whole; and whether the data in
+backing is right.
 
 ### Shutdown
 
@@ -1375,6 +1466,16 @@ called damaged, and nothing that was fsynced may be missing.
 `TestCacheOfOlderVersion` there makes a cache with pending changes with an older
 binary, given in `CFS_TEST_OLD_BINARY`, and mounts it with this one.
 
+The tests of fsck (`fsck_test.go`) go both ways. No false alarms: after every
+clean unmount in every test of `internal/cfs`, and after every `kill -9` in
+`kill_test.go`, fsck may find nothing but `INFO`; a test that spoils the cache says
+which codes it causes. Detection: a table of faults (lost, swapped, cut, extended
+and old files, names, lines and blocks) with the code each must give, and each byte
+of each small file, the journal, the meta files and the data changed in turn. The
+bytes where a change is not seen are listed in the test. Random damage must not
+make it stop, hang or use much memory. All files, with their times and inodes, are
+compared before and after each run.
+
 The prefetch tests replace the reads and opens of backing with a throttled
 version (a latency per call and one token bucket shared by all calls, so
 reading in parallel does not cheat). Unit tests feed the stream detection
@@ -1401,7 +1502,11 @@ read earlier, writes ahead of a stream, the rate cap and the control file.
 
 ## Known limitations and next steps
 
-* **There is no fsck yet**, though the message about a damaged journal names it.
+* **`cachefs fsck` only checks.** It repairs nothing: a mount does that, with
+  `--force` if the journal is damaged.
+* **`lru.snap` after damage:** if damaged words were made again at mount, the numbers
+  of cached and changed blocks can be wrong until a mount reads all meta files. fsck
+  says so (`B-COUNT`).
 * **Damage that the checksums do not find:** memory that goes wrong before the
   checksum is made (up to 4 seconds after a write), blocks without a checksum
   (after a crash, or from an older version, until they are written, uploaded or

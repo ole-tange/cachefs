@@ -105,6 +105,17 @@ func (d *daemon) sync() {
 	}
 }
 
+// checkCache checks that fsck finds no error in the unmounted cache.
+func checkCache(t *testing.T, cache string) {
+	t.Helper()
+	var out, stderr bytes.Buffer
+	if code := fsckMain([]string{"--read-data", cache}, &out, &stderr); code != 0 {
+		t.Errorf("fsck: exit code %d\n%s%s", code, out.String(), stderr.String())
+	} else if testing.Verbose() {
+		t.Logf("fsck:\n%s", out.String())
+	}
+}
+
 func writeAt(t *testing.T, name string, off int64, b []byte) {
 	t.Helper()
 	f, err := os.OpenFile(name, os.O_WRONLY|os.O_CREATE, 0o644)
@@ -161,6 +172,7 @@ func TestKillAfterWrite(t *testing.T) {
 			}
 			writeAt(t, filepath.Join(mnt, "x"), c.off, c.data)
 			d.kill()
+			checkCache(t, cache)
 			d = start(t, bin, back, cache, mnt, opts...)
 			if b, _ := os.ReadFile(filepath.Join(mnt, "x")); !bytes.Equal(b, want) {
 				t.Error("the mount does not show what was written")
@@ -202,12 +214,14 @@ func TestKillAfterUnlinkOfLink(t *testing.T) {
 			t.Fatal(err)
 		}
 		d.kill()
+		checkCache(t, cache)
 		d = start(t, bin, back, cache, mnt, opts...)
 		if b, err := os.ReadFile(filepath.Join(mnt, "y")); string(b) != "NEW data" {
 			t.Errorf("cached %v: the mount shows %q %v", cached, b, err)
 		}
 		d.sync()
 		d.stop()
+		checkCache(t, cache)
 		if b, err := os.ReadFile(filepath.Join(back, "y")); string(b) != "NEW data" {
 			t.Errorf("cached %v: backing has %q %v\n%s", cached, b, err, d.log.String())
 		}
@@ -313,6 +327,16 @@ func killRandom(t *testing.T, seed int64) {
 		if s := d.log.String(); healthy(s) != "" || strings.Contains(s, "nothing is written") {
 			t.Fatalf("round %d: %s\n%s", round, healthy(s), s)
 		}
+		checkCache(t, cache)
+		if round%4 == 3 {
+			// After a clean unmount nothing that the crash left counts.
+			d = start(t, bin, back, cache, mnt, opts...)
+			d.stop()
+			if s := healthy(d.log.String()); s != "" {
+				t.Error(s)
+			}
+			checkCache(t, cache)
+		}
 	}
 	d := start(t, bin, back, cache, mnt, opts...)
 	d.sync()
@@ -320,6 +344,7 @@ func killRandom(t *testing.T, seed int64) {
 	if s := d.log.String(); healthy(s) != "" {
 		t.Error(s)
 	}
+	checkCache(t, cache)
 	// Once more, to compare all that is cached with its checksum.
 	d = start(t, bin, back, cache, mnt, opts...)
 	for name, b := range want {
@@ -331,6 +356,7 @@ func killRandom(t *testing.T, seed int64) {
 	if s := d.log.String(); healthy(s) != "" {
 		t.Error(s)
 	}
+	checkCache(t, cache)
 	ents, _ := os.ReadDir(back)
 	got := map[string]bool{}
 	for _, e := range ents {
@@ -422,6 +448,7 @@ func TestCacheOfOlderVersion(t *testing.T) {
 			} else {
 				d.stop()
 			}
+			checkCache(t, cache)
 			check := func(dir string) {
 				t.Helper()
 				for name, b := range want {
@@ -442,11 +469,13 @@ func TestCacheOfOlderVersion(t *testing.T) {
 				if s := healthy(d.log.String()); s != "" {
 					t.Error(s)
 				}
+				checkCache(t, cache)
 			}
 			d = start(t, bin, back, cache, mnt, opts...)
 			d.sync()
 			check(mnt)
 			d.stop()
+			checkCache(t, cache)
 			check(back)
 			out, err := exec.Command(old, append(opts, back, cache, mnt)...).CombinedOutput()
 			if err == nil || !strings.Contains(string(out), "supports at most format 3") {

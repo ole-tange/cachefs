@@ -258,6 +258,7 @@ func TestHeaderOfRemovedFile(t *testing.T) {
 // makes the link again, and holds the changes.
 func TestUploadHeldWhenDataNotFound(t *testing.T) {
 	e := newEnv(t, Config{})
+	e.mayFind = "D-MISSING B-COUNT"
 	must(t, os.WriteFile(e.b("f"), []byte("old"), 0644))
 	e.mount()
 	must(t, os.WriteFile(e.m("f"), []byte("changed"), 0644))

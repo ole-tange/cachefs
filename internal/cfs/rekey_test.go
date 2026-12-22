@@ -1059,6 +1059,7 @@ func TestRekeyTime(t *testing.T) {
 // must not be replaced by what is in backing.
 func TestRekeyLinksRemovedByOlderVersion(t *testing.T) {
 	e := newEnv(t, Config{})
+	e.mayFind = "J-REPLAY E-NOMETA"
 	must(t, os.WriteFile(e.b("f"), []byte("old"), 0644))
 	must(t, os.WriteFile(e.b("other"), []byte("not changed"), 0644))
 	e.mount()

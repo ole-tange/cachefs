@@ -33,7 +33,7 @@ import (
 type DamagedError struct{ What string }
 
 func (e *DamagedError) Error() string {
-	return "the cache is damaged: " + e.What + ": run fsck, or use --force to mount it anyway"
+	return "the cache is damaged: " + e.What + ": run fsck, or use --force to mount it anyway (cachefs fsck CACHE tells more)"
 }
 
 // LockCache makes sure that only one cachefs uses the cache directory dir.

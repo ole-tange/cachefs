@@ -42,7 +42,11 @@ func printDefaults(fs *flag.FlagSet, w io.Writer) {
 	fs.VisitAll(func(f *flag.Flag) {
 		name, usage := flag.UnquoteUsage(f)
 		var b strings.Builder
-		fmt.Fprintf(&b, "  --%s", f.Name)
+		dash := "--"
+		if len(f.Name) == 1 {
+			dash = "-"
+		}
+		fmt.Fprintf(&b, "  %s%s", dash, f.Name)
 		if name != "" {
 			if _, ok := f.Value.(interface{ IsBoolFlag() bool }); !ok {
 				b.WriteString(" " + name)
