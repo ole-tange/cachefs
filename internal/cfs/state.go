@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -81,7 +82,51 @@ func (st *fileState) rel() (string, bool) {
 	if h == nil {
 		return "", false
 	}
-	return h(), true
+	// The name it was opened with is gone. The FUSE tree knows the other
+	// names that were looked up.
+	if p := h(); p != "" && st.fs.hasIno(p, st.ino) {
+		return p, true
+	}
+	return st.otherName()
+}
+
+func (fs *FS) hasIno(rel string, ino uint64) bool {
+	var s unix.Stat_t
+	return unix.Lstat(fs.cpath(rel), &s) == nil && s.Ino == ino
+}
+
+// otherName searches data/ for a name of the file (hard links in backing),
+// and opens the file by it, so that the next search is not needed.
+func (st *fileState) otherName() (string, bool) {
+	fs := st.fs
+	var s unix.Stat_t
+	if unix.Fstat(st.fd, &s) != nil {
+		return "", false
+	}
+	if s.Nlink == 0 || s.Nlink == 1 && fs.linkIno(st.ino) == st.ino {
+		return "", false // deleted, only "<ino>.d" is left
+	}
+	found := ""
+	filepath.WalkDir(fs.dataDir, func(p string, d os.DirEntry, err error) error {
+		if err != nil || !d.Type().IsRegular() {
+			return nil
+		}
+		if rel := strings.TrimPrefix(p, fs.dataDir+"/"); fs.hasIno(rel, st.ino) {
+			found = rel
+			return filepath.SkipAll
+		}
+		return nil
+	})
+	if found == "" {
+		return "", false
+	}
+	if fd, err := unix.Open(fs.cpath(found), unix.O_RDWR|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0); err == nil {
+		st.mu.Lock()
+		unix.Dup3(fd, st.fd, unix.O_CLOEXEC)
+		st.mu.Unlock()
+		unix.Close(fd)
+	}
+	return found, true
 }
 
 func (st *fileState) bits(b int64) int {

@@ -562,6 +562,12 @@ func (st *fileState) queueData() {
 	rel, ok := st.rel()
 	if !ok {
 		// Unlinked while open; nothing to upload.
+		st.mu.Lock()
+		linked := st.bino != ""
+		st.mu.Unlock()
+		if linked {
+			fs.log.Printf("written to after its last known name was removed (inode %d): not uploaded; it had hard links in backing, and a name in a directory that was never listed keeps the old content", st.ino)
+		}
 		return
 	}
 	st.mu.Lock()
