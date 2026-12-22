@@ -396,11 +396,15 @@ func (st *fileState) dropLocked(blocks []int64) {
 		st.evictedAt[b/fs.lru.extBlocks] = st.evictGen
 	}
 	// As in evictExtent.
-	if err := st.persistLocked(true); err != nil {
+	if err := st.beginPunchLocked(); err != nil {
 		fs.log.Printf("drop damaged blocks of ino %d: %v", st.ino, err)
 	}
+	defer st.endPunchLocked()
 	defer st.keepMtimeLocked()()
 	for _, b := range blocks {
+		if testHookPunch != nil {
+			testHookPunch(st, b)
+		}
 		st.zeroLocked(b)
 	}
 	st.metaDirty = true // it notes the ctime of the data

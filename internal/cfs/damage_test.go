@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -308,4 +309,126 @@ func TestNSTreeEnds(t *testing.T) {
 	if p := tree.paths(tree.at("a")); len(p) != 1 {
 		t.Errorf("%q", p)
 	}
+}
+
+// killed is crash, but the meta files stay as they were last written.
+func (e *env) killed() {
+	e.t.Helper()
+	e.unsummed = true
+	must(e.t, e.srv.Unmount())
+	e.srv.Wait()
+	e.fs.Interrupt()
+	e.fs.wg.Wait()
+	e.fs.pf.shutdown()
+	e.fs.j.Close()
+	e.srv, e.fs = nil, nil
+}
+
+// Killed while it removes blocks from a file with pending changes: the data
+// that is still there is not taken for a change.
+func TestKilledWhileEvicting(t *testing.T) {
+	defer func() { testHookPunch = nil }()
+	for _, how := range []string{"evicted", "damaged"} {
+		for n := range 4 {
+			t.Run(fmt.Sprintf("%s after %d", how, n), func(t *testing.T) {
+				e := newEnv(t, Config{BlockSize: 4096, NoStream: true, ReadAhead: -1})
+				e.spoiled = how == "damaged"
+				old := pattern(1, 6*4096)
+				must(t, os.WriteFile(e.b("f"), old, 0644))
+				e.mount()
+				e.readsAs("f", old)
+				e.edit("f", 5*4096, []byte("a change"))
+				st := e.state("f")
+				st.mu.Lock()
+				must(t, st.persistLocked(true))
+				st.mu.Unlock()
+				if how == "damaged" {
+					e.changeData("f", func(f *os.File) { f.WriteAt(pattern(5, 5*4096), 0) })
+				}
+				k := 0
+				testHookPunch = func(st *fileState, _ int64) {
+					if k++; k == n+1 {
+						st.removed = true // nothing is written any more
+						runtime.Goexit()
+					}
+				}
+				done := make(chan bool)
+				go func() {
+					defer close(done)
+					if how == "evicted" {
+						e.fs.evictExtent(lruKey{st.ino, 0})
+						return
+					}
+					st.mu.Lock()
+					defer st.mu.Unlock()
+					st.dropLocked([]int64{0, 1, 2, 3, 4})
+				}()
+				<-done
+				if k != n+1 {
+					t.Fatalf("%d blocks removed", k)
+				}
+				testHookPunch = nil
+				e.killed()
+
+				e.mount()
+				if n := e.fs.dirtyBlocks.Load(); n != 1 {
+					t.Errorf("%d blocks count as changed", n)
+				}
+				e.edit("f", 5*4096+100, []byte("another change"))
+				must(t, e.fs.j.Sync())
+				e.killed()
+				e.mount()
+				if n := e.fs.dirtyBlocks.Load(); n != 1 {
+					t.Errorf("%d blocks count as changed after another change", n)
+				}
+				e.sync()
+				copy(old[5*4096:], "a change")
+				copy(old[5*4096+100:], "another change")
+				e.backingIs("f", old)
+				e.readsAs("f", old)
+			})
+		}
+	}
+}
+
+// The mark that blocks are being removed does not hide a later change.
+func TestPunchingMarkIsRemoved(t *testing.T) {
+	e := newEnv(t, Config{BlockSize: 4096, NoStream: true, ReadAhead: -1})
+	old := pattern(1, 6*4096)
+	must(t, os.WriteFile(e.b("f"), old, 0644))
+	e.mount()
+	e.readsAs("f", old)
+	e.edit("f", 5*4096, []byte("a change"))
+	ino := e.ino("f")
+	mark := func(want int64) {
+		t.Helper()
+		if h, err := e.fs.readHeader(ino); err != nil || (h.dataCtime == ctimePunching) != (want != 0) {
+			t.Fatalf("%v %v", h, err)
+		}
+	}
+	marked := false
+	testHookPunch = func(st *fileState, _ int64) {
+		h, err := e.fs.readHeader(ino)
+		marked = err == nil && h.dataCtime == ctimePunching
+	}
+	defer func() { testHookPunch = nil }()
+	e.fs.evictExtent(lruKey{ino, 0})
+	if !marked {
+		t.Error("no mark")
+	}
+	mark(0)
+	// A mount finds one, and the record is done.
+	e.sync()
+	e.killed()
+	e.patchMeta("f", func(b []byte) { binary.LittleEndian.PutUint64(b[248:], ^uint64(0)) })
+	e.mount()
+	mark(0)
+	e.edit("f", 0, []byte("a later change"))
+	must(t, e.fs.j.Sync())
+	e.killed()
+	e.mount()
+	e.sync()
+	copy(old, "a later change")
+	copy(old[5*4096:], "a change")
+	e.backingIs("f", old)
 }

@@ -58,7 +58,7 @@ import (
 //	240 u64  id of the backing it was taken of (0: unknown, written by an
 //	         older version); see identity.go
 //	248 i64  ctime of the data file (ns) when the words were written; 0:
-//	         unknown
+//	         unknown; -1: blocks are being removed (ctimePunching)
 //	256      a u32 for each block: state | checksum
 //
 // Version 2 had 2 bits for each block after the header (block b in byte
@@ -91,6 +91,11 @@ const (
 	fSnap     = 1 << 4 // snap* describe the backing file
 	fAll      = 1<<5 - 1
 )
+
+// ctimePunching is the dataCtime while blocks are removed from the data of a
+// file with pending changes: the words know of all changes, although the
+// data has another ctime. Data in other blocks is to be removed.
+const ctimePunching = -1
 
 type btime struct {
 	sec  int64

@@ -653,7 +653,7 @@ func (fs *FS) tidyFile(ino uint64, h *metaHdr, words []uint32, st *unix.Stat_t) 
 			cached += fs.bs
 		}
 	}
-	if fs.j.HasData(ino) || !odd && st.Blocks*512 <= (min(cached, st.Size)+4095)&^4095 {
+	if fs.j.HasData(ino) || !odd && h.dataCtime != ctimePunching && st.Blocks*512 <= (min(cached, st.Size)+4095)&^4095 {
 		return words
 	}
 	fd, err := unix.Open(fs.linkPath(ino), unix.O_RDWR|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
@@ -671,6 +671,13 @@ func (fs *FS) tidyFile(ino uint64, h *metaHdr, words []uint32, st *unix.Stat_t) 
 		}
 	}
 	fs.punchFile(fd, st, words)
+	if h.dataCtime == ctimePunching {
+		// The mark is only for the changes that were pending then.
+		h.dataCtime = 0
+		if err := fs.writeMeta(ino, h, words, nil, true); err != nil {
+			fs.log.Printf("write meta of ino %d: %v", ino, err)
+		}
+	}
 	return words
 }
 

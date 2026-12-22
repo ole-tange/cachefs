@@ -122,15 +122,19 @@ func (fs *FS) evictExtent(k lruKey) (bool, int) {
 	}
 	st.evictGen++
 	st.evictedAt[k.ext] = st.evictGen
-	if err := st.persistLocked(true); err != nil {
+	if err := st.beginPunchLocked(); err != nil {
 		fs.log.Printf("evict ino %d: %v", st.ino, err)
 		for i, b := range clean {
 			st.setWord(b, words[i])
 		}
 		return true, 0
 	}
+	defer st.endPunchLocked()
 	defer st.keepMtimeLocked()()
 	for _, b := range clean {
+		if testHookPunch != nil {
+			testHookPunch(st, b)
+		}
 		if err := unix.Fallocate(st.fd, unix.FALLOC_FL_PUNCH_HOLE|unix.FALLOC_FL_KEEP_SIZE, b*bs, bs); err != nil {
 			fs.log.Printf("punch hole ino %d block %d: %v", st.ino, b, err)
 		}

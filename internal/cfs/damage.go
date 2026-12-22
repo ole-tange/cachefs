@@ -674,11 +674,10 @@ func (fs *FS) recoverFile(recs []*Record, paths []string, clean bool) (damage, o
 		if err := unix.Stat(fs.metaPath(ino), &ms); err != nil && !os.IsNotExist(err) {
 			return damage, odd, err
 		}
-		ctime := unix.TimespecToNsec(st.Ctim)
-		all = all || unix.TimespecToNsec(ms.Mtim) <= ctime || h.dataCtime != 0 && h.dataCtime != ctime
+		all = all || olderMeta(h, &ms, &st)
 		sums = false
 	}
-	if !all {
+	if !all && h.dataCtime != ctimePunching {
 		return damage, odd, nil
 	}
 	for _, r := range recs {
@@ -689,6 +688,16 @@ func (fs *FS) recoverFile(recs []*Record, paths []string, clean bool) (damage, o
 		return damage, odd, fmt.Errorf("%q: %w", name, err)
 	}
 	defer unix.Close(fd)
+	if !all {
+		// Killed while it evicted blocks. Until all of them are gone, the
+		// meta file keeps the mark.
+		fs.punchFile(fd, &st, words)
+		if err := unix.Fstat(fd, &st); err != nil {
+			return damage, odd, err
+		}
+		h.dataCtime = unix.TimespecToNsec(st.Ctim)
+		return damage, odd, fs.writeMeta(ino, h, words, nil, true)
+	}
 	words, n := fs.changedBlocks(fd, st.Size, h, words, sums)
 	h.flags &^= fBlocks
 	// If it was just cut, what is beyond must not be fetched again.
@@ -708,6 +717,16 @@ func (fs *FS) recoverFile(recs []*Record, paths []string, clean bool) (damage, o
 		fs.log.Printf("%d blocks count as changed, the meta file was older than the data: %s", n, logName(name))
 	}
 	return damage, odd, nil
+}
+
+// olderMeta reports whether a meta file with header h and stat ms can be
+// older than the data file with stat st.
+func olderMeta(h *metaHdr, ms, st *unix.Stat_t) bool {
+	if h.dataCtime == ctimePunching {
+		return false
+	}
+	ctime := unix.TimespecToNsec(st.Ctim)
+	return unix.TimespecToNsec(ms.Mtim) <= ctime || h.dataCtime != 0 && h.dataCtime != ctime
 }
 
 // changedBlocks returns words, those of the file fd, with all blocks that

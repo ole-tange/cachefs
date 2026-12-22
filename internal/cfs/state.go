@@ -41,6 +41,7 @@ type fileState struct {
 	nDirty int      // blocks in state bDirty
 
 	metaDirty bool   // in-memory meta is newer than the meta file
+	punching  bool   // see beginPunchLocked
 	metaPages bitset // the pages of the meta file with newer words
 	dataDirty bool   // data written since last fdatasync
 	queued    bool   // a data record for this file is pending in the journal
@@ -491,6 +492,9 @@ func (st *fileState) persistLocked(syncMeta bool) error {
 			return err
 		}
 		st.dataCtime = unix.TimespecToNsec(s.Ctim)
+		if st.punching {
+			st.dataCtime = ctimePunching
+		}
 		n := st.fs.numBlocks(s.Size)
 		for b := n; b < int64(len(st.words)); b++ {
 			st.setWord(b, 0)
@@ -516,6 +520,48 @@ func (st *fileState) persistLocked(syncMeta bool) error {
 	st.fs.mcache.put(st.ino, &st.metaHdr)
 	st.metaDirty = false
 	return nil
+}
+
+// testHookPunch, if set (tests), runs before the data of a block is removed.
+var testHookPunch func(st *fileState, b int64)
+
+// beginPunchLocked writes the meta file before the data of blocks that are
+// not cached any more is removed: it must say so first. If we are killed
+// before all of it is gone, a file with pending changes would count as
+// changed where the old data still is, because its data is newer than its
+// meta file (recoverFile). So that gets a mark. Caller holds st.mu until
+// endPunchLocked, so nothing else changes the data.
+func (st *fileState) beginPunchLocked() error {
+	st.punching = st.queued || st.fs.j.HasData(st.ino)
+	err := st.persistLocked(true)
+	if err != nil {
+		st.unmarkLocked()
+	}
+	return err
+}
+
+// endPunchLocked removes the mark. It must be gone, also after a power
+// failure, before the next change of the data.
+func (st *fileState) endPunchLocked() {
+	if !st.punching {
+		return
+	}
+	st.punching = false
+	st.metaDirty = true
+	if err := st.persistLocked(true); err != nil {
+		st.fs.log.Printf("persist meta of ino %d: %v", st.ino, err)
+		st.unmarkLocked()
+	}
+}
+
+// unmarkLocked is for a meta file that could not be written. If it has the
+// mark, it is removed: then all data counts as changed after a crash.
+func (st *fileState) unmarkLocked() {
+	st.punching = false
+	if h, err := st.fs.readHeader(st.ino); err != nil || h.dataCtime == ctimePunching {
+		os.Remove(st.fs.metaPath(st.ino))
+		st.metaDirty, st.whole = true, true
+	}
 }
 
 func (st *fileState) sizeLocked() int64 {

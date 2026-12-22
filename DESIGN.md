@@ -813,6 +813,15 @@ without a pending data record keep theirs, because the record is written before
 the data. Data in blocks that are not cached (cachefs was killed while it fetched
 or evicted them) is removed.
 
+When blocks of a file with a pending data record are evicted, the data gets newer
+than the meta file without a change. If cachefs was killed then, the data that it
+had not removed yet would count as changed: old data, or data that did not fit its
+checksum. So the meta file has a mark meanwhile (`dataCtime` is -1): its words know
+all changes, and the data in other blocks is to be removed. The mark is written
+durably before the first hole is made, and removed durably before anybody can write
+to the file. Older versions see a wrong `dataCtime`, and count all as changed as they
+always did.
+
 ### Damage
 
 Bits can flip, and blocks can get lost or end up in another place. The checksums

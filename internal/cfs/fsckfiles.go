@@ -470,8 +470,7 @@ func (w *fsckWorker) checkFile(s *fsckShard, f *fsckFile) {
 	dirty := rec != nil || k.dirty > 0
 	cached := k.clean+k.dirty > 0
 	// The meta file can be older than the data, see recoverFile.
-	ctime := unix.TimespecToNsec(st.Ctim)
-	stale := !c.strict && (unix.TimespecToNsec(ms.Mtim) <= ctime || h.dataCtime != 0 && h.dataCtime != ctime)
+	stale := !c.strict && olderMeta(h, &ms, &st)
 	if !here {
 		stale = !c.marked
 	}
