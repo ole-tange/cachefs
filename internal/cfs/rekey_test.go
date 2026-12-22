@@ -1101,6 +1101,63 @@ func TestRekeyLinksRemovedByOlderVersion(t *testing.T) {
 	}
 }
 
+// In a copy without hard links the names of the cached files are found by
+// their size, mtime and data.
+func TestRekeyWithoutHardLinks(t *testing.T) {
+	for _, how := range []copier{copyCmd("rsync", "-a"), copyCmd("rsync", "-aS"), copyCmd("cp", "-r", "--preserve=mode,ownership,timestamps")} {
+		t.Run(how.name, func(t *testing.T) {
+			e := newEnv(t, Config{NoStream: true, ExtentBlocks: 1})
+			r := rand.New(rand.NewSource(1))
+			when := time.Unix(1e9, 0)
+			want := map[string][]byte{}
+			for _, n := range []string{"alone", "like1", "like2", "like3", "same1", "same2", "part"} {
+				want[n] = randBytes(r, 300<<10)
+				if n == "same2" {
+					want[n] = want["same1"]
+				}
+				must(t, os.WriteFile(e.b(n), want[n], 0644))
+				if n != "alone" && n != "part" {
+					must(t, os.Chtimes(e.b(n), when, when))
+				}
+			}
+			e.mount()
+			for n := range want {
+				if n != "part" && n != "like3" { // like3 is not cached
+					e.readsAs(n, want[n])
+				}
+			}
+			f, err := os.Open(e.m("part"))
+			must(t, err)
+			_, err = f.ReadAt(make([]byte, 10), 200<<10)
+			must(t, err)
+			f.Close()
+			e.unmount()
+			e.move(how)
+			e.mount()
+			e.mountedAs(true, "scan")
+			lru := e.ctl("lru")
+			for _, n := range []string{"alone", "like1", "like2", "part"} {
+				if !strings.Contains(lru, " "+n+"\n") {
+					t.Errorf("%s is not cached:\n%s", n, lru)
+				}
+			}
+			if strings.Contains(lru, " like3\n") || strings.Contains(lru, " ino ") {
+				t.Error(lru)
+			}
+			for _, n := range []string{"alone", "like1", "like2"} {
+				e.readsAs(n, want[n])
+			}
+			if n := e.fetched(); n != 0 {
+				t.Errorf("%d bytes fetched", n)
+			}
+			e.checkFiles(want)
+			if e.fs.hold.Load() != nil || e.exists("unplaced") {
+				t.Error("held, or data without a name")
+			}
+		})
+	}
+}
+
 // The names in rekey/commit need not be UTF-8.
 func TestRekeyCommitNames(t *testing.T) {
 	c := rekeyCommit{Keep: []fileName{fileName("a\xe6")}, Relink: []relink{{P: fileName("\xf8"), Ino: 1}}}
