@@ -328,6 +328,13 @@ func killRandom(t *testing.T, seed int64) {
 			t.Fatalf("round %d: %s\n%s", round, healthy(s), s)
 		}
 		checkCache(t, cache)
+		if r.Intn(2) == 0 {
+			// The next mount does what is needed.
+			var out bytes.Buffer
+			if code := fsckMain([]string{"--repair", "--read-data", cache}, &out, &out); code != 0 || !strings.Contains(out.String(), "Nothing to repair.") {
+				t.Errorf("fsck --repair: exit code %d\n%s", code, out.String())
+			}
+		}
 		if round%4 == 3 {
 			// After a clean unmount nothing that the crash left counts.
 			d = start(t, bin, back, cache, mnt, opts...)

@@ -242,11 +242,12 @@ BACKING. What happens depends on what is damaged:
   mount:
 
 ```
-the cache is damaged: line 2 of the journal: it does not fit its checksum: run fsck, or use --force to mount it anyway (cachefs fsck CACHE tells more)
+the cache is damaged: line 2 of the journal: it does not fit its checksum: run fsck, or use --force to mount it anyway (cachefs fsck --repair CACHE)
 ```
 
-`cachefs fsck` tells what is damaged (see below), but it cannot repair it. With
-`--force` cachefs mounts with the changes that can still be read. The damaged files are kept in
+`cachefs fsck CACHE` tells what is damaged, and `cachefs fsck --repair CACHE`
+repairs it (see below). Or mount with `--force`: cachefs uses the changes that can
+still be read. The damaged files are kept in
 `CACHE/journal.damaged-<time>/`. Nothing is written to BACKING until you have
 looked at the files in the mount and read `.cachefs/resume`. Other damage that
 is found in files with unwritten changes holds the changes in the same way, but
@@ -261,8 +262,8 @@ After a power failure or `kill -9` nothing needs to be done.
 cachefs fsck [--read-data] [--show-pending] [--json] [-j N] CACHE
 ```
 
-checks a cache that is not mounted. It only reads: it repairs nothing, changes
-nothing in CACHE and does not touch BACKING.
+checks a cache that is not mounted. It only reads: it changes nothing in CACHE
+and does not touch BACKING. To repair what it finds, see below.
 
 | Option | Meaning |
 |---|---|
@@ -287,7 +288,8 @@ what is wrong:
 * `DIRTY`: changes that are not in BACKING yet are lost or in danger.
 * `FATAL`: this could not be checked, for instance because it cannot be read.
 
-The exit code is 0 if there is nothing but `INFO`, 4 for errors, 8 if it could not
+The exit code is 0 if there is nothing but `INFO`, 1 if errors were repaired, 4 for
+errors that are still there, 8 if it could not
 check all (also if the cache is mounted), 16 for wrong options and 32 if it was
 interrupted. They are added together.
 
@@ -296,6 +298,36 @@ interrupted. They are added together.
 that mounts the cache, or as root. A cachefs before
 20261255 took no lock, so its process is looked for; if not all processes can be
 seen, the output says so.
+
+### Repairing the cache
+
+```
+cachefs fsck --repair [--read-data] [--json] [-j N] CACHE
+cachefs fsck --undo ID CACHE
+```
+
+`--repair` checks the cache and repairs what it finds. It does not touch BACKING.
+Give it `--read-data` too, or damage inside the cached data is not found.
+
+* Damaged data that is also in BACKING is thrown away. It is fetched again.
+* What may be the only copy of a change is never deleted. If it cannot stay where
+  it is, it goes to `CACHE/fsck/<id>/lost/`, and `list.txt` there tells what it was.
+  `.cachefs/status` has a line `lost_changes` as long as there is something.
+* If any change was damaged, **no** pending change is written to BACKING before
+  you say so: mount the cache, look at the files, and read `.cachefs/resume`.
+  Writes to a file while the changes are held are safe, they wait too.
+* If it is not sure that all names are in the cache, the directories are listed
+  again. So a file that you removed can come back.
+
+Everything that is changed is saved in `CACHE/fsck/<id>/` first. So the repair can be
+undone with `--undo ID`, until the cache is mounted. If the repair is killed, the
+cache cannot be mounted (also not with `--force`) before `--repair` has finished it,
+or `--undo` has taken it back. Remove `CACHE/fsck/<id>/` when you do not need it any
+more: cachefs never does.
+
+Some damage it does not repair, and says why: a cache that was moved or copied
+(mount it first, that finds the files again), a cache that cannot be read, and too
+little free space for what must be saved. Then it changes nothing.
 
 ## Test
 

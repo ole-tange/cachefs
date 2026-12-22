@@ -165,8 +165,11 @@ func TestFsckUsage(t *testing.T) {
 	}{
 		{"", 16},
 		{dir + " " + dir, 16},
-		{"--repair " + dir, 16},
+		{"--repair " + dir, 8},
+		{"--repair --show-pending " + dir, 16},
 		{"--undo " + dir, 16},
+		{"--undo x " + dir, 8},
+		{"--undo x --json " + dir, 16},
 		{"--compare-backing=stat " + dir, 16},
 		{"-j x " + dir, 16},
 		{"-j -1 " + dir, 16},
@@ -207,4 +210,84 @@ func TestFsckInterrupt(t *testing.T) {
 		}
 	}
 	t.Error("not interrupted")
+}
+
+// A damaged change is set aside, the others are held until the user says
+// so, and the repair can be undone before the next mount.
+func TestFsckRepair(t *testing.T) {
+	bin, back, cache, mnt := changedCache(t)
+	if code, out, stderr := runFsck("--repair", "--read-data", cache); code != 0 || out != "Nothing to repair.\n" || stderr != "" {
+		t.Errorf("healthy: %d\n%s%s", code, out, stderr)
+	}
+	if _, err := os.Lstat(filepath.Join(cache, "fsck")); err == nil {
+		t.Error("a healthy cache has fsck/")
+	}
+	edit := filepath.Join(cache, "data/edit")
+	flip(t, edit, 4)
+	damaged, _ := os.ReadFile(edit)
+
+	// repair returns the id and where the lost data is.
+	repair := func() (id, lost string) {
+		t.Helper()
+		code, out, stderr := runFsck("--repair", "--read-data", cache)
+		for _, l := range strings.Split(out, "\n") {
+			if _, s, ok := strings.Cut(l, "--undo "); ok {
+				id, _, _ = strings.Cut(s, " ")
+			}
+			if _, s, ok := strings.Cut(l, "see list.txt in "); ok {
+				lost = s
+			}
+		}
+		if code != 1 || id == "" || lost == "" || stderr != "" || !strings.Contains(out, "1 errors repaired, 0 left.") || !strings.Contains(out, "does not write the pending changes") {
+			t.Fatalf("%d\n%s%s", code, out, stderr)
+		}
+		return id, lost
+	}
+	id, _ := repair()
+	if code, out, stderr := runFsck("--undo", id, cache); code != 0 || !strings.Contains(out, "is undone") {
+		t.Fatalf("undo: %d\n%s%s", code, out, stderr)
+	}
+	if b, _ := os.ReadFile(edit); !bytes.Equal(b, damaged) {
+		t.Errorf("after the undo: %q", b)
+	}
+	id, lost := repair()
+	if b, err := os.ReadFile(filepath.Join(lost, "list.txt")); err != nil || !strings.Contains(string(b), "\tedit\t") {
+		t.Errorf("list.txt: %v\n%s", err, b)
+	}
+	if code, out, _ := runFsck("--repair", "--read-data", cache); code != 0 || !strings.HasSuffix(out, "Nothing to repair.\n") {
+		t.Errorf("again: %d\n%s", code, out)
+	}
+
+	d := start(t, bin, back, cache, mnt, "--block-size=4K", "--flush-delay=1ms")
+	time.Sleep(300 * time.Millisecond)
+	if _, err := os.Stat(filepath.Join(back, "gone")); err != nil {
+		t.Errorf("not held: %v", err)
+	}
+	if b, _ := os.ReadFile(filepath.Join(mnt, ".cachefs/status")); !strings.Contains(string(b), "lost_changes") {
+		t.Errorf("status:\n%s", b)
+	}
+	os.ReadFile(filepath.Join(mnt, ".cachefs/resume"))
+	d.sync()
+	d.stop()
+	if _, err := os.Stat(filepath.Join(back, "gone")); err == nil {
+		t.Error("the removal did not reach backing")
+	}
+	if b, _ := os.ReadFile(filepath.Join(back, "edit")); string(b) != "in backing" {
+		t.Errorf("edit in backing: %q", b)
+	}
+	if code, _, stderr := runFsck("--undo", id, cache); code != 8 || !strings.Contains(stderr, "mounted since") {
+		t.Errorf("undo after a mount: %d %s", code, stderr)
+	}
+
+	// JSON.
+	flip(t, filepath.Join(cache, "data/clean"), 1)
+	code, out, _ := runFsck("--repair", "--read-data", "--json", cache)
+	var x struct {
+		Type           string
+		Repaired, Exit int
+	}
+	ls := strings.Split(strings.TrimSpace(out), "\n")
+	if err := json.Unmarshal([]byte(ls[len(ls)-1]), &x); err != nil || code != 1 || x.Type != "repair" || x.Repaired != 1 || x.Exit != 1 {
+		t.Errorf("%d %v\n%s", code, err, out)
+	}
 }

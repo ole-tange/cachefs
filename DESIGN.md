@@ -57,7 +57,8 @@ CACHE/
                      holds the session in identity
   paused             exists when flushing is paused
   rekey/             new files while the cache is rekeyed (see *Rekey*)
-  unplaced/          changed files whose names a rekey could not find
+  unplaced/          changed files whose names a rekey or a mount could not find
+  fsck/<id>/         a repair by cachefs fsck: its plan, what it replaced, lost/
   lock               locked (flock) while the cache is mounted
   journal.damaged-*/ the files of a damaged journal that was mounted with --force
 ```
@@ -865,9 +866,9 @@ repaired without a hold.
 
 `cachefs fsck CACHE` checks a cache that is not mounted (`fsck.go`,
 `fsckjournal.go` and `fsckfiles.go` in `internal/cfs`, and `cmd/cachefs/fsck.go`).
-It only reads: it opens nothing for writing, makes no file, and asks for no new
-atime (`O_NOATIME`, for the owner and root). It does not repair, and does not know
-or need BACKING. It takes the lock if `lock` is there. As versions before 20261255
+Without `--repair` (see *Repair*) it only reads: it opens nothing for writing, makes
+no file, and asks for no new atime (`O_NOATIME`, for the owner and root). It does
+not know or need BACKING. It takes the lock if `lock` is there. As versions before 20261255
 took no lock, it also looks in `/proc/*/fd` for a process that has the journal
 open. A cache of a newer format is refused.
 
@@ -939,6 +940,7 @@ of blocks. Symlinks are not followed.
 | U-REKEY | DIRTY | | the commit of a rekey is damaged; INFO if the rekey just was not finished |
 | U-HOLD, U-PAUSED | C/D | | `hold` is damaged, `paused` is lost; INFO if the changes are held or paused |
 | U-KEPT, U-EXTRA | INFO | | files kept after damage, or unknown files |
+| U-REPAIR | DIRTY | | a repair or an undo was interrupted; INFO for what is left of one that is done |
 | U-LOCK | INFO | | it is not sure that the cache is not mounted; FATAL if it was mounted meanwhile |
 | U-READ | FATAL | | a file or directory cannot be read |
 | U-UNCHECKED | INFO | | the files were not checked, and why |
@@ -951,6 +953,53 @@ version 2 where all is possible; names that were swapped, and attributes, in fil
 without pending changes (only backing can tell); a `hold` that was removed; a
 cache that was put back to an older state as a whole; and whether the data in
 backing is right.
+
+### Repair
+
+`cachefs fsck --repair` (`fsckrepair.go` makes the plan, `fsckplan.go` carries it out)
+checks the cache, plans all of the repair, does it, and checks again. A cache where
+only `INFO` was found is not touched: the next mount does what is needed.
+
+**The rules:**
+
+1. Clean data in doubt is thrown away.
+2. What may be the only copy of a change stays, or goes to `lost/`.
+3. The journal is right about names, as far as its lines are good. A path in it is
+   only corrected in a journal without checksums, if inode and generation are those
+   of a file with one name that no other record is about.
+4. Names that may be missing are looked up in backing again: the directory is not
+   *listed* any more. If lines of the journal are lost, that goes for all
+   directories, and new files and directories get records again (a birth without a
+   snapshot tells that they are new).
+5. If a change was in danger, all pending changes are held (`hold`, final) until the
+   user reads `resume`.
+
+A changed block that does not fit its checksum is copied to `lost/`. If backing has
+the block, it is fetched from there again, without the change. If not, the data
+stays as it is, since that is better than zeros. If it is not known which blocks of a
+changed file were changed, all of its cached data counts as changed, as after a
+crash.
+
+**The plan.** Everything is in `CACHE/fsck/<id>/` before the cache changes: `new/` has
+the new files, `old/` hard links to the ones that are replaced and copies of blocks
+that are removed, and `plan` the steps, sealed like the journal. The plan is tried in
+memory first. It is written last and after a `syncfs`, so without it nothing was
+changed. The steps are done in this order: `hold`; `clean`, `manifest` and `lru.snap`
+go away; the small files; the journal; links and names; holes; meta files;
+directories that are to be listed again. Then `done` is written.
+
+Each step can be done twice, and so can taking it back. After a kill all steps are
+simply done again from the first one, by the next `--repair`. Until then a mount
+refuses the cache, also with `--force`, and a check says `U-REPAIR`. If the cache was
+mounted all the same (by a version that does not know `fsck/`), or was moved, the
+plan is given up, and the cache is checked as it is.
+
+**Undo** (`--undo ID`) takes the steps back, the last one first. It only does so if
+`identity` still has the session of the plan, the cache was not moved, and all is
+as the repair left it. mtimes are restored too, ctimes cannot be.
+
+**Not repaired:** a moved cache, an unfinished rekey, a cache in the old layout of
+`meta/`, one that cannot be read, and too little room. Then nothing is changed.
 
 ### Shutdown
 
@@ -1511,8 +1560,9 @@ read earlier, writes ahead of a stream, the rate cap and the control file.
 
 ## Known limitations and next steps
 
-* **`cachefs fsck` only checks.** It repairs nothing: a mount does that, with
-  `--force` if the journal is damaged.
+* **`cachefs fsck --repair`** cannot repair a cache that was moved (a mount must rekey
+  it first), and cannot compare the cache with backing. Lost symbolic links that
+  were made here are only told of, since nothing but the journal knows them.
 * **`lru.snap` after damage:** if damaged words were made again at mount, the numbers
   of cached and changed blocks can be wrong until a mount reads all meta files. fsck
   says so (`B-COUNT`).
