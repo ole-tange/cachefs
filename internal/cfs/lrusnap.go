@@ -321,7 +321,7 @@ func (fs *FS) cacheIDPath() string { return filepath.Join(fs.cfg.CacheDir, "cach
 
 // readCacheID returns the id in CACHE/cacheid, 0 if there is none.
 func (fs *FS) readCacheID() uint64 {
-	b, err := os.ReadFile(fs.cacheIDPath())
+	b, err := readSmall(fs.cacheIDPath())
 	if err != nil {
 		return 0
 	}

@@ -74,7 +74,7 @@ const howToRelease = "read .cachefs/resume to write the changes anyway"
 func (fs *FS) holdPath() string { return filepath.Join(fs.cfg.CacheDir, "hold") }
 
 func (fs *FS) readHold() *hold {
-	b, err := os.ReadFile(fs.holdPath())
+	b, err := readSmall(fs.holdPath())
 	if os.IsNotExist(err) {
 		return nil
 	}

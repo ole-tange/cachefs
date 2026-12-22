@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"hash/crc32"
+	"io"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -105,11 +106,16 @@ type fileSum struct {
 }
 
 func sumFile(p string) (fileSum, error) {
-	b, err := os.ReadFile(p)
+	f, err := openRead(p, 0)
 	if os.IsNotExist(err) {
 		return fileSum{Size: -1}, nil
+	} else if err != nil {
+		return fileSum{}, err
 	}
-	return fileSum{int64(len(b)), dataCRC(b)}, err
+	defer f.Close()
+	h := crc32.New(castagnoli)
+	n, err := io.Copy(h, f)
+	return fileSum{n, h.Sum32()}, err
 }
 
 func (s fileSum) String() string {
@@ -152,18 +158,27 @@ func (fs *FS) writeManifest() error {
 	return writeFileSync(fs.manifestPath(), line)
 }
 
+// parseManifest returns nil if b is not what writeManifest wrote.
+func parseManifest(b []byte) *manifest {
+	body, ck := openLine(bytes.TrimSuffix(b, []byte("\n")))
+	m := &manifest{}
+	if !ck.good || json.Unmarshal(body, m) != nil {
+		return nil
+	}
+	return m
+}
+
 // readManifest returns the manifest of the last session, nil if there is
 // none that says something about the journal now: the unmount was not
 // clean, or the cache was copied or restored since. Then the files can be
 // of several moments, and the rekey sorts that out.
 func (fs *FS) readManifest() *manifest {
-	b, err := os.ReadFile(fs.manifestPath())
+	b, err := readSmall(fs.manifestPath())
 	if err != nil {
 		return nil
 	}
-	body, ck := openLine(bytes.TrimSuffix(b, []byte("\n")))
-	m := &manifest{}
-	if !ck.good || json.Unmarshal(body, m) != nil {
+	m := parseManifest(b)
+	if m == nil {
 		fs.log.Printf("the manifest is damaged: not used")
 		return nil
 	}
@@ -175,7 +190,7 @@ func (fs *FS) readManifest() *manifest {
 		return nil
 	}
 	for _, p := range []string{fs.cleanPath(), fs.lateCleanPath()} {
-		if b, err := os.ReadFile(p); err != nil || strings.TrimSpace(string(b)) != m.Session {
+		if b, err := readSmall(p); err != nil || strings.TrimSpace(string(b)) != m.Session {
 			return nil
 		}
 	}
@@ -188,7 +203,13 @@ func (m *manifest) check(dir string) (bad []string, err error) {
 		name string
 		was  fileSum
 	}{{"journal", m.Journal}, {"journal.pos", m.Pos}, {"journal.done", m.Done}} {
-		now, err := sumFile(filepath.Join(dir, f.name))
+		p := filepath.Join(dir, f.name)
+		// Damage can make it any size.
+		if fi, err := os.Lstat(p); err == nil && f.was.Size >= 0 && fi.Size() != f.was.Size {
+			bad = append(bad, fmt.Sprintf("%s was %d bytes at the last unmount, and is %d", f.name, f.was.Size, fi.Size()))
+			continue
+		}
+		now, err := sumFile(p)
 		if err != nil {
 			return nil, err
 		}

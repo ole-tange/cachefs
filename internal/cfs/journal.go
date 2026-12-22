@@ -205,15 +205,23 @@ func OpenJournal(dir string) (*Journal, error) {
 	return j, nil
 }
 
+// newJournal returns a journal without records.
+func newJournal(dir string) *Journal {
+	j := &Journal{
+		path:     filepath.Join(dir, "journal"),
+		posPath:  filepath.Join(dir, "journal.pos"),
+		donePath: filepath.Join(dir, "journal.done"),
+		nextSeq:  1,
+	}
+	j.cond = sync.NewCond(&j.mu)
+	return j
+}
+
 // loadJournal reads the pending records of the journal in dir. It
 // changes nothing on disk.
 func loadJournal(dir string) (*Journal, error) {
-	j := &Journal{
-		path:    filepath.Join(dir, "journal"),
-		posPath: filepath.Join(dir, "journal.pos"),
-	}
-	j.cond = sync.NewCond(&j.mu)
-	if b, err := os.ReadFile(j.posPath); err == nil {
+	j := newJournal(dir)
+	if b, err := readSmall(j.posPath); err == nil {
 		v, _, err := openNum(strings.TrimSpace(string(b)), " ")
 		if err != nil {
 			return nil, fmt.Errorf("bad journal.pos: %v", err)
@@ -223,7 +231,6 @@ func loadJournal(dir string) (*Journal, error) {
 		return nil, err
 	}
 	j.nextSeq = j.applied + 1
-	j.donePath = filepath.Join(dir, "journal.done")
 
 	// Load records not yet applied. A torn last line (crash in the
 	// middle of an append) is ignored.
@@ -231,7 +238,7 @@ func loadJournal(dir string) (*Journal, error) {
 	sealed := false // the lines have checksums
 	if f, err := os.Open(j.path); err == nil {
 		sc := bufio.NewScanner(f)
-		sc.Buffer(make([]byte, 1<<20), 1<<26)
+		sc.Buffer(make([]byte, 1<<20), maxLine)
 		for sc.Scan() {
 			var r Record
 			line, ck := openLine(sc.Bytes())
@@ -239,40 +246,57 @@ func loadJournal(dir string) (*Journal, error) {
 			if sealed && !ck.good || json.Unmarshal(line, &r) != nil {
 				break
 			}
-			if r.Seq >= j.nextSeq {
-				j.nextSeq = r.Seq + 1
-			}
-			// Done whatever the seq of the line itself: the records
-			// it names may be younger than what is applied.
-			for _, s := range r.Cancel {
-				if i, ok := bySeq[s]; ok {
-					j.pending[i] = &Record{Seq: s, Op: OpNoop}
-				}
-			}
-			for _, x := range r.X {
-				if i, ok := bySeq[x.Seq]; ok {
-					j.pending[i] = x
-				}
-			}
-			r.Cancel, r.X = nil, nil
-			if r.Seq > j.applied {
-				rr := r
-				if i, ok := bySeq[r.Seq]; ok {
-					// A compacted record replaces its first version.
-					j.pending[i] = &rr
-					continue
-				}
-				bySeq[r.Seq] = len(j.pending)
-				j.pending = append(j.pending, &rr)
-			}
+			j.load(&r, bySeq)
 		}
 		f.Close()
 	}
-	done := j.readDone(sealed)
+	b, err := os.ReadFile(j.donePath)
+	if err != nil {
+		b = nil
+	}
+	j.loaded(doneSeqs(b, sealed))
+	return j, nil
+}
+
+// load adds record r, the next one in the file, while the journal is
+// loaded. bySeq has the places of the records in j.pending.
+func (j *Journal) load(r *Record, bySeq map[uint64]int) {
+	if r.Seq >= j.nextSeq {
+		j.nextSeq = r.Seq + 1
+	}
+	// Done whatever the seq of the line itself: the records it names may
+	// be younger than what is applied.
+	for _, s := range r.Cancel {
+		if i, ok := bySeq[s]; ok {
+			j.pending[i] = &Record{Seq: s, Op: OpNoop}
+		}
+	}
+	for _, x := range r.X {
+		if i, ok := bySeq[x.Seq]; ok {
+			j.pending[i] = x
+		}
+	}
+	r.Cancel, r.X = nil, nil
+	if r.Seq <= j.applied {
+		return
+	}
+	if i, ok := bySeq[r.Seq]; ok {
+		// A compacted record replaces its first version.
+		j.pending[i] = r
+		return
+	}
+	bySeq[r.Seq] = len(j.pending)
+	j.pending = append(j.pending, r)
+}
+
+// loaded ends the loading of the journal: seqs are the records in
+// journal.done.
+func (j *Journal) loaded(seqs map[uint64]bool) {
+	done := j.whichDone(seqs)
 	// Compact what is left from the last run.
-	loaded := j.pending
+	recs := j.pending
 	j.pending = nil
-	for i, r := range loaded {
+	for i, r := range recs {
 		if r.Op == OpNoop || done[i] {
 			continue
 		}
@@ -290,24 +314,27 @@ func loadJournal(dir string) (*Journal, error) {
 			j.dataPend[r.Ino]++
 		}
 	}
-	return j, nil
 }
 
-// readDone tells which of the pending records are done, by journal.done.
-// sealed: its lines have checksums. Then one without was torn in a crash.
-func (j *Journal) readDone(sealed bool) []bool {
-	done := make([]bool, len(j.pending))
-	b, err := os.ReadFile(j.donePath)
-	if err != nil {
-		return done
-	}
+// doneSeqs reads the numbers in b, the contents of journal.done. sealed:
+// its lines have checksums. Then one without was torn in a crash.
+func doneSeqs(b []byte, sealed bool) map[uint64]bool {
 	seqs := map[uint64]bool{}
 	for _, l := range strings.Fields(string(b)) {
 		if v, has, err := openNum(l, ":"); err == nil && (has || !sealed) {
 			seqs[v] = true
-			// A new record must not get a number that counts as done.
-			j.nextSeq = max(j.nextSeq, v+1)
 		}
+	}
+	return seqs
+}
+
+// whichDone tells which of the pending records are done. seqs are the
+// numbers in journal.done.
+func (j *Journal) whichDone(seqs map[uint64]bool) []bool {
+	done := make([]bool, len(j.pending))
+	for v := range seqs {
+		// A new record must not get a number that counts as done.
+		j.nextSeq = max(j.nextSeq, v+1)
 	}
 	// Records about the same paths or the same file are applied in order.
 	// So if one is done, the older ones are too, also if their lines are

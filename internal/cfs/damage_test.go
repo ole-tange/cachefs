@@ -287,3 +287,23 @@ func TestLockCache(t *testing.T) {
 	must(t, err)
 	release()
 }
+
+// Damaged records can make a directory part of itself, or give it no end of
+// names.
+func TestNSTreeEnds(t *testing.T) {
+	tree := newNSTree()
+	for i := range 60 {
+		tree.step(&Record{Op: OpLink, P: fmt.Sprintf("a/%d", i+1), P2: "a"})
+	}
+	n := tree.at("a")
+	if len(tree.paths(n)) == 0 {
+		t.Error("no paths")
+	}
+	tree = newNSTree()
+	tree.step(&Record{Op: OpMkdir, P: "a"})
+	tree.step(&Record{Op: OpLink, P: "b", P2: "a"})
+	tree.step(&Record{Op: OpRename, P: "b", P2: "a/x"})
+	if p := tree.paths(tree.at("a")); len(p) != 1 {
+		t.Errorf("%q", p)
+	}
+}

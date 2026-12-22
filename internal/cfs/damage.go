@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"path"
 	"path/filepath"
@@ -65,64 +66,131 @@ type journalScan struct {
 	last uint64   // highest seq in them
 	min  uint64   // lowest
 	bad  []string // what is wrong
+
+	probs  []lineProblem // the same, for fsck
+	torn   *lineProblem  // the end is what a crash leaves
+	sealed bool          // the lines have checksums
+	lines  int
+	times  map[uint64]int64 // Record.Time by seq
+}
+
+// lineProblem is something wrong with a line of the journal. code is that
+// of fsck. seq is the number of the record, 0: not known.
+type lineProblem struct {
+	line      int
+	seq       uint64
+	code, why string
+}
+
+func (p *lineProblem) String() string {
+	return fmt.Sprintf("line %d of the journal: %s", p.line, p.why)
+}
+
+func (s *journalScan) add(p lineProblem) {
+	s.probs = append(s.probs, p)
+	s.bad = append(s.bad, p.String())
+}
+
+// maxLine is the longest line of the journal that is read. cachefs writes
+// none that is near it.
+const maxLine = 1 << 26
+
+// readLine reads the next line, with its newline if it has one. Of a line
+// longer than maxLine only the start is returned; zeros: two zero bytes
+// follow each other in it.
+func readLine(rd *bufio.Reader) (line []byte, long, zeros bool, err error) {
+	for {
+		part, err := rd.ReadSlice('\n')
+		// The two can also be in two parts.
+		zeros = zeros || bytes.Contains(part, []byte{0, 0}) ||
+			len(part) > 0 && part[0] == 0 && len(line) > 0 && line[len(line)-1] == 0
+		if len(line)+len(part) > maxLine {
+			long = true
+		} else {
+			line = append(line, part...)
+		}
+		if err != bufio.ErrBufferFull {
+			return line, long, zeros, err
+		}
+	}
 }
 
 // scanJournal reads the journal at p.
 func scanJournal(p string) (*journalScan, error) {
-	s := &journalScan{}
 	f, err := os.Open(p)
 	if os.IsNotExist(err) {
-		return s, nil
+		return &journalScan{}, nil
 	} else if err != nil {
 		return nil, err
 	}
 	defer f.Close()
+	var good [][]byte
+	s, err := scanLines(&sparseReader{f: f}, func(n int, body []byte, r *Record) { good = append(good, body) })
+	if err == nil {
+		s.good = good
+	}
+	return s, err
+}
+
+// scanLines reads the lines of a journal from in, and calls good for each
+// that can be used, with its number and without its "ck".
+func scanLines(in io.Reader, good func(n int, body []byte, r *Record)) (*journalScan, error) {
 	times := map[uint64]int64{}
+	s := &journalScan{times: times}
 	// A bad line that may be the tail torn by a crash: only if no good
 	// one follows.
-	torn := ""
-	// sealed, plain: there were lines with and without a checksum. follows:
-	// the next line must follow one with checksum chain (not known after a
-	// bad line).
-	sealed, plain := false, false
+	var torn *lineProblem
+	// plain: there were lines without a checksum. follows: the next line
+	// must follow one with checksum chain (not known after a bad line).
+	plain := false
 	follows, chain := true, uint32(0)
-	rd := bufio.NewReaderSize(f, 1<<20)
+	rd := bufio.NewReaderSize(in, 1<<20)
 	for n := 1; ; n++ {
-		line, err := rd.ReadBytes('\n')
+		line, long, zeros, err := readLine(rd)
 		if err != nil && err != io.EOF {
 			return nil, err
 		}
 		end := err == io.EOF
-		if end && len(line) == 0 {
+		if end && len(line) == 0 && !long {
+			s.torn = torn
 			return s, nil
 		}
-		body, ck := openLine(bytes.TrimSuffix(line, []byte("\n")))
-		r, why := parseRecord(body)
-		switch {
-		case ck.sealed && !ck.good:
-			why = "it does not fit its checksum"
-		case why == "" && (sealed && !ck.sealed || plain && ck.sealed):
-			// Older versions wrote none, but the first thing we do with
-			// their journal is to add them all.
-			why = "only some of the lines have a checksum"
-		}
-		sealed = sealed || ck.sealed
-		if why == "" {
-			if t, seen := times[r.Seq]; seen && t != r.Time {
-				why = "its number is that of another line"
-			} else if !seen && r.Seq < s.last {
-				why = "its number is lower than that of a line before it"
+		s.lines = n
+		p := lineProblem{line: n, code: "J-PARSE", why: "it is too long"}
+		var body []byte
+		var ck lineCk
+		var r *Record
+		if !long {
+			body, ck = openLine(bytes.TrimSuffix(line, []byte("\n")))
+			if r, p.why = parseRecord(body); r != nil {
+				p.seq = r.Seq
+			}
+			if strings.Contains(p.why, "bad path") {
+				p.code = "J-PATH"
 			}
 		}
 		switch {
-		case why == "" && end:
-			// Written in one go with its newline, so it is torn. The
-			// loader takes it, and so do we.
-			fallthrough
-		case why == "":
-			if torn != "" {
-				s.bad = append(s.bad, torn)
-				torn = ""
+		case ck.sealed && !ck.good:
+			p.code, p.why = "J-SUM", "it does not fit its checksum"
+		case p.why == "" && (s.sealed && !ck.sealed || plain && ck.sealed):
+			// Older versions wrote none, but the first thing we do with
+			// their journal is to add them all.
+			p.code, p.why = "J-SUM", "only some of the lines have a checksum"
+		}
+		s.sealed = s.sealed || ck.sealed
+		if p.why == "" {
+			p.code = "J-SEQ"
+			if t, seen := times[r.Seq]; seen && t != r.Time {
+				p.why = "its number is that of another line"
+			} else if !seen && r.Seq < s.last {
+				p.why = "its number is lower than that of a line before it"
+			}
+		}
+		switch {
+		case p.why == "": // also without its newline: the loader takes it
+			if torn != nil {
+				s.add(*torn)
+				torn = nil
 			}
 			times[r.Seq] = r.Time
 			s.last = max(s.last, r.Seq)
@@ -132,24 +200,72 @@ func scanJournal(p string) (*journalScan, error) {
 			plain = plain || !ck.sealed
 			if ck.sealed && follows && ck.link != chain {
 				// The line itself can be used.
-				s.bad = append(s.bad, fmt.Sprintf("line %d of the journal: lines before it are missing or in another order", n))
+				s.add(lineProblem{n, r.Seq, "J-CHAIN", "lines before it are missing or in another order"})
 			}
 			follows, chain = true, ck.own
-			s.good = append(s.good, body)
-		case (end || bytes.Contains(line, []byte{0, 0})) && !newlineLost(line):
+			good(n, body, r)
+		case (end || zeros) && (long || !newlineLost(line)):
 			// Half a line, or blocks that did not reach the disk in a
 			// power failure.
-			if torn == "" {
-				torn = fmt.Sprintf("line %d of the journal: %s", n, why)
+			if torn == nil {
+				torn = &p
 			}
 		default:
-			s.bad = append(s.bad, fmt.Sprintf("line %d of the journal: %s", n, why))
+			s.add(p)
 		}
-		follows = follows && why == ""
+		follows = follows && p.why == ""
 		if end {
+			s.torn = torn
 			return s, nil
 		}
 	}
+}
+
+// sparseReader reads a file, but gives a few zeros only for a large hole:
+// damage can make a file any size.
+type sparseReader struct {
+	f     *os.File
+	at    int64 // the next byte
+	to    int64 // no hole before this
+	zeros int   // to be given before the next byte
+}
+
+const maxZeros = 8 << 10
+
+func (s *sparseReader) Read(p []byte) (int, error) {
+	if s.zeros == 0 && s.at >= s.to {
+		fd := int(s.f.Fd())
+		from, err := unix.Seek(fd, s.at, unix.SEEK_DATA)
+		if err == unix.ENXIO {
+			var st unix.Stat_t
+			if err := unix.Fstat(fd, &st); err != nil {
+				return 0, err
+			}
+			from, err = max(st.Size, s.at), nil
+		}
+		switch {
+		case err != nil:
+			s.to = math.MaxInt64 // holes are not known here
+		case from-s.at > maxZeros:
+			s.at, s.zeros = from, maxZeros
+		default:
+			if s.to, err = unix.Seek(fd, from, unix.SEEK_HOLE); err != nil {
+				s.to = math.MaxInt64
+			}
+		}
+	}
+	if s.zeros > 0 {
+		n := min(len(p), s.zeros)
+		clear(p[:n])
+		s.zeros -= n
+		return n, nil
+	}
+	n, err := s.f.ReadAt(p, s.at)
+	s.at += int64(n)
+	if n > 0 {
+		err = nil
+	}
+	return n, err
 }
 
 // newlineLost reports whether line is a whole line of the journal with
@@ -187,7 +303,7 @@ func parseRecord(line []byte) (*Record, string) {
 // wrong tells what in the record cannot be right ("": nothing).
 func (r *Record) wrong() string {
 	okPath := func(p string) bool {
-		return p != "" && p != "." && path.Clean(p) == p && filepath.IsLocal(p) && strings.IndexByte(p, 0) < 0
+		return p != "" && p != "." && len(p) < unix.PathMax && path.Clean(p) == p && filepath.IsLocal(p) && strings.IndexByte(p, 0) < 0
 	}
 	switch r.Op {
 	case OpNoop:
@@ -202,14 +318,17 @@ func (r *Record) wrong() string {
 		}
 	case OpRename, OpLink:
 		if !okPath(r.P2) {
-			return fmt.Sprintf("%s with the bad path %q", r.Op, r.P2)
+			return fmt.Sprintf("%s with the bad path %.300q", r.Op, r.P2)
 		}
 	case OpMkdir, OpMknod, OpSymlink, OpUnlink, OpRmdir:
 	default:
 		return fmt.Sprintf("unknown operation %q", r.Op)
 	}
 	if !okPath(r.P) {
-		return fmt.Sprintf("%s of the bad path %q", r.Op, r.P)
+		return fmt.Sprintf("%s of the bad path %.300q", r.Op, r.P)
+	}
+	if r.Op == OpRename && r.P != r.P2 && related(r.P, r.P2) {
+		return fmt.Sprintf("rename of the bad path %q into itself", r.P)
 	}
 	return ""
 }
@@ -229,7 +348,7 @@ func (fs *FS) checkJournal(m *manifest) error {
 	}
 	posPath := filepath.Join(dir, "journal.pos")
 	badPos := false
-	if b, err := os.ReadFile(posPath); err == nil {
+	if b, err := readSmall(posPath); err == nil {
 		pos, _, err := openNum(strings.TrimSpace(string(b)), " ")
 		switch {
 		case err != nil:

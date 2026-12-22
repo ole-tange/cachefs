@@ -115,22 +115,28 @@ func idOf(path string) (fileID, error) {
 // readIdentity reads CACHE/identity. Without a file that we understand
 // it returns nil.
 func (fs *FS) readIdentity() *identity {
-	b, err := os.ReadFile(fs.identityPath())
+	b, err := readSmall(fs.identityPath())
 	if os.IsNotExist(err) {
 		return nil
 	}
-	var id identity
+	var id *identity
 	if err == nil {
-		err = json.Unmarshal(b, &id)
-	}
-	if err == nil && (id.Version != identityVersion || id.Session == "") {
-		err = fmt.Errorf("version %d, session %q", id.Version, id.Session)
+		id, err = parseIdentity(b)
 	}
 	if err != nil {
 		fs.log.Printf("the identity file of the cache is not used: %v", err)
 		return nil
 	}
-	return &id
+	return id
+}
+
+func parseIdentity(b []byte) (*identity, error) {
+	var id identity
+	err := json.Unmarshal(b, &id)
+	if err == nil && (id.Version != identityVersion || id.Session == "") {
+		err = fmt.Errorf("version %d, session %q", id.Version, id.Session)
+	}
+	return &id, err
 }
 
 // writeIdentity writes CACHE/identity with a new session.
