@@ -502,7 +502,7 @@ const formatSince = 20261258
 // holds when they refuse. So the text is for their users.
 func (fs *FS) checkFormat() error {
 	p := filepath.Join(fs.cfg.CacheDir, "blocksize")
-	b, err := os.ReadFile(p)
+	b, err := readSmall(p)
 	if err != nil && !os.IsNotExist(err) {
 		return err
 	}

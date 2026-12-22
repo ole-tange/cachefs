@@ -87,7 +87,7 @@ func (fs *FS) findPlace() (p place, err error) {
 	if p.moved, err = fs.movedReason(p.id); err != nil {
 		return p, err
 	}
-	if b, err := os.ReadFile(fs.cleanPath()); err == nil {
+	if b, err := readSmall(fs.cleanPath()); err == nil {
 		// Versions without an identity file left an empty marker.
 		want := ""
 		if p.id != nil {
@@ -96,7 +96,7 @@ func (fs *FS) findPlace() (p place, err error) {
 		if p.clean = strings.TrimSpace(string(b)) == want; !p.clean {
 			fs.log.Printf("the clean marker is not from the last mount of this cache: not used")
 		}
-		late, _ := os.ReadFile(fs.lateCleanPath())
+		late, _ := readSmall(fs.lateCleanPath())
 		p.whole = p.clean && strings.TrimSpace(string(late)) == want
 	}
 	p.otherBacking, err = fs.identifyBacking(p.id)

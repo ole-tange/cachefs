@@ -57,7 +57,6 @@ const (
 	phaseAway     // names in data/, and files that are thrown away, go
 	phaseDirs
 	phaseNames // names are made
-	phaseWrongNames
 	phasePunch
 	phaseMeta
 	phaseUnlist
@@ -80,13 +79,13 @@ type planner struct {
 	did      map[uint64]string // what is done about an inode
 	code     map[string]string // and about the findings with a code
 	left     map[uint64]bool   // inodes that are not repaired as a whole
-	leftCode map[string]bool   // and findings with a code
 	names    map[uint64][]string
 	files    map[uint64]*repairFile
 	tree     *nsTree         // the names after the pending records
 	mention  map[string]bool // paths in the journal
 	taken    map[string]bool // paths in data/ that are free after the plan began
 	made     map[string]uint64
+	moved    map[string]bool // paths that go to old/ or lost/
 	dirs     map[string]bool       // in plan.Dirs
 	unlisted map[string]bool       // directories in data/ to be listed again
 	allDirs  bool                  // all of them
@@ -160,8 +159,7 @@ func (c *Fsck) Repair(ctx context.Context) (*RepairResult, error) {
 	if p.nl > 0 {
 		res.Lost = p.d.path("lost")
 	}
-	r := &planRun{d: p.d, plan: p.plan, real: map[string]bool{}}
-	if err := r.finish(ctx); err != nil {
+	if err := p.run().finish(ctx); err != nil {
 		return res, err
 	}
 	return res, c.checkAgain(ctx, res)
@@ -201,7 +199,10 @@ func (c *Fsck) finishRepairs(ctx context.Context, res *RepairResult) error {
 			continue
 		}
 		if what == "undo" {
-			err = r.undo(ctx)
+			if err = r.undo(ctx); err == nil && r.plan.Lock {
+				c.Close() // the lock is not there any more
+				c.hadLock = false
+			}
 		} else {
 			err = r.finish(ctx)
 		}
@@ -263,9 +264,9 @@ func (c *Fsck) planRepair(ctx context.Context, res *RepairResult, err error) (*p
 		plan: &repairPlan{Version: planVersion, BS: c.fs.bs, Session: sessionOf(c.cfg.CacheDir)},
 		real: map[string]bool{},
 		w:    &fsckWorker{ctx: ctx, c: c, raw: make([]byte, 256<<10), data: make([]byte, sumPiece), full: true},
-		did:  map[uint64]string{}, code: map[string]string{}, left: map[uint64]bool{}, leftCode: map[string]bool{},
+		did:  map[uint64]string{}, code: map[string]string{}, left: map[uint64]bool{},
 		files: map[uint64]*repairFile{}, mention: map[string]bool{},
-		taken: map[string]bool{}, made: map[string]uint64{}, dirs: map[string]bool{},
+		taken: map[string]bool{}, made: map[string]uint64{}, moved: map[string]bool{}, dirs: map[string]bool{},
 		unlisted: map[string]bool{}, marked: map[uint64]bool{}, touched: map[uint64]bool{},
 		objects: map[*nsNode][]*Record{}, before: map[*Record][]*Record{}, drop: map[*Record]bool{},
 	}
@@ -283,7 +284,7 @@ func (c *Fsck) planRepair(ctx context.Context, res *RepairResult, err error) (*p
 			if f.Repair == "" {
 				f.Repair = p.told(f)
 			}
-			if f.left = f.Repair == "" || p.left[f.Ino] || p.leftCode[f.Code]; f.left {
+			if f.left = f.Repair == "" || p.left[f.Ino]; f.left {
 				res.Left++
 			} else {
 				res.Done++
@@ -311,9 +312,13 @@ func (p *planner) giveUp() {
 		}
 		// Only CACHE itself has changed.
 		p.plan.Dirs = p.plan.Dirs[:1]
-		(&planRun{d: p.d, plan: p.plan, real: map[string]bool{}}).times(func(string) bool { return true })
+		p.run().times(func(string) bool { return true })
 	}
 	p.d.id = ""
+}
+
+func (p *planner) run() *planRun {
+	return &planRun{d: p.d, plan: p.plan, real: map[string]bool{}}
 }
 
 // told returns what is done about finding f.
@@ -445,6 +450,9 @@ func (p *planner) make() error {
 		}
 	}
 	slices.SortStableFunc(p.plan.steps, func(a, b repairStep) int { return a.phase - b.phase })
+	if err := p.run().try(); err != nil {
+		return fmt.Errorf("not repaired, and nothing was changed: the plan does not work: %w", err)
+	}
 	return nil
 }
 
@@ -474,7 +482,10 @@ func (p *planner) begin() error {
 	id := time.Now().Format("20060102T150405")
 	// The ids must tell which repair was the last.
 	if n := len(ds); n > 0 && ds[n-1].id >= id {
-		id = ds[n-1].id + "-1"
+		base, _, _ := strings.Cut(ds[n-1].id, "-")
+		for i := 1; ds[n-1].id >= id; i++ {
+			id = fmt.Sprintf("%s-%04d", base, i)
+		}
 	}
 	d := repairDir{p.d.cache, id}
 	if err := os.Mkdir(d.path(""), 0700); err != nil {
@@ -572,6 +583,9 @@ func (p *planner) put(phase int, rel string, b []byte) error {
 // away plans that the file or directory at rel goes to old/, or to lost/.
 // Then why is for the list.
 func (p *planner) away(phase int, rel, where, why string) error {
+	if p.moved[rel] {
+		return nil
+	}
 	if err := p.begin(); err != nil {
 		return err
 	}
@@ -593,6 +607,7 @@ func (p *planner) away(phase int, rel, where, why string) error {
 		p.n++
 		to = fmt.Sprintf("old/%d", p.n)
 	}
+	p.moved[rel] = true
 	p.step(phase, repairStep{Do: stepMove, Path: planPath(rel), To: planPath(p.fsckRel(to)), Ino: st.Ino})
 	return nil
 }
@@ -697,12 +712,7 @@ func (p *planner) small() error {
 				return err
 			}
 		case "U-IDENT":
-			if c.ident != nil {
-				p.code[f.Code] = "left to the next mount, which looks at all files"
-				p.leftCode[f.Code] = true
-				break
-			}
-			p.code[f.Code] = "removed: the next mount makes another one"
+			p.code[f.Code] = "removed: the next mount makes another one, and looks at all files"
 			if err := p.away(phaseSmall, "identity", "old", ""); err != nil {
 				return err
 			}
@@ -1104,7 +1114,7 @@ func (p *planner) nameLost(r replayProblem) error {
 	}
 	for _, n := range f.names {
 		if !right[n] && !p.taken[n] {
-			if err := p.unname(phaseWrongNames, n, f); err != nil {
+			if err := p.unname(n, f); err != nil {
 				return err
 			}
 		}
@@ -1276,7 +1286,7 @@ func (p *planner) clear(path string, st *unix.Stat_t) error {
 	switch {
 	case f.rec != nil || p.about(f) && f.linked:
 		// Another record tells what its name is.
-		return p.unname(phaseAway, path, f)
+		return p.unname(path, f)
 	case f.changed() || f.h == nil:
 		// Changed, but not in the journal. Or nobody knows what it is.
 		p.taken[path] = true
@@ -1325,13 +1335,13 @@ func showRuns(runs []BlockRun) string {
 }
 
 // unname plans that file f loses a name in data/, but not the last one.
-func (p *planner) unname(phase int, path string, f *repairFile) error {
+func (p *planner) unname(path string, f *repairFile) error {
 	if err := p.fixLink(f); err != nil {
 		return err
 	}
 	p.taken[path], p.touched[f.ino] = true, true
 	p.unlist(parentPath(path))
-	p.step(phase, repairStep{Do: stepUnlink, Path: planPath("data/" + path), To: planPath(p.linkRel(f.ino)), Ino: f.ino})
+	p.step(phaseAway, repairStep{Do: stepUnlink, Path: planPath("data/" + path), To: planPath(p.linkRel(f.ino)), Ino: f.ino})
 	return nil
 }
 
@@ -1878,7 +1888,7 @@ func (p *planner) changedFile(f *repairFile, unsure bool) error {
 		}
 		var back, kept bool
 		eachBlock(k.wrong[1].runs, func(b int64) {
-			if b*bs < h.backingSize {
+			if (b+1)*bs <= h.backingSize || size <= h.backingSize {
 				words[b], back = 0, true
 				gone.add(b, 1)
 			} else {

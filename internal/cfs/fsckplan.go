@@ -183,7 +183,7 @@ func checkRepairs(cache string) error {
 	}
 	for _, d := range ds {
 		if what := d.unfinished(); what != "" {
-			return fmt.Errorf("the %s %s of the cache is not finished: run cachefs fsck --repair %s first (--force does not help)", what, d.id, logName(cache))
+			return fmt.Errorf("the %s %s of the cache is not finished: run cachefs fsck --repair %s first, or cachefs fsck --undo %s %s (--force does not help)", what, d.id, logName(cache), d.id, logName(cache))
 		}
 	}
 	return nil
@@ -399,6 +399,84 @@ func (r *planRun) finish(ctx context.Context) error {
 		return err
 	}
 	return r.mark("done")
+}
+
+// try goes through the steps without doing them, and tells if one of them
+// could not be done: a plan that cannot be finished must not be begun.
+func (r *planRun) try() error {
+	// What is at the paths that steps change: an inode, or none.
+	const none, made = 0, ^uint64(0)
+	now := map[string]uint64{}
+	var at func(p string) (uint64, error)
+	at = func(p string) (uint64, error) {
+		if ino, ok := now[p]; ok {
+			return ino, nil
+		}
+		if p != "" {
+			switch dir, err := at(parentPath(p)); {
+			case err != nil || dir == none || dir == made:
+				return none, err
+			}
+			if _, moved := now[parentPath(p)]; !moved && r.noLink(p) != nil {
+				return none, nil
+			}
+		}
+		return r.inoAt(p)
+	}
+	for i := range r.plan.steps {
+		s := &r.plan.steps[i]
+		path, to := string(s.Path), string(s.To)
+		is, err := at(path)
+		var other uint64
+		if err == nil && to != "" {
+			other, err = at(to)
+		}
+		if err != nil {
+			return err
+		}
+		fail := func(what string) error {
+			return fmt.Errorf("%s %s: %s", s.Do, logName(path), what)
+		}
+		if dir, _ := at(parentPath(path)); dir == none && path != "" {
+			return fail("there is no directory for it")
+		}
+		switch s.Do {
+		case stepPut:
+			if (is == none) != (s.Old == "") {
+				return fail("there is something else")
+			}
+			now[path] = made
+		case stepMove:
+			if is != s.Ino || other != none {
+				return fail("it is not there")
+			}
+			now[path], now[to] = none, is
+		case stepLink:
+			if is != none && is != s.Ino || other != s.Ino {
+				return fail("another file is there, or this one is not")
+			}
+			now[path] = s.Ino
+		case stepUnlink:
+			if is != s.Ino || other != s.Ino {
+				return fail("it is not there, or has no other name")
+			}
+			now[path] = none
+		case stepMkdir:
+			if is != none {
+				return fail("there is something else")
+			}
+			now[path] = made
+		case stepPunch:
+			if is != s.Ino {
+				return fail("it is another file")
+			}
+		case stepUnlist:
+			if is == none {
+				return fail("it is not there")
+			}
+		}
+	}
+	return nil
 }
 
 // each does a step, or takes it back.

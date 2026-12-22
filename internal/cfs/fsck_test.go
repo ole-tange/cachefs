@@ -751,6 +751,52 @@ func TestFsckInterrupted(t *testing.T) {
 	}
 }
 
+// damage does something to one file of the cache, and says what: "" if it did
+// nothing.
+func (e *env) damage(r *rand.Rand) string {
+	t := e.t
+	t.Helper()
+	var files []string
+	filepath.WalkDir(e.cache, func(p string, d os.DirEntry, err error) error {
+		if err == nil && d.Type().IsRegular() {
+			files = append(files, p)
+		}
+		return nil
+	})
+	p := files[r.Intn(len(files))]
+	if r.Intn(2) == 0 {
+		// Half of them in the small files.
+		small := []string{"journal", "journal.pos", "journal.done", "manifest", "identity", "clean", "tmp/clean", "lru.snap", "hold", "blocksize"}
+		if p = e.file(small[r.Intn(len(small))]); !pathExists(p) {
+			return ""
+		}
+	}
+	size := statOf(t, p).Size
+	what := ""
+	switch k := r.Intn(10); {
+	case k < 6 && size > 0:
+		what = "bytes"
+		f, err := os.OpenFile(p, os.O_WRONLY, 0)
+		must(t, err)
+		f.WriteAt(randBytes(r, 1+r.Intn(16)), r.Int63n(size))
+		f.Close()
+	case k == 6:
+		what = "cut"
+		must(t, os.Truncate(p, r.Int63n(size+1)))
+	case k == 7:
+		what = "longer"
+		must(t, os.Truncate(p, size+r.Int63n(1<<uint(3+r.Intn(38)))))
+	case k == 8:
+		with := files[r.Intn(len(files))]
+		what = "swapped with " + with
+		must(t, unix.Renameat2(unix.AT_FDCWD, p, unix.AT_FDCWD, with, unix.RENAME_EXCHANGE))
+	default:
+		what = "lost"
+		must(t, os.Remove(p))
+	}
+	return p + ": " + what
+}
+
 // Random damage of any file does not stop it, and it writes nothing.
 func TestFsckRandomDamage(t *testing.T) {
 	for seed := range int64(6) {
@@ -762,42 +808,9 @@ func TestFsckRandomDamage(t *testing.T) {
 				e.toFormat3()
 			}
 			for step := range 40 {
-				var files []string
-				filepath.WalkDir(e.cache, func(p string, d os.DirEntry, err error) error {
-					if err == nil && d.Type().IsRegular() {
-						files = append(files, p)
-					}
-					return nil
-				})
-				p := files[r.Intn(len(files))]
-				if r.Intn(2) == 0 {
-					// Half of them in the small files.
-					small := []string{"journal", "journal.pos", "journal.done", "manifest", "identity", "clean", "tmp/clean", "lru.snap", "hold", "blocksize"}
-					if p = e.file(small[r.Intn(len(small))]); !pathExists(p) {
-						continue
-					}
-				}
-				size := statOf(t, p).Size
-				what := ""
-				switch k := r.Intn(10); {
-				case k < 6 && size > 0:
-					what = "bytes"
-					f, err := os.OpenFile(p, os.O_WRONLY, 0)
-					must(t, err)
-					f.WriteAt(randBytes(r, 1+r.Intn(16)), r.Int63n(size))
-					f.Close()
-				case k == 6:
-					what = "cut"
-					must(t, os.Truncate(p, r.Int63n(size+1)))
-				case k == 7:
-					what = "longer"
-					must(t, os.Truncate(p, size+r.Int63n(1<<uint(3+r.Intn(38)))))
-				case k == 8:
-					what = "swapped"
-					must(t, unix.Renameat2(unix.AT_FDCWD, p, unix.AT_FDCWD, files[r.Intn(len(files))], unix.RENAME_EXCHANGE))
-				default:
-					what = "lost"
-					must(t, os.Remove(p))
+				what := e.damage(r)
+				if what == "" {
+					continue
 				}
 				was := everything(t, e.cache)
 				t0 := time.Now()
@@ -807,7 +820,7 @@ func TestFsckRandomDamage(t *testing.T) {
 					c.Held()
 				}
 				if d := time.Since(t0); d > 10*time.Second {
-					t.Fatalf("step %d: %s of %s: %v", step, what, p, d)
+					t.Fatalf("step %d: %s: %v", step, what, d)
 				}
 				same(t, "the cache after fsck", everything(t, e.cache), was)
 			}

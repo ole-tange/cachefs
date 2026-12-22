@@ -96,7 +96,7 @@ func (fs *FS) compare(st *fileState, b *unix.Stat_t, rel, brel string) bool {
 	if h.flags&fSnap != 0 {
 		changed = !fs.snapMatches(&h, b, h.snapMount == fs.mountID)
 		why = snapDiff(&h, b, h.snapMount == fs.mountID)
-		if !changed && h.flags&fData != 0 && (h.backingSize != h.snapSize || cst.Size != h.snapSize) {
+		if !changed && (cst.Size != h.snapSize || h.flags&fData != 0 && h.backingSize != h.snapSize) {
 			// Without local changes all three are the same.
 			changed = true
 			why = fmt.Sprintf("the sizes differ: %d, %d and %d (data, meta, backing)", cst.Size, h.backingSize, b.Size)

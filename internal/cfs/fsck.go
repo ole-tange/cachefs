@@ -862,7 +862,7 @@ func (c *Fsck) checkIdentity() {
 	}
 	marker := func(p string) (string, bool) {
 		b, err := readSmall(p)
-		return strings.TrimSpace(string(b)), err == nil
+		return strings.TrimSpace(string(b)), !os.IsNotExist(err)
 	}
 	now, hasNow := marker(fs.cleanPath())
 	late, hasLate := marker(fs.lateCleanPath())
