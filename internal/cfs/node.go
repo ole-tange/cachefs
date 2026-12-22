@@ -98,6 +98,13 @@ func (n *Node) Lookup(ctx context.Context, name string, out *fuse.EntryOut) (*fs
 	if e := n.statPath(joinPath(rel, name), &st); e != 0 {
 		return nil, e
 	}
+	if n.cfs.isAdopted(st.Ino) {
+		n.cfs.recheckName(n.ino(), joinPath(rel, name))
+		// Also when a listing gave it a new cache file meanwhile.
+		if e := n.statPath(joinPath(rel, name), &st); e != 0 {
+			return nil, e
+		}
+	}
 	out.Attr.FromStat(toSyscallStat(&st))
 	return n.newChild(ctx, &st), 0
 }

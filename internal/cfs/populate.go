@@ -286,21 +286,22 @@ func (fs *FS) placeholder(rel, brel, name string) syscall.Errno {
 // before its size is set, or "changed in backing" before its meta file
 // and times are written, which dropped its cached data.
 func (fs *FS) placeholderStat(rel, brel, name string, bst *unix.Stat_t) syscall.Errno {
-	bp := fs.bpath(joinPath(brel, name))
-	final := fs.cpath(joinPath(rel, name))
+	return fs.makePlaceholder(fs.bpath(joinPath(brel, name)), fs.cpath(joinPath(rel, name)), bst)
+}
+
+// makePlaceholder makes the placeholder of backing file bp with stat
+// bst at final, where nothing is yet.
+func (fs *FS) makePlaceholder(bp, final string, bst *unix.Stat_t) syscall.Errno {
 	if typ := bst.Mode & unix.S_IFMT; typ == unix.S_IFREG && bst.Nlink > 1 {
-		// Another name of an already cached file: one name less to
-		// come. A hard link is made in one step.
-		bino := fmt.Sprintf("%x-%x", bst.Dev, bst.Ino)
-		if err := unix.Link(filepath.Join(fs.linksDir, bino), final); err == nil {
-			fs.updateMetaPath(final, func(h *metaHdr) {
-				if h.unseen > 0 {
-					h.unseen--
-				}
-			})
-			return 0
-		} else if err == unix.EEXIST {
-			return syscall.EEXIST
+		// Another name of an already cached file: a hard link is made
+		// in one step. Otherwise the lock is kept until the new file
+		// is complete, as other names link to it.
+		key := binoKey(bst)
+		l := fs.linkLock(key)
+		l.Lock()
+		defer l.Unlock()
+		if indexed, err := fs.linkIndexed(key, final, bst, bp); indexed {
+			return errnoOf(err)
 		}
 	}
 	cp := filepath.Join(fs.tmpDir, strconv.FormatUint(fs.tmpSeq.Add(1), 36))
@@ -431,7 +432,7 @@ func (fs *FS) dropBino(bino, cp string) {
 		return
 	}
 	var a, b unix.Stat_t
-	lp := filepath.Join(fs.linksDir, bino)
+	lp := fs.indexPath(bino)
 	if unix.Lstat(cp, &a) == nil && unix.Lstat(lp, &b) == nil && a.Ino == b.Ino {
 		unix.Unlink(lp)
 	}
@@ -442,7 +443,7 @@ func (fs *FS) dropBino(bino, cp string) {
 // the index in cache/links (placeholderStat links further names).
 func (fs *FS) placeholderFile(cp string, st *unix.Stat_t) (bino string, errno syscall.Errno) {
 	if st.Nlink > 1 {
-		bino = fmt.Sprintf("%x-%x", st.Dev, st.Ino)
+		bino = binoKey(st)
 	}
 	f, err := os.OpenFile(cp, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
 	if err != nil {
@@ -454,7 +455,7 @@ func (fs *FS) placeholderFile(cp string, st *unix.Stat_t) (bino string, errno sy
 		return "", errnoOf(err)
 	}
 	if bino != "" {
-		if err := unix.Link(cp, filepath.Join(fs.linksDir, bino)); err != nil {
+		if err := unix.Link(cp, fs.indexPath(bino)); err != nil {
 			bino = ""
 		}
 	}
@@ -512,11 +513,8 @@ func (fs *FS) fixStat(st *unix.Stat_t, bt btime) {
 		if fs.linkIno(st.Ino) == st.Ino {
 			st.Nlink--
 		}
-		if ok && h.bino != "" {
-			var s unix.Stat_t
-			if unix.Lstat(filepath.Join(fs.linksDir, h.bino), &s) == nil && s.Ino == st.Ino {
-				st.Nlink--
-			}
+		if ok && fs.indexIno(h.bino) == st.Ino {
+			st.Nlink--
 		}
 	}
 	if ok && h.flags&fBlocks != 0 {

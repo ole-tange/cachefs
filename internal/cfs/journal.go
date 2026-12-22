@@ -1215,3 +1215,81 @@ func (j *Journal) HasData(ino uint64) bool {
 	defer j.mu.Unlock()
 	return j.dataPend[ino] > 0
 }
+
+// HasIno reports whether a record about inode ino is not done yet.
+func (j *Journal) HasIno(ino uint64) bool {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	for _, r := range j.pending {
+		if ino != 0 && (r.Ino == ino || r.RIno == ino) {
+			return true
+		}
+	}
+	return false
+}
+
+// Waiting reports whether record seq is in the journal and not applied.
+func (j *Journal) Waiting(seq uint64) bool {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	for _, r := range j.pending {
+		if r.Seq == seq {
+			return r.state != recApplied
+		}
+	}
+	return false
+}
+
+// NamesNow follows the file that is at r.P at pending record r forward
+// through the records after r, and returns the names it has in the cache
+// now, as far as the journal tells: none if it was deleted or replaced.
+// Names it had besides r.P before r are not known.
+func (j *Journal) NamesNow(r *Record) []string {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	names := []string{r.P}
+	after := false
+	for _, k := range j.pending {
+		if k == r {
+			after = true
+			continue
+		}
+		// Also records done already: the cache has them all.
+		if !after || k.Op == OpData {
+			continue
+		}
+		var next []string
+		for _, p := range names {
+			switch k.Op {
+			case OpUnlink, OpRmdir, OpMkdir, OpMknod, OpSymlink:
+				// A create needs a free name: the removal got lost
+				// in a crash.
+				if _, ok := replacePrefix(p, k.P, k.P); ok {
+					continue
+				}
+			case OpLink:
+				if p == k.P {
+					continue
+				}
+				if p == k.P2 {
+					next = append(next, k.P)
+				}
+			case OpRename:
+				if q, ok := replacePrefix(p, k.P, k.P2); ok {
+					p = q
+				} else if q, ok := replacePrefix(p, k.P2, k.P); ok {
+					if k.Flags&renameExchange != 0 {
+						p = q
+					} else if p != k.P2 || r.Ino == 0 || k.Ino != r.Ino {
+						continue // replaced
+					}
+					// Else both are names of the file, and
+					// rename(2) did nothing.
+				}
+			}
+			next = append(next, p)
+		}
+		names = next
+	}
+	return names
+}

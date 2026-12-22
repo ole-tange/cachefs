@@ -76,6 +76,13 @@ func (fs *FS) validate(st *fileState, rel string) bool {
 	if localChanges() {
 		return false
 	}
+	return fs.compare(st, &b, rel, brel)
+}
+
+// compare compares the cached file st, which has no local changes, with
+// b, the stat of its backing file at brel, and drops the cached data if
+// that has changed. It returns true if it did.
+func (fs *FS) compare(st *fileState, b *unix.Stat_t, rel, brel string) bool {
 	st.mu.Lock()
 	h := st.metaHdr
 	var cst unix.Stat_t
@@ -84,17 +91,19 @@ func (fs *FS) validate(st *fileState, rel string) bool {
 	// We changed it ourselves and the new snapshot is not taken yet.
 	fs.snapMu.Lock()
 	_, own := fs.snapPend[st.ino]
+	own = own || fs.snapBusy[st.ino] > 0
 	delete(fs.snapPend, st.ino)
 	fs.snapMu.Unlock()
 	if own {
-		fs.refreshSnap(st.ino, &b, brel)
+		fs.refreshSnap(st.ino, b, brel)
 		return false
 	}
+	fs.adopt(st.ino, &h)
 	var changed bool
 	var why string
 	if h.flags&fSnap != 0 {
-		changed = !h.snapMatches(&b, h.snapMount == fs.mountID)
-		why = snapDiff(&h, &b, h.snapMount == fs.mountID)
+		changed = !h.snapMatches(b, h.snapMount == fs.mountID)
+		why = snapDiff(&h, b, h.snapMount == fs.mountID)
 	} else {
 		// Older cache entry without a snapshot: compare with the
 		// cache copy, which got size and mtime from backing.
@@ -106,12 +115,16 @@ func (fs *FS) validate(st *fileState, rel string) bool {
 		if h.flags&fSnap != 0 && h.snapMount != fs.mountID {
 			// Take the inode number of this mount, for the check on
 			// upload.
-			fs.refreshSnap(st.ino, &b, brel)
+			fs.refreshSnap(st.ino, b, brel)
 		}
 		return false
 	}
 	fs.log.Printf("changed in backing since it was cached (%s): dropping cached data: %s", why, logName(rel))
-	st.invalidate(&b)
+	st.invalidate(b)
+	if h.bino != "" || b.Nlink > 1 {
+		// It may be another file now: other names belong to it.
+		fs.reindex(st.ino, fmt.Sprintf("/proc/self/fd/%d", st.fd), b, fs.bpath(brel))
+	}
 	return true
 }
 
@@ -232,6 +245,7 @@ func (fs *FS) mergeDir(n *Node, ino uint64, rel string) syscall.Errno {
 	}
 	times, terr := saveTimes(fs.cpath(rel))
 	var added, removed []string
+	swapped := fs.checkNames(rel, brel, bnames)
 
 	fs.nsMu.Lock()
 	// New in backing: unless a pending local change removes or
@@ -292,16 +306,16 @@ func (fs *FS) mergeDir(n *Node, ino uint64, rel string) syscall.Errno {
 	if len(added)+len(removed) > 0 {
 		fs.log.Printf("directory changed in backing since it was cached: %d new, %d gone: %s", len(added), len(removed), logName(rel))
 	}
-	if len(added)+len(removed) > 0 && n != nil {
+	if len(added)+len(removed)+len(swapped) > 0 && n != nil {
 		// Drop the kernel's cached listing (FOPEN_CACHE_DIR). This
 		// runs at opendir, where the kernel holds no directory lock.
 		n.NotifyContent(0, 0)
 	}
-	if len(removed) > 0 && n != nil {
+	if stale := append(removed, swapped...); len(stale) > 0 && n != nil {
 		// Not from inside the readdir request: the kernel may hold
 		// the directory lock.
 		go func() {
-			for _, name := range removed {
+			for _, name := range stale {
 				n.NotifyEntry(name)
 			}
 		}()
@@ -358,30 +372,38 @@ func (fs *FS) hasDirty(cp string) bool {
 		if unix.Lstat(p, &s) != nil {
 			return nil
 		}
-		fs.statesMu.Lock()
-		st := fs.states[s.Ino]
-		fs.statesMu.Unlock()
-		if st != nil {
-			st.mu.Lock()
-			for b := int64(0); b < int64(len(st.bitmap))*4 && !dirty; b++ {
-				dirty = st.bits(b) == bDirty
-			}
-			dirty = dirty || st.queued
-			st.mu.Unlock()
-			return nil
-		}
-		if h, bm, err := fs.readMetaFile(s.Ino); err == nil && h.flags&fData != 0 {
-			for _, by := range bm {
-				for k := 0; k < 4; k++ {
-					if int(by>>(k*2))&3 == bDirty {
-						dirty = true
-					}
-				}
-			}
-		}
+		dirty = fs.inoDirty(s.Ino)
 		return nil
 	})
 	return dirty
+}
+
+// inoDirty tells whether cache file ino has data not yet written to
+// backing.
+func (fs *FS) inoDirty(ino uint64) bool {
+	fs.statesMu.Lock()
+	st := fs.states[ino]
+	fs.statesMu.Unlock()
+	if st != nil {
+		st.mu.Lock()
+		defer st.mu.Unlock()
+		for b := int64(0); b < int64(len(st.bitmap))*4; b++ {
+			if st.bits(b) == bDirty {
+				return true
+			}
+		}
+		return st.queued || st.uploading > 0
+	}
+	if h, bm, err := fs.readMetaFile(ino); err == nil && h.flags&fData != 0 {
+		for _, by := range bm {
+			for k := 0; k < 4; k++ {
+				if int(by>>(k*2))&3 == bDirty {
+					return true
+				}
+			}
+		}
+	}
+	return false
 }
 
 func fmtNs(ns int64) string { return time.Unix(0, ns).Format("2006-01-02T15:04:05.000000000") }

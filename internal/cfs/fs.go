@@ -148,7 +148,8 @@ type FS struct {
 	prefetchSem chan struct{}
 	snapMu      sync.Mutex
 	snapPend    map[uint64]string
-	rootIno     uint64 // inode of cache/data
+	snapBusy    map[uint64]int // taken from snapPend, being refreshed
+	rootIno     uint64         // inode of cache/data
 	log         *log.Logger
 	mcache      metaCache
 
@@ -170,11 +171,14 @@ type FS struct {
 	lruFrom string
 
 	dirLocks [256]sync.Mutex
-	listMu   sync.Mutex
-	listJobs map[uint64]*listJob
+	// linkLocks guard the entries of cache/links (see linkLock).
+	linkLocks [64]sync.Mutex
+	listMu    sync.Mutex
+	listJobs  map[uint64]*listJob
 
 	flushMu    sync.Mutex
-	flushErr   string
+	flushErr   string        // last error of the flusher ...
+	flushErrAt uint64        // ... and the record it was about
 	forceFlush atomic.Int32  // a blocking sync is running
 	flushUntil atomic.Uint64 // background flush: records up to this seq go now
 	paused     atomic.Bool
@@ -206,6 +210,10 @@ type FS struct {
 
 	validMu   sync.Mutex
 	validated map[uint64]bool
+	// adopted: cache files with several names from an earlier mount
+	// that were matched to a backing file in this one. Their other
+	// names are checked when they are looked up (hardlink.go).
+	adopted map[uint64]bool
 
 	statfsMu   sync.Mutex
 	statfsAt   time.Time
@@ -218,7 +226,7 @@ type FS struct {
 	curOps     map[uint64]curOp
 	flushedOps atomic.Int64
 	// skippedUploads counts data records not uploaded because the file
-	// was deleted before the flush.
+	// was deleted or replaced before the flush.
 	skippedUploads    atomic.Int64
 	mountID           uint64       // random, identifies this mount in snapshots
 	inoChanges        atomic.Int64 // backing objects found replaced
@@ -266,11 +274,13 @@ func New(cfg Config) (*FS, error) {
 		egid:        os.Getegid(),
 		umask:       getUmask(),
 		snapPend:    map[uint64]string{},
+		snapBusy:    map[uint64]int{},
 		prefetchSem: make(chan struct{}, prefetchJobs),
 		listJobs:    map[uint64]*listJob{},
 		log:         cfg.Logger,
 		states:      map[uint64]*fileState{},
 		validated:   map[uint64]bool{},
+		adopted:     map[uint64]bool{},
 		lru:         newLRU(cfg.ExtentBlocks),
 		stop:        make(chan struct{}),
 		bstats:      newBackingStats(),
@@ -510,10 +520,24 @@ func (fs *FS) dirLock(ino uint64) *sync.Mutex {
 	return &fs.dirLocks[ino%uint64(len(fs.dirLocks))]
 }
 
-func (fs *FS) setFlushErr(s string) {
+// setFlushErr notes that record seq failed with error s.
+func (fs *FS) setFlushErr(seq uint64, s string) {
 	fs.flushMu.Lock()
-	fs.flushErr = s
+	fs.flushErr, fs.flushErrAt = s, seq
 	fs.flushMu.Unlock()
+}
+
+// flushError returns the last error of the flusher, "" when the record
+// it was about is done or no longer in the journal. Other records that
+// succeed do not hide it: one that is held back stays visible.
+func (fs *FS) flushError() string {
+	fs.flushMu.Lock()
+	s, seq := fs.flushErr, fs.flushErrAt
+	fs.flushMu.Unlock()
+	if s == "" || !fs.j.Waiting(seq) {
+		return ""
+	}
+	return s
 }
 
 // Start runs the background workers: flusher, checkpointer, evicter.

@@ -70,6 +70,42 @@ place could be opened half made: read as empty before its size was set, or
 seen as changed in backing (and its cached data dropped) before its meta file
 and times were written.
 
+### Hard link index
+
+A file with several names in backing has one cache file. Its names are found one
+at a time, over many mounts, and further names are linked to the cache file
+through `links/<dev>-<ino>`. Between mounts, backing may have been restored or
+made anew, with its inode numbers given to other files. So before a name is
+linked, the cache file's snapshot is compared with the `lstat` of the new name:
+
+* Snapshot from this mount: the inode number decides.
+* From an earlier mount: the same size, mtime and ctime is the same file. If
+  they differ, the birth time (`statx`, one more call) decides where backing has
+  one. Born after the snapshot's ctime: another file. Born before, with a ctime
+  that is not older and the same size and mtime (as the snapshot or the cache
+  file): the same file, which got a link or another mode.
+* Otherwise, if we may have made the difference ourselves (a record about the
+  file in the journal, dirty blocks, an upload running, a deferred snapshot), it
+  is the same file: two names of one file must not get two cache files, which
+  would no longer see each other's changes.
+* Otherwise it is another file.
+
+For another file, the index entry is removed, the old cache file forgets it
+(`bino`, and the names still to come), and the new name gets a cache file and
+index entry of its own.
+
+When a cache file turns out to stand for another backing inode than its index
+entry says (at the check after remount, an upload or a snapshot), the entry is
+moved to the new inode, and the names to come are counted anew.
+
+The names a cache file has from earlier mounts may have become different files
+too (one of them was replaced in backing). The first one that is opened, or
+added through the index, decides which backing file the cache file stands for
+in this mount. The others are compared with it by one `lstat` each when they are
+looked up after that, and all names in a changed directory when it is merged. A
+name that is another file gets a new cache file, renamed over the old name.
+Files with local changes are left alone.
+
 ### Open files
 
 cachefs holds one fd per open file (the cache file; the backing file only while
@@ -531,10 +567,11 @@ translation never lags behind backing.
 A `data` record uploads the file's dirty blocks to the path the file has at that
 point in the journal:
 
-1. If the file has been deleted since (or it lost its last name while open, so
-   an unlink follows in the journal), the record is skipped
+1. If the file has been deleted or replaced since (or it lost its last name
+   while open, so an unlink follows in the journal), the record is skipped
    (`skipped_uploads`). If the backing file is missing, that is logged and
-   skipped.
+   skipped. If the cached data cannot be found by the record's inode and
+   generation, the file need not be gone: see *Held uploads*.
 2. The backing file is opened, and its inode is compared with the snapshot. If
    it is a different file than the one the cache was fetched from, that is
    logged (`backing_ino_changes`).
@@ -552,6 +589,31 @@ point in the journal:
 
 Blocks written again during an upload stay dirty (version counter per block),
 and the file gets a new `data` record.
+
+#### Held uploads
+
+A record finds its data through `<ino>.d` and the generation. That fails for a
+deleted file, but also when the inode numbers of the cache changed (it was
+copied to another file system) or `<ino>.d` was lost or cannot be opened. To
+tell them apart, the record's path is followed forward through the later
+records (renames, links, removals, creates) to the names the file has now:
+
+* No name is left, or none exists in `cache/data`: the file is gone, and the
+  record is skipped.
+* The name is there, but is another inode with a valid meta file of its own,
+  and the meta file of the inode looked for is gone: another file, put there
+  by a change whose record was lost in a crash. Logged and skipped.
+* Otherwise the change is still in the cache: the record is *held*. It stays in
+  the journal, over remounts too, is tried again after 1 s, doubling to 1
+  minute (its own backoff, so other failures do not wait longer), and is logged
+  and shown in `flush_error` each time. Related records wait behind it,
+  independent ones go on, and `sync` does not finish. Deleting the file
+  releases it.
+
+`flush_error` shows the last error until the record it was about is done; other
+records that succeed do not clear it.
+
+### Backings without `renameat2` flags
 
 Many file systems (NFS, sshfs and other FUSE file systems) reject `renameat2`
 flags with EINVAL. The cache has already checked the conditions, so
@@ -660,10 +722,11 @@ flusher itself creates, deletes or renames something in them. The first
 is merged with backing. Names that have appeared in backing get placeholders,
 unless a pending local change deletes or moves them. Names that have
 disappeared from backing are removed from the cache, unless they were created
-or moved here locally or contain unwritten changes. The kernel's cached listing
-and the removed names are invalidated. `stat` and lookups without `readdir` are
-not checked, so it only costs one call per directory and file that is actually
-used.
+or moved here locally or contain unwritten changes. Names of files with several
+names are compared with backing (see *Hard link index*). The kernel's cached
+listing and the removed names are invalidated. `stat` and lookups without
+`readdir` are not checked (except further names of a hard link that is in use),
+so it only costs one call per directory and file that is actually used.
 
 Some backings renumber inodes at every mount (sshfs without `-o use_ino`, and
 encfs on top of it). Inode numbers are therefore only compared within one
@@ -818,7 +881,9 @@ ordinary reference directory – both frontend and backing after sync. Other
 tests cover, among other things, many nested renames while paused (compaction,
 with and without restart), checking files and directories after remount,
 append after a change in backing, that a deleted open file is not uploaded,
-that a replaced backing file is detected at upload, and background listing of
+that a replaced backing file is detected at upload, that hard links stay apart
+when backing was made anew with the same inode numbers and together after our own
+changes, that an upload whose data cannot be found is held, and background listing of
 the directories above an opened file. The LRU snapshot tests write and read
 random LRUs (cold extents, marker anywhere), refuse every truncation and every
 changed byte, check that a clean unmount and mount give the same LRU, cold
@@ -860,6 +925,11 @@ read earlier, writes ahead of a stream, the rate cap and the control file.
 * **sshfs and hard links:** sshfs shows each name as its own inode with its own
   page cache. Data written via one name can look stale via another. Backing
   ends up correct, but hard links should be avoided on sshfs.
+* **Hard links separated in backing** between mounts: a name that was looked up
+  (`stat`) but not opened or listed in a mount, before another name of the same
+  cache file was used, is not compared until it is looked up again. A linked
+  file whose contents were changed in place between mounts gets a second cache
+  file when a new name of it is looked up before an old one is opened.
 * **Backing with unstable inode numbers** (sshfs): here the inode is not
   compared in the check after remount, so a file replaced by one with the same
   size, mtime and ctime is not detected.

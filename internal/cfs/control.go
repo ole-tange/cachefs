@@ -280,9 +280,7 @@ func (h *ctlHandle) Read(ctx context.Context, dest []byte, off int64) (fuse.Read
 
 // Status returns the counters shown in the status file.
 func (cfs *FS) Status() string {
-	cfs.flushMu.Lock()
-	ferr := cfs.flushErr
-	cfs.flushMu.Unlock()
+	ferr := cfs.flushError()
 	cfs.statesMu.Lock()
 	nstates := len(cfs.states)
 	cfs.statesMu.Unlock()
