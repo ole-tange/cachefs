@@ -75,6 +75,10 @@ A boolean option is turned on with `--name` and off with `--name=false`
 | `--copy-xattrs` | `true` | copy xattrs from BACKING |
 | `--ctl-name` | `.cachefs` | name of the control directory |
 
+The first log line, `CacheFS version N: mounting BACKING with cache CACHE on
+MOUNTPOINT`, shows when cachefs started, and `CacheFS version N: ready` when
+the mount serves requests. Reading CACHE in between can take a while.
+
 Stop with `fusermount3 -u MOUNTPOINT` (or Ctrl-C). Unwritten changes stay in
 CACHE and are written out at the next mount.
 
