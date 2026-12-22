@@ -14,7 +14,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
-	"strconv"
+	"slices"
 	"strings"
 	"time"
 
@@ -59,9 +59,9 @@ func LockCache(dir string) (release func(), err error) {
 	}
 }
 
-// journalScan is what checkJournal finds.
+// journalScan is what scanJournal finds.
 type journalScan struct {
-	good [][]byte // the lines that can be used
+	good [][]byte // the lines that can be used, without their "ck"
 	last uint64   // highest seq in them
 	min  uint64   // lowest
 	bad  []string // what is wrong
@@ -81,6 +81,11 @@ func scanJournal(p string) (*journalScan, error) {
 	// A bad line that may be the tail torn by a crash: only if no good
 	// one follows.
 	torn := ""
+	// sealed, plain: there were lines with and without a checksum. follows:
+	// the next line must follow one with checksum chain (not known after a
+	// bad line).
+	sealed, plain := false, false
+	follows, chain := true, uint32(0)
 	rd := bufio.NewReaderSize(f, 1<<20)
 	for n := 1; ; n++ {
 		line, err := rd.ReadBytes('\n')
@@ -91,7 +96,17 @@ func scanJournal(p string) (*journalScan, error) {
 		if end && len(line) == 0 {
 			return s, nil
 		}
-		r, why := parseRecord(bytes.TrimSuffix(line, []byte("\n")))
+		body, ck := openLine(bytes.TrimSuffix(line, []byte("\n")))
+		r, why := parseRecord(body)
+		switch {
+		case ck.sealed && !ck.good:
+			why = "it does not fit its checksum"
+		case why == "" && (sealed && !ck.sealed || plain && ck.sealed):
+			// Older versions wrote none, but the first thing we do with
+			// their journal is to add them all.
+			why = "only some of the lines have a checksum"
+		}
+		sealed = sealed || ck.sealed
 		if why == "" {
 			if t, seen := times[r.Seq]; seen && t != r.Time {
 				why = "its number is that of another line"
@@ -114,7 +129,13 @@ func scanJournal(p string) (*journalScan, error) {
 			if s.min == 0 || r.Seq < s.min {
 				s.min = r.Seq
 			}
-			s.good = append(s.good, append(bytes.TrimSuffix(line, []byte("\n")), '\n'))
+			plain = plain || !ck.sealed
+			if ck.sealed && follows && ck.link != chain {
+				// The line itself can be used.
+				s.bad = append(s.bad, fmt.Sprintf("line %d of the journal: lines before it are missing or in another order", n))
+			}
+			follows, chain = true, ck.own
+			s.good = append(s.good, body)
 		case end || bytes.IndexByte(line, 0) >= 0:
 			// Half a line, or blocks that did not reach the disk in a
 			// power failure.
@@ -124,6 +145,7 @@ func scanJournal(p string) (*journalScan, error) {
 		default:
 			s.bad = append(s.bad, fmt.Sprintf("line %d of the journal: %s", n, why))
 		}
+		follows = follows && why == ""
 		if end {
 			return s, nil
 		}
@@ -190,7 +212,9 @@ func (r *Record) wrong() string {
 // --force, the damaged files are kept in CACHE/journal.damaged-<time>/,
 // the good lines are used, and nothing is written to backing until the
 // user reads .cachefs/resume.
-func (fs *FS) checkJournal() error {
+//
+// m, if not nil, tells what the files must be.
+func (fs *FS) checkJournal(m *manifest) error {
 	dir := fs.cfg.CacheDir
 	s, err := scanJournal(filepath.Join(dir, "journal"))
 	if err != nil {
@@ -199,17 +223,22 @@ func (fs *FS) checkJournal() error {
 	posPath := filepath.Join(dir, "journal.pos")
 	badPos := false
 	if b, err := os.ReadFile(posPath); err == nil {
-		pos, err := strconv.ParseUint(strings.TrimSpace(string(b)), 10, 64)
+		pos, _, err := openNum(strings.TrimSpace(string(b)), " ")
 		switch {
 		case err != nil:
 			badPos = true
-			s.bad = append(s.bad, "journal.pos is not a number")
+			s.bad = append(s.bad, "journal.pos: "+err.Error())
 		case s.last > 0 && pos > s.last:
 			badPos = true
 			s.bad = append(s.bad, fmt.Sprintf("journal.pos is %d, but the journal ends at %d", pos, s.last))
 		}
 	} else if !os.IsNotExist(err) {
 		return err
+	}
+	if len(s.bad) == 0 && m != nil {
+		if s.bad, err = m.check(dir); err != nil {
+			return err
+		}
 	}
 	if len(s.bad) == 0 {
 		return nil
@@ -228,11 +257,21 @@ func (fs *FS) checkJournal() error {
 	if err != nil {
 		return fmt.Errorf("the damaged journal could not be saved: %w", err)
 	}
+	// It would call the journal damaged again.
+	if err := os.Remove(fs.manifestPath()); err != nil && !os.IsNotExist(err) {
+		return err
+	}
 	// Before the journal looks sound.
 	if err := fs.holdDamaged(what + "; the damaged files are in " + filepath.Base(kept)); err != nil {
 		return err
 	}
-	if err := writeFileSync(filepath.Join(dir, "journal"), bytes.Join(s.good, nil)); err != nil {
+	var lines []byte
+	chain := uint32(0)
+	for _, l := range s.good {
+		l, chain = sealLine(l, chain)
+		lines = append(lines, l...)
+	}
+	if err := writeFileSync(filepath.Join(dir, "journal"), lines); err != nil {
 		return err
 	}
 	if badPos {
@@ -242,10 +281,11 @@ func (fs *FS) checkJournal() error {
 		if s.min > 0 {
 			pos = s.min - 1
 		}
-		if err := writeFileSync(posPath, []byte(strconv.FormatUint(pos, 10)+"\n")); err != nil {
+		if err := writeFileSync(posPath, []byte(sealNum(pos, " ")+"\n")); err != nil {
 			return err
 		}
 	}
+	fs.forced = true
 	fs.log.Printf("--force: %d lines of the journal are used, the damaged files are kept in %s", len(s.good), LogName(kept))
 	return nil
 }
@@ -256,7 +296,7 @@ func (fs *FS) keepJournal() (string, error) {
 	if err := os.Mkdir(dir, 0700); err != nil {
 		return "", err
 	}
-	for _, name := range []string{"journal", "journal.pos", "journal.done"} {
+	for _, name := range []string{"journal", "journal.pos", "journal.done", "manifest"} {
 		b, err := os.ReadFile(filepath.Join(fs.cfg.CacheDir, name))
 		if os.IsNotExist(err) {
 			continue
@@ -295,8 +335,7 @@ func (fs *FS) holdDamaged(what string) error {
 	if h == nil {
 		h = &hold{}
 	}
-	h.Final, h.Changes, h.Example = true, 0, ""
-	h.Why = "the cache is damaged: " + what
+	h.damaged(what)
 	return fs.writeHold(h)
 }
 
@@ -310,10 +349,12 @@ func (fs *FS) holdDamaged(what string) error {
 //
 // clean: the last unmount was clean. Then everything must fit, and what
 // does not is damage: the changes are held.
-func (fs *FS) recoverChanged(clean bool) error {
+//
+// changed: it wrote meta files, so what was counted before is wrong.
+func (fs *FS) recoverChanged(clean bool) (changed bool, err error) {
 	recs := fs.j.pending // nothing else runs yet
 	if len(recs) == 0 {
-		return nil
+		return false, nil
 	}
 	var damage []string // not from a crash
 	var odd []string    // damage if the unmount was clean
@@ -358,10 +399,12 @@ func (fs *FS) recoverChanged(clean bool) error {
 		}
 	}
 	for _, n := range order {
+		writes := fs.metaWrites.Load()
 		bad, strange, err := fs.recoverFile(files[n], tree.paths(n), clean)
 		if err != nil {
-			return err
+			return true, err
 		}
+		changed = changed || fs.metaWrites.Load() != writes
 		if bad != "" {
 			damage = append(damage, bad)
 		}
@@ -384,14 +427,14 @@ func (fs *FS) recoverChanged(clean bool) error {
 		if n := len(damage) - 1; n > 0 {
 			what += fmt.Sprintf(" (and %d more)", n)
 		}
-		return fs.holdDamaged(what)
+		return changed, fs.holdDamaged(what)
 	case len(odd) > 0:
 		// Killed between a change and its record, most likely.
 		// Comparing with backing tells.
 		fs.log.Printf("the journal does not quite fit the cache: %s", odd[0])
-		return fs.holdPending(false, 0, "")
+		return changed, fs.holdPending(false, 0, "")
 	}
-	return nil
+	return changed, nil
 }
 
 // recoverFile does it for the file that data records recs are about and
@@ -447,8 +490,9 @@ func (fs *FS) recoverFile(recs []*Record, paths []string, clean bool) (damage, o
 	}
 
 	gen := recs[len(recs)-1].Gen
-	h, bm, err := fs.readMetaFile(ino)
+	h, words, err := fs.readMetaFile(ino)
 	all := false // all data in the file may be changed
+	sums := true // the checksums can be right
 	switch {
 	case err != nil && !errors.Is(err, os.ErrNotExist):
 		damage = fmt.Sprintf("the meta file of the changed file %q: %v", name, err)
@@ -460,27 +504,37 @@ func (fs *FS) recoverFile(recs []*Record, paths []string, clean bool) (damage, o
 		odd = fmt.Sprintf("the meta file of the changed file %q says that nothing is cached", name)
 		all = true
 		h.flags |= fData
-		h.gen, h.backingSize, bm = gen, st.Size, nil
+		h.gen, h.backingSize, words = gen, st.Size, nil
 		if h.flags&fSnap != 0 {
 			h.backingSize = h.snapSize
 		}
 	case h.gen != gen:
 		damage = fmt.Sprintf("the meta file of the changed file %q is of other data", name)
 		all = true
-		h.gen = gen
+		h.gen, sums = gen, false
+	case slices.ContainsFunc(words, impossible):
+		damage = fmt.Sprintf("the meta file of the changed file %q has blocks in a state that does not exist", name)
+		all = true
+	case h.torn, h.version != 2 && int64(h.nwords) != fs.numBlocks(st.Size):
+		odd = fmt.Sprintf("the meta file of the changed file %q does not fit its checksum or the file", name)
+		all = true
 	}
 	if h == nil || h.bt != bt {
 		// Its size in backing is not known either: not to be cut there.
-		h, bm, all = &metaHdr{flags: fData, bt: bt, gen: gen, backingSize: st.Size}, nil, true
+		h, words, all = &metaHdr{flags: fData, bt: bt, gen: gen, backingSize: st.Size}, nil, true
 	}
-	if !all && !clean {
+	if !clean {
 		// Written after the last change of the data, it knows all. Other
-		// changes of the inode count too, that does no harm.
+		// changes of the inode count too, that does no harm. After a power
+		// failure, it can be an old one with a new mtime. That has another
+		// ctime of the data in it.
 		var ms unix.Stat_t
-		if err := unix.Stat(fs.metaPath(ino), &ms); err != nil {
+		if err := unix.Stat(fs.metaPath(ino), &ms); err != nil && !os.IsNotExist(err) {
 			return damage, odd, err
 		}
-		all = unix.TimespecToNsec(ms.Mtim) <= unix.TimespecToNsec(st.Ctim)
+		ctime := unix.TimespecToNsec(st.Ctim)
+		all = all || unix.TimespecToNsec(ms.Mtim) <= ctime || h.dataCtime != 0 && h.dataCtime != ctime
+		sums = false
 	}
 	if !all {
 		return damage, odd, nil
@@ -493,15 +547,18 @@ func (fs *FS) recoverFile(recs []*Record, paths []string, clean bool) (damage, o
 		return damage, odd, fmt.Errorf("%q: %w", name, err)
 	}
 	defer unix.Close(fd)
-	bm, n := fs.changedBlocks(fd, st.Size, h, bm)
+	words, n := fs.changedBlocks(fd, st.Size, h, words, sums)
 	h.flags &^= fBlocks
+	// If it was just cut, what is beyond must not be fetched again.
+	h.backingSize = min(h.backingSize, st.Size)
 	if h.atime == 0 {
 		h.atime = time.Now().UnixNano()
 	}
 	if err := unix.Fdatasync(fd); err != nil {
 		return damage, odd, err
 	}
-	if err := fs.writeMetaFile(ino, encodeMeta(fs.bs, h, bm), true); err != nil {
+	h.dataCtime = 0
+	if err := fs.writeMeta(ino, h, words, nil, true); err != nil {
 		return damage, odd, err
 	}
 	fs.mcache.drop(ino)
@@ -511,39 +568,62 @@ func (fs *FS) recoverFile(recs []*Record, paths []string, clean bool) (damage, o
 	return damage, odd, nil
 }
 
-// changedBlocks returns the bitmap bm of the file fd with all blocks that
-// hold data marked as changed, and how many were not before.
-func (fs *FS) changedBlocks(fd int, size int64, h *metaHdr, bm []byte) ([]byte, int) {
+// changedBlocks returns words, those of the file fd, with all blocks that
+// hold data marked as changed, and how many were not before. sums: the
+// checksums are kept.
+func (fs *FS) changedBlocks(fd int, size int64, h *metaHdr, words []uint32, sums bool) ([]uint32, int) {
 	holes := fs.seesHoles()
 	d := dataMap{fd: fd, bs: int(fs.bs)}
-	blocks := fs.numBlocks(size)
-	out := make([]byte, (blocks+3)/4)
+	out := make([]uint32, fs.numBlocks(size))
 	n := 0
-	for b := int64(0); b < blocks; b++ {
-		v := getBits(bm, b)
-		if v == bNone {
-			// Zeros are data only if they cannot be a hole.
-			has := !d.hole(b)
-			if has && !holes {
-				has = !d.empty(b)
-			}
-			if has && holes && b*fs.bs < min(size, h.backingSize) {
-				// A block that is in backing is fetched as a whole.
-				// With a hole in it, cachefs was killed while it
-				// wrote the block, and nobody was told that it is
-				// written.
-				to, err := unix.Seek(fd, b*fs.bs, unix.SEEK_HOLE)
-				has = err != nil || to >= min((b+1)*fs.bs, size, h.backingSize)
-			}
-			if has {
-				v = bDirty
+	for i := range out {
+		b := int64(i)
+		w := wordAt(words, b)
+		if isCached(w) {
+			if wordState(w) != bDirty {
 				n++
 			}
-		} else if v != bDirty {
-			v = bDirty
+			if out[i] = bDirty; sums {
+				out[i] |= w & sumMask
+			}
+			continue
+		}
+		// Zeros are data only if they cannot be a hole.
+		has := !d.hole(b)
+		if has && !holes {
+			has = !d.empty(b)
+		}
+		if has && holes && w == 0 && b*fs.bs < min(size, h.backingSize) {
+			// A block that is in backing is fetched as a whole. With a
+			// hole in it, cachefs was killed while it wrote the block,
+			// and nobody was told that it is written.
+			to, err := unix.Seek(fd, b*fs.bs, unix.SEEK_HOLE)
+			has = err != nil || to >= min((b+1)*fs.bs, size, h.backingSize)
+		}
+		if has {
+			out[i] = bDirty
 			n++
 		}
-		putBits(out, b, v)
+	}
+	return out, n
+}
+
+// usableWords is for words of the file fd that do not fit the header, when
+// no change of the file is pending. The words with a checksum can be used,
+// since it tells if they are wrong. The others may be of blocks that are
+// not cached. It returns the new words and how many are not used.
+func (fs *FS) usableWords(fd int, size int64, words []uint32) ([]uint32, int) {
+	d := dataMap{fd: fd, bs: int(fs.bs)}
+	out := make([]uint32, fs.numBlocks(size))
+	n := 0
+	for i, w := range words[:min(len(words), len(out))] {
+		switch {
+		case w == 0:
+		case isCached(w) && hasSum(w), w == bDirty && !d.empty(int64(i)):
+			out[i] = w
+		default:
+			n++
+		}
 	}
 	return out, n
 }

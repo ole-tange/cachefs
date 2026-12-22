@@ -396,7 +396,7 @@ func (fs *FS) takeLRUSnap(use bool) (*lruSnap, error) {
 		fs.log.Printf("lru.snap not used (no clean unmount, or the cache was moved): reading all meta files")
 	}
 	removed := false
-	for _, p := range []string{fs.cleanPath(), fs.lruSnapPath(), fs.lruSnapPath() + ".tmp"} {
+	for _, p := range []string{fs.cleanPath(), fs.manifestPath(), fs.lruSnapPath(), fs.lruSnapPath() + ".tmp"} {
 		err := os.Remove(p)
 		if err == nil {
 			removed = true
@@ -441,8 +441,8 @@ func (fs *FS) writeLRUSnap() error {
 	if err != nil {
 		return err
 	}
-	if err := syncDir(fs.cfg.CacheDir); err != nil {
-		return err
+	if err := fs.writeManifest(); err != nil {
+		return fmt.Errorf("manifest: %w", err)
 	}
 	for _, p := range []string{fs.lateCleanPath(), fs.cleanPath()} {
 		f, err := os.OpenFile(p, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0600)

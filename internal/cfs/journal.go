@@ -7,6 +7,7 @@ package cfs
 import (
 	"bufio"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -143,8 +144,7 @@ func (r *Record) UnmarshalJSON(b []byte) error {
 type Journal struct {
 	mu      sync.Mutex
 	cond    *sync.Cond
-	f       *os.File
-	w       *bufio.Writer
+	f       *os.File // nil: only loaded
 	posPath string
 	path    string
 	nextSeq uint64
@@ -155,7 +155,7 @@ type Journal struct {
 	renames int
 	// dataPend counts the data records per inode not popped yet.
 	dataPend map[uint64]int
-	dirtyW   bool         // buffered data not yet written+fsynced
+	dirtyW   bool         // lines not yet fsynced
 	writes   atomic.Int64 // changes of the journal files
 	closing  bool         // WaitChange returns at once
 	merged   int64        // records saved by compaction
@@ -169,6 +169,14 @@ type Journal struct {
 	// not applied again after a restart.
 	doneF    *os.File
 	donePath string
+
+	// chain is the checksum of the last line, size that of the file. torn:
+	// there is half a line after it, from a write that failed. late: new
+	// versions of records that could not be written yet (seal.go).
+	chain uint32
+	size  int64
+	torn  bool
+	late  [][]byte
 }
 
 // OpenJournal loads the journal in dir and makes it ready for appending.
@@ -194,7 +202,6 @@ func OpenJournal(dir string) (*Journal, error) {
 	if err != nil {
 		return nil, err
 	}
-	j.w = bufio.NewWriterSize(j.f, 256<<10)
 	return j, nil
 }
 
@@ -207,7 +214,7 @@ func loadJournal(dir string) (*Journal, error) {
 	}
 	j.cond = sync.NewCond(&j.mu)
 	if b, err := os.ReadFile(j.posPath); err == nil {
-		v, err := strconv.ParseUint(strings.TrimSpace(string(b)), 10, 64)
+		v, _, err := openNum(strings.TrimSpace(string(b)), " ")
 		if err != nil {
 			return nil, fmt.Errorf("bad journal.pos: %v", err)
 		}
@@ -217,27 +224,19 @@ func loadJournal(dir string) (*Journal, error) {
 	}
 	j.nextSeq = j.applied + 1
 	j.donePath = filepath.Join(dir, "journal.done")
-	doneSet := map[uint64]bool{}
-	if b, err := os.ReadFile(j.donePath); err == nil {
-		for _, l := range strings.Fields(string(b)) {
-			if v, err := strconv.ParseUint(l, 10, 64); err == nil {
-				doneSet[v] = true
-				// A new record must not get a number that counts as
-				// done.
-				j.nextSeq = max(j.nextSeq, v+1)
-			}
-		}
-	}
 
 	// Load records not yet applied. A torn last line (crash in the
 	// middle of an append) is ignored.
 	bySeq := map[uint64]int{}
+	sealed := false // the lines have checksums
 	if f, err := os.Open(j.path); err == nil {
 		sc := bufio.NewScanner(f)
 		sc.Buffer(make([]byte, 1<<20), 1<<26)
 		for sc.Scan() {
 			var r Record
-			if err := json.Unmarshal(sc.Bytes(), &r); err != nil {
+			line, ck := openLine(sc.Bytes())
+			sealed = sealed || ck.sealed
+			if sealed && !ck.good || json.Unmarshal(line, &r) != nil {
 				break
 			}
 			if r.Seq >= j.nextSeq {
@@ -269,11 +268,12 @@ func loadJournal(dir string) (*Journal, error) {
 		}
 		f.Close()
 	}
+	done := j.readDone(sealed)
 	// Compact what is left from the last run.
 	loaded := j.pending
 	j.pending = nil
-	for _, r := range loaded {
-		if r.Op == OpNoop || doneSet[r.Seq] {
+	for i, r := range loaded {
+		if r.Op == OpNoop || done[i] {
 			continue
 		}
 		if !j.compact(r) {
@@ -293,6 +293,64 @@ func loadJournal(dir string) (*Journal, error) {
 	return j, nil
 }
 
+// readDone tells which of the pending records are done, by journal.done.
+// sealed: its lines have checksums. Then one without was torn in a crash.
+func (j *Journal) readDone(sealed bool) []bool {
+	done := make([]bool, len(j.pending))
+	b, err := os.ReadFile(j.donePath)
+	if err != nil {
+		return done
+	}
+	seqs := map[uint64]bool{}
+	for _, l := range strings.Fields(string(b)) {
+		if v, has, err := openNum(l, ":"); err == nil && (has || !sealed) {
+			seqs[v] = true
+			// A new record must not get a number that counts as done.
+			j.nextSeq = max(j.nextSeq, v+1)
+		}
+	}
+	// Records about the same paths or the same file are applied in order.
+	// So if one is done, the older ones are too, also if their lines are
+	// lost. Doing them again would undo it: an unlink before a create.
+	paths, above, inos := map[string]bool{}, map[string]bool{}, map[uint64]bool{}
+	related := func(p string) bool {
+		if paths[p] || above[p] {
+			return true
+		}
+		for p != "" {
+			if p = parentPath(p); paths[p] {
+				return true
+			}
+		}
+		return false
+	}
+	add := func(p string) {
+		paths[p] = true
+		for p != "" {
+			p = parentPath(p)
+			above[p] = true
+		}
+	}
+	for i := len(done) - 1; i >= 0 && len(seqs) > 0; i-- {
+		r := j.pending[i]
+		if !seqs[r.Seq] && (r.Op == OpNoop || !related(r.P) && (r.P2 == "" || !related(r.P2)) && !inos[r.Ino]) {
+			continue
+		}
+		done[i] = true
+		if r.Op == OpNoop {
+			continue
+		}
+		add(r.P)
+		if r.P2 != "" {
+			add(r.P2)
+		}
+		if r.Ino != 0 {
+			inos[r.Ino] = true
+		}
+	}
+	return done
+}
+
 // writeTo writes the pending records to a new file at path and fsyncs
 // it.
 func (j *Journal) writeTo(path string) error {
@@ -302,12 +360,14 @@ func (j *Journal) writeTo(path string) error {
 	}
 	defer f.Close()
 	w := bufio.NewWriter(f)
+	j.chain, j.size = 0, 0
 	for _, r := range j.pending {
 		// What compaction at load cancelled is not written at all.
 		r.Cancel, r.X = nil, nil
 		b, _ := json.Marshal(r)
+		b, j.chain = sealLine(b, j.chain)
 		w.Write(b)
-		w.WriteByte('\n')
+		j.size += int64(len(b))
 	}
 	if err := w.Flush(); err != nil {
 		return err
@@ -333,13 +393,12 @@ func (j *Journal) Append(r *Record) error {
 	if err != nil {
 		return err
 	}
-	j.w.Write(b)
-	j.w.WriteByte('\n')
-	if err := j.w.Flush(); err != nil {
+	if err := j.writeLate(); err != nil {
 		return err
 	}
-	j.dirtyW = true
-	j.writes.Add(1)
+	if err := j.writeLine(b); err != nil {
+		return err
+	}
 	j.pending = append(j.pending, r)
 	if r.Op == OpData {
 		if j.dataPend == nil {
@@ -829,23 +888,47 @@ func strictlyBelow(p, d string) bool {
 }
 
 // rewrite appends a new version of an already written record; the
-// loader keeps the last version of each seq. Caller holds j.mu.
+// loader keeps the last version of each seq. If it cannot be written, that
+// is tried again before the next line. Caller holds j.mu.
 func (j *Journal) rewrite(r *Record) {
-	b, _ := json.Marshal(r)
-	j.rewriteRaw(append(b, '\n'))
-}
-
-// rewriteRaw writes lines of rewritten records. The writer's buffer is
-// empty here (every write is flushed at once), so this is a single
-// write. Caller holds j.mu.
-func (j *Journal) rewriteRaw(b []byte) {
-	if j.w == nil {
+	if j.f == nil {
 		return // loading; the journal is rewritten afterwards
 	}
-	j.w.Write(b)
-	j.w.Flush()
+	b, _ := json.Marshal(r)
+	j.late = append(j.late, b)
+	j.writeLate()
+}
+
+func (j *Journal) writeLate() error {
+	for len(j.late) > 0 {
+		if err := j.writeLine(j.late[0]); err != nil {
+			return err
+		}
+		j.late = j.late[1:]
+	}
+	return nil
+}
+
+// writeLine appends a line, given without its "ck", in one write. Caller
+// holds j.mu.
+func (j *Journal) writeLine(b []byte) error {
+	if j.torn {
+		// No line may follow half a line: it would be lost with it.
+		if err := j.f.Truncate(j.size); err != nil {
+			return err
+		}
+		j.torn = false
+	}
+	b, own := sealLine(b, j.chain)
+	if _, err := j.f.Write(b); err != nil {
+		j.torn = j.f.Truncate(j.size) != nil
+		return err
+	}
+	j.chain = own
+	j.size += int64(len(b))
 	j.dirtyW = true
 	j.writes.Add(1)
+	return nil
 }
 
 // Next picks the oldest record that can be applied now: it is idle,
@@ -946,7 +1029,7 @@ func (j *Journal) Done(r *Record, err error, backoff time.Duration) error {
 			}
 			j.doneF = f
 		}
-		if _, err := fmt.Fprintf(j.doneF, "%d\n", r.Seq); err != nil {
+		if _, err := fmt.Fprintln(j.doneF, sealNum(r.Seq, ":")); err != nil {
 			return err
 		}
 	}
@@ -969,15 +1052,16 @@ func (j *Journal) Done(r *Record, err error, backoff time.Duration) error {
 	if !popped {
 		return nil
 	}
-	if err := writeFileAtomic(j.posPath, []byte(strconv.FormatUint(j.applied, 10)+"\n")); err != nil {
+	if err := writeFileAtomic(j.posPath, []byte(sealNum(j.applied, " ")+"\n")); err != nil {
 		return err
 	}
 	if len(j.pending) == 0 {
 		// Everything is applied; start over with empty files.
-		j.w.Flush()
+		j.late = nil
 		if err := j.f.Truncate(0); err != nil {
 			return err
 		}
+		j.chain, j.size, j.torn = 0, 0, false
 		if j.doneF != nil {
 			j.doneF.Truncate(0)
 		}
@@ -1010,11 +1094,11 @@ func (j *Journal) Merged() int64 {
 func (j *Journal) Sync() error {
 	j.mu.Lock()
 	defer j.mu.Unlock()
+	if err := j.writeLate(); err != nil {
+		return err
+	}
 	if !j.dirtyW {
 		return nil
-	}
-	if err := j.w.Flush(); err != nil {
-		return err
 	}
 	if err := j.f.Sync(); err != nil {
 		return err
@@ -1293,12 +1377,10 @@ func (j *Journal) Shutdown() {
 func (j *Journal) Close() error {
 	j.mu.Lock()
 	defer j.mu.Unlock()
-	j.w.Flush()
-	j.f.Sync()
 	if j.doneF != nil {
 		j.doneF.Close()
 	}
-	return j.f.Close()
+	return errors.Join(j.writeLate(), j.f.Sync(), j.f.Close())
 }
 
 // replacePrefix replaces the path prefix old with new in p, if p is old

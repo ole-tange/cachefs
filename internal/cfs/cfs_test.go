@@ -34,6 +34,11 @@ type env struct {
 	fs    *FS
 	srv   *fuse.Server
 	cfg   Config
+
+	// spoiled: the test has damaged data or checksums in the cache.
+	// unsummed: not all blocks have a checksum, because they are from an
+	// older version or a crash.
+	spoiled, unsummed bool
 }
 
 func newEnv(t *testing.T, cfg Config) *env {
@@ -115,7 +120,13 @@ func (e *env) unmount() {
 	}
 	e.srv.Wait()
 	e.fs.Stop()
+	if n := e.fs.sumErrors.Load(); n != 0 && !e.spoiled {
+		e.t.Errorf("%d blocks did not fit their checksum", n)
+	}
 	e.srv, e.fs = nil, nil
+	if e.exists("clean") && !e.spoiled {
+		e.checkSums()
+	}
 }
 
 func (e *env) m(p string) string { return filepath.Join(e.mnt, p) }
@@ -1143,18 +1154,9 @@ func TestNewBackingInodeAcrossMountsKeepsCache(t *testing.T) {
 	if b, _ := os.ReadFile(e.m("vid")); !bytes.Equal(b, data) {
 		t.Fatal("first read differs")
 	}
-	var cst unix.Stat_t
-	must(t, unix.Lstat(filepath.Join(e.cache, "data/vid"), &cst))
-	mp := e.fs.metaPath(cst.Ino)
 	e.unmount()
 	// Pretend the backing had another inode number in the last mount.
-	f, err := os.OpenFile(mp, os.O_RDWR, 0)
-	must(t, err)
-	var buf [8]byte
-	f.ReadAt(buf[:], 224)
-	buf[0] ^= 0x55
-	f.WriteAt(buf[:], 224)
-	f.Close()
+	e.patchMeta("vid", func(buf []byte) { buf[224] ^= 0x55 })
 	e.mount()
 	before := e.fetched()
 	if b, _ := os.ReadFile(e.m("vid")); !bytes.Equal(b, data) {

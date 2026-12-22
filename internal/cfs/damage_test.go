@@ -23,16 +23,6 @@ func (e *env) newErr(force bool) error {
 	return err
 }
 
-func (e *env) journal() string {
-	b, err := os.ReadFile(filepath.Join(e.cache, "journal"))
-	must(e.t, err)
-	return string(b)
-}
-
-func (e *env) setJournal(s string) {
-	must(e.t, os.WriteFile(filepath.Join(e.cache, "journal"), []byte(s), 0600))
-}
-
 // Every kind of damage to the journal: mounting is refused and changes
 // neither the journal nor backing. With --force it mounts, keeps the
 // damaged journal, and writes nothing before resume.
@@ -97,7 +87,7 @@ func TestDamagedJournal(t *testing.T) {
 			if len(kept) != 1 {
 				t.Fatalf("kept: %q", kept)
 			}
-			if b, _ := os.ReadFile(kept[0]); string(b) != bad {
+			if b, _ := os.ReadFile(kept[0]); plainJournal(b) != bad {
 				t.Error("the kept journal is another one")
 			}
 			// Sound and still held at the next mount.
@@ -179,11 +169,9 @@ func (e *env) changedFile() (ino uint64, want []byte) {
 // kept and held, and reaches backing after resume.
 func TestDamagedMetaOfChangedFile(t *testing.T) {
 	flip := func(off int, bit byte) func(t *testing.T, e *env, meta string) {
-		return func(t *testing.T, e *env, meta string) {
-			b, err := os.ReadFile(meta)
-			must(t, err)
-			b[off] ^= bit
-			must(t, os.WriteFile(meta, b, 0600))
+		return func(t *testing.T, e *env, _ string) {
+			// The checksum is right, so that is not what tells.
+			e.patchMeta("f", func(b []byte) { b[off] ^= bit })
 		}
 	}
 	for name, damage := range map[string]func(t *testing.T, e *env, meta string){
@@ -204,6 +192,7 @@ func TestDamagedMetaOfChangedFile(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			e := newEnv(t, Config{})
 			ino, want := e.changedFile()
+			e.unsummed = true // the changed blocks are not read to make them
 			old, err := os.ReadFile(e.b("f"))
 			must(t, err)
 			damage(t, e, filepath.Join(e.cache, "meta", fmt.Sprintf("%03x/%x", ino&0xfff, ino)))
@@ -255,14 +244,11 @@ func TestDamagedPathInJournal(t *testing.T) {
 // Damaged sizes of a file without changes: it is fetched again, and an
 // append does not write zeros to backing.
 func TestDamagedSizeOfCleanFile(t *testing.T) {
-	for name, damage := range map[string]func(t *testing.T, data, meta string){
-		"backing size": func(t *testing.T, data, meta string) {
-			b, err := os.ReadFile(meta)
-			must(t, err)
-			binary.LittleEndian.PutUint64(b[16:], 4096)
-			must(t, os.WriteFile(meta, b, 0600))
+	for name, damage := range map[string]func(t *testing.T, e *env){
+		"backing size": func(t *testing.T, e *env) {
+			e.patchMeta("f", func(b []byte) { binary.LittleEndian.PutUint64(b[16:], 4096) })
 		},
-		"data cut": func(t *testing.T, data, meta string) { must(t, os.Truncate(data, 4096)) },
+		"data cut": func(t *testing.T, e *env) { must(t, os.Truncate(filepath.Join(e.cache, "data/f"), 4096)) },
 	} {
 		t.Run(name, func(t *testing.T) {
 			e := newEnv(t, Config{ReadAhead: 0})
@@ -274,10 +260,7 @@ func TestDamagedSizeOfCleanFile(t *testing.T) {
 			f.Read(make([]byte, 100))
 			f.Close()
 			e.unmount()
-			data := filepath.Join(e.cache, "data/f")
-			var st unix.Stat_t
-			must(t, unix.Stat(data, &st))
-			damage(t, data, filepath.Join(e.cache, "meta", fmt.Sprintf("%03x/%x", st.Ino&0xfff, st.Ino)))
+			damage(t, e)
 			e.mount()
 			f, err = os.OpenFile(e.m("f"), os.O_WRONLY|os.O_APPEND, 0)
 			must(t, err)

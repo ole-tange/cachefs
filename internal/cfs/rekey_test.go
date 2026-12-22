@@ -437,6 +437,7 @@ func TestRekeyAfterOlderVersion(t *testing.T) {
 			e.unmount()
 			testHookNoRekey = true
 			defer func() { testHookNoRekey = false }()
+			e.spoiled = true // the meta files are of other files
 			if !identity {
 				e.olderVersion()
 			}
@@ -464,6 +465,7 @@ func TestRekeyAfterOlderVersion(t *testing.T) {
 			must(t, os.WriteFile(e.m("new/more"), []byte("more"), 0644))
 			e.unmount()
 			testHookNoRekey = false
+			e.spoiled = false
 			e.olderVersion()
 			if identity {
 				must(t, os.WriteFile(filepath.Join(e.cache, "identity"), id, 0600))
@@ -729,20 +731,7 @@ func TestRekeyLiveCopy(t *testing.T) {
 			copyCache(t, e.cache, to)
 			e.unmount()
 			e.cache = to
-			p := filepath.Join(to, "journal")
-			b, err := os.ReadFile(p)
-			must(t, err)
-			var keep string
-			for _, l := range strings.SplitAfter(string(b), "\n") {
-				lost := false
-				for _, op := range c.drop {
-					lost = lost || strings.Contains(l, `"o":"`+op+`"`)
-				}
-				if !lost {
-					keep += l
-				}
-			}
-			must(t, os.WriteFile(p, []byte(keep), 0600))
+			e.dropRecords(c.drop...)
 			// Clean data in a live copy can be anything.
 			e.spoil("clean")
 
@@ -859,7 +848,7 @@ func TestRekeyUnplaced(t *testing.T) {
 	must(t, os.WriteFile(e.m("f"), []byte("only here"), 0644))
 	e.unmount()
 	e.move(copyCmd("cp", "-r", "--preserve=mode,ownership,timestamps"))
-	must(t, os.Truncate(filepath.Join(e.cache, "journal"), 0))
+	e.setJournal("")
 	e.mount()
 	es, err := os.ReadDir(filepath.Join(e.cache, "unplaced"))
 	must(t, err)
@@ -890,6 +879,7 @@ func TestRekeyLostMeta(t *testing.T) {
 	e.fs.evictIfNeeded()
 	e.unmount()
 	ino := statOf(t, filepath.Join(e.cache, "data/f")).Ino
+	e.unsummed = true // the meta file is lost
 	e.move(copyCmd("cp", "-a"))
 	for _, suf := range []string{"", ".d"} {
 		must(t, os.Remove(filepath.Join(e.cache, "meta", fmt.Sprintf("%03x", ino&0xfff), fmt.Sprintf("%x%s", ino, suf))))

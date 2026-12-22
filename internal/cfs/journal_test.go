@@ -470,12 +470,13 @@ func boolInt(b bool) int {
 	return 0
 }
 
-// journalLines returns the lines of the journal file in dir.
+// journalLines returns the lines of the journal file in dir, without their
+// checksums.
 func journalLines(t *testing.T, dir string) []string {
 	t.Helper()
 	b, err := os.ReadFile(filepath.Join(dir, "journal"))
 	must(t, err)
-	return strings.Split(strings.TrimSuffix(string(b), "\n"), "\n")
+	return strings.Split(strings.TrimSuffix(plainJournal(b), "\n"), "\n")
 }
 
 // Journals written without compaction (older versions) are compacted

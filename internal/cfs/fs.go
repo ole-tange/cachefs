@@ -9,6 +9,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -228,6 +229,16 @@ type FS struct {
 	ckptKick           chan struct{}
 	lingering          int // closed states waiting for their meta (statesMu)
 
+	// forced: the journal was damaged and --force was given.
+	forced bool
+
+	// Blocks that did not fit their checksum, and the changed files among
+	// them (badMu).
+	sumErrors atomic.Int64
+	badMu     sync.Mutex
+	badFiles  map[uint64]bool
+	bufs      sync.Pool // of *[]byte, see getBuf
+
 	validMu   sync.Mutex
 	validated map[uint64]bool
 	// adopted: cache files with several names from an earlier mount
@@ -300,6 +311,7 @@ func New(cfg Config) (*FS, error) {
 		log:         cfg.Logger,
 		states:      map[uint64]*fileState{},
 		validated:   map[uint64]bool{},
+		badFiles:    map[uint64]bool{},
 		adopted:     map[uint64]bool{},
 		lru:         newLRU(cfg.ExtentBlocks),
 		stop:        make(chan struct{}),
@@ -317,7 +329,11 @@ func New(cfg Config) (*FS, error) {
 		return nil, fmt.Errorf("rekey: %w", err)
 	}
 	// Before anything reads the journal.
-	if err := fs.checkJournal(); err != nil {
+	var m *manifest
+	if !rekeyed { // else the journal is another one now
+		m = fs.readManifest()
+	}
+	if err := fs.checkJournal(m); err != nil {
 		return nil, err
 	}
 	for _, d := range []string{fs.dataDir, fs.metaDir, fs.linksDir} {
@@ -376,6 +392,12 @@ func New(cfg Config) (*FS, error) {
 
 	if _, err := os.Stat(fs.pausePath()); err == nil {
 		fs.paused.Store(true)
+	} else if m != nil && m.Paused {
+		fs.log.Printf("CACHE/paused is lost: paused again")
+		if err := writeFileAtomic(fs.pausePath(), []byte("paused\n")); err != nil {
+			return nil, err
+		}
+		fs.paused.Store(true)
 	}
 	if !fs.isListed("") && !(rekeyed && (fs.isRoot || fs.hasMeta(""))) {
 		// Fresh cache: the root gets the attributes of the backing root.
@@ -411,8 +433,14 @@ func New(cfg Config) (*FS, error) {
 		return nil, fmt.Errorf("migrate meta: %w", err)
 	}
 	if !rekeyed && !testHookNoRekey { // that looked at every file already
-		if err := fs.recoverChanged(snap != nil); err != nil {
+		changed, err := fs.recoverChanged(snap != nil)
+		if err != nil {
 			return nil, fmt.Errorf("pending changes: %w", err)
+		}
+		if changed || fs.forced {
+			// Its counts are wrong now, or scanMeta is to tell which
+			// changes the journal has lost.
+			snap = nil
 		}
 	}
 	if err := fs.loadHold(); err != nil {
@@ -458,7 +486,11 @@ func New(cfg Config) (*FS, error) {
 //
 //	1, 2  not written down: versions before 20261252
 //	3     identity, hold and rekey; names in the journal as bytes
-const cacheFormat = 3
+//	4     checksums in the meta files and the journal
+const cacheFormat = 4
+
+// formatSince is the version that this format came with.
+const formatSince = 20261257
 
 // checkFormat refuses a cache of a newer format or another block size,
 // and otherwise notes our format, before anything in the cache changes.
@@ -473,7 +505,7 @@ func (fs *FS) checkFormat() error {
 		return err
 	}
 	have := strings.TrimSpace(string(b))
-	want := fmt.Sprintf("%d (cache format %d: needs cachefs 20261252 or newer)", fs.bs, cacheFormat)
+	want := fmt.Sprintf("%d (cache format %d: needs cachefs %d or newer)", fs.bs, cacheFormat, formatSince)
 	if err == nil && have != want {
 		size, more, _ := strings.Cut(have, " ")
 		if more != "" {
@@ -519,9 +551,10 @@ func (fs *FS) scanMeta() error {
 	type ent struct {
 		ino   uint64
 		atime int64
-		bm    []byte
+		exts  [][2]int64 // runs of extents with cached blocks
 	}
 	var ents []ent
+	lost := 0
 	dirs, err := os.ReadDir(fs.metaDir)
 	if err != nil {
 		return err
@@ -561,32 +594,84 @@ func (fs *FS) scanMeta() error {
 			if _, err := fmt.Sscanf(name, "%x", &ino); err != nil {
 				continue
 			}
-			h, bm, err := fs.readMetaFile(ino)
+			h, words, err := fs.readMetaFile(ino)
 			if err != nil {
 				continue
 			}
 			if h.flags&fData == 0 {
 				continue
 			}
-			if fs.linkIno(ino) != ino {
+			var s unix.Stat_t
+			if unix.Lstat(fs.linkPath(ino), &s) != nil || s.Ino != ino {
 				continue
 			}
-			ents = append(ents, ent{ino, h.atime, bm})
+			words = fs.tidyFile(ino, h, words, &s)
+			if hasState(words, bDirty) && !fs.j.HasData(ino) {
+				lost++
+			}
+			fs.accountWords(words, 1)
+			e := ent{ino: ino, atime: h.atime}
+			for b, w := range words {
+				if !isCached(w) {
+					continue
+				}
+				x := int64(b) / fs.lru.extBlocks
+				if n := len(e.exts) - 1; n < 0 || e.exts[n][1] < x {
+					e.exts = append(e.exts, [2]int64{x, x + 1})
+				} else if e.exts[n][1] == x {
+					e.exts[n][1]++
+				}
+			}
+			ents = append(ents, e)
 		}
+	}
+	if lost > 0 {
+		fs.log.Printf("%d files have changes that the journal does not know: they stay in the cache only", lost)
 	}
 	// Oldest first, so the newest end up at the front of the LRU.
 	sortSlice(ents, func(a, b ent) bool { return a.atime < b.atime })
 	for _, e := range ents {
-		fs.accountBitmap(e.bm, 1)
-		for i, by := range e.bm {
-			for k := 0; k < 4; k++ {
-				if int(by>>(k*2))&3 != bNone {
-					fs.lru.touch(e.ino, int64(i*4+k))
-				}
+		for _, r := range e.exts {
+			for x := r[0]; x < r[1]; x++ {
+				fs.lru.touch(e.ino, x*fs.lru.extBlocks)
 			}
 		}
 	}
 	return nil
+}
+
+// tidyFile is for a file that cachefs may have been killed while it
+// changed: data that is not in the cache according to words is removed. If
+// it stayed, it would count as changed after another crash
+// (changedBlocks). st is the stat of the data file. It returns the words
+// that can be used. Files with pending changes are left alone.
+func (fs *FS) tidyFile(ino uint64, h *metaHdr, words []uint32, st *unix.Stat_t) []uint32 {
+	odd := h.torn || slices.ContainsFunc(words, impossible)
+	var cached int64
+	for _, w := range words {
+		if isCached(w) {
+			cached += fs.bs
+		}
+	}
+	if fs.j.HasData(ino) || !odd && st.Blocks*512 <= (min(cached, st.Size)+4095)&^4095 {
+		return words
+	}
+	fd, err := unix.Open(fs.linkPath(ino), unix.O_RDWR|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return words
+	}
+	defer unix.Close(fd)
+	if odd {
+		n := 0
+		words, n = fs.usableWords(fd, st.Size, words)
+		fs.log.Printf("the meta file of inode %d does not fit its checksum: %d blocks are not used", ino, n)
+		if err := fs.writeMeta(ino, h, words, nil, true); err != nil {
+			fs.log.Printf("write meta of ino %d: %v", ino, err)
+			return words
+		}
+	}
+	fs.punchFile(fd, st, words)
+	return words
 }
 
 // Paths.
@@ -761,7 +846,13 @@ func (fs *FS) checkpoint(syncAll bool) bool {
 		sts = append(sts, st)
 	}
 	fs.statesMu.Unlock()
+	// While all is written to backing, an upload makes the checksum of what
+	// it reads anyway.
+	uploads := fs.forceFlush.Load() > 0 && !syncAll
 	for _, st := range sts {
+		if !uploads {
+			st.makeSums(syncAll || st.opens.Load() == 0)
+		}
 		st.mu.Lock()
 		if err := st.persistLocked(syncAll); err != nil {
 			fs.log.Printf("persist meta of ino %d: %v", st.ino, err)

@@ -17,6 +17,15 @@ func sortSlice[T any](s []T, less func(a, b T) bool) {
 	sort.SliceStable(s, func(i, j int) bool { return less(s[i], s[j]) })
 }
 
+func allZero(b []byte) bool {
+	for _, x := range b {
+		if x != 0 {
+			return false
+		}
+	}
+	return true
+}
+
 func asPathErr(err error, pe **os.PathError) bool { return errors.As(err, pe) }
 func asLinkErr(err error, le **os.LinkError) bool { return errors.As(err, le) }
 

@@ -277,7 +277,7 @@ func (fs *FS) linksMoved(limit int64) string {
 			return false
 		}
 		if n <= linksChecked {
-			h, err := readMetaHdr(strings.TrimSuffix(path, ".d"), fs.bs)
+			h, err := readHeaderAt(strings.TrimSuffix(path, ".d"), ino, fs.bs)
 			if err == nil && h.bt.ns() != now.Born {
 				why.Store(fmt.Sprintf("inode %d is another file than before", ino))
 				return false
@@ -296,7 +296,7 @@ func (fs *FS) linksMoved(limit int64) string {
 	var st unix.Stat_t
 	bt, err := lstatx(fs.dataDir, &st)
 	if err == nil {
-		if h, err := readMetaHdr(fs.metaPath(st.Ino), fs.bs); err == nil && h.bt == bt {
+		if h, err := fs.readHeader(st.Ino); err == nil && h.bt == bt {
 			return ""
 		}
 	}
@@ -315,7 +315,7 @@ func (fs *FS) journalMoved() (string, error) {
 		return "", err
 	}
 	for _, r := range j.dataRecords() {
-		if h, err := readMetaHdr(fs.metaPath(r.Ino), fs.bs); err == nil && h.gen == r.Gen {
+		if h, err := fs.readHeader(r.Ino); err == nil && h.gen == r.Gen {
 			continue
 		}
 		for _, p := range j.NamesNow(r) {

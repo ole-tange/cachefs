@@ -12,6 +12,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -318,7 +319,7 @@ func (fs *FS) punchUncached() {
 		if err != nil {
 			return true
 		}
-		h, bm, err := fs.readMetaFile(ino)
+		h, words, err := fs.readMetaFile(ino)
 		if err != nil || h.flags&fData == 0 {
 			return true
 		}
@@ -331,29 +332,34 @@ func (fs *FS) punchUncached() {
 		if unix.Fstat(fd, &st) != nil {
 			return true
 		}
-		d := dataMap{fd: fd, bs: int(fs.bs)}
-		blocks := fs.numBlocks(st.Size)
-		punched := false
-		for b := int64(0); b < blocks; b++ {
-			n := int64(0)
-			for b+n < blocks && getBits(bm, b+n) == bNone && !d.hole(b+n) {
-				n++
-			}
-			if n == 0 {
-				continue
-			}
-			if err := unix.Fallocate(fd, unix.FALLOC_FL_PUNCH_HOLE|unix.FALLOC_FL_KEEP_SIZE, b*fs.bs, n*fs.bs); err != nil {
-				fs.log.Printf("rekey: punch hole ino %x: %v", st.Ino, err)
-				break
-			}
-			punched = true
-			b += n
-		}
-		if punched {
-			futimens(fd, []unix.Timespec{{Nsec: unix.UTIME_OMIT}, st.Mtim})
-		}
+		fs.punchFile(fd, &st, words)
 		return true
 	})
+}
+
+// punchFile does that for file fd with stat st.
+func (fs *FS) punchFile(fd int, st *unix.Stat_t, words []uint32) {
+	d := dataMap{fd: fd, bs: int(fs.bs)}
+	blocks := fs.numBlocks(st.Size)
+	punched := false
+	for b := int64(0); b < blocks; b++ {
+		n := int64(0)
+		for b+n < blocks && !isCached(wordAt(words, b+n)) && !d.hole(b+n) {
+			n++
+		}
+		if n == 0 {
+			continue
+		}
+		if err := unix.Fallocate(fd, unix.FALLOC_FL_PUNCH_HOLE|unix.FALLOC_FL_KEEP_SIZE, b*fs.bs, n*fs.bs); err != nil {
+			fs.log.Printf("punch hole ino %x: %v", st.Ino, err)
+			break
+		}
+		punched = true
+		b += n
+	}
+	if punched {
+		futimens(fd, []unix.Timespec{{Nsec: unix.UTIME_OMIT}, st.Mtim})
+	}
 }
 
 // rekeyDone removes rekey/. The commit goes first: without it the rest is
@@ -429,24 +435,26 @@ func (e *dataEnt) is(typ uint32) bool { return e.mode&unix.S_IFMT == typ }
 
 // oldMeta is a meta file as it was.
 type oldMeta struct {
-	h    *metaHdr
-	bm   []byte
-	link string // its ".d" file, "": no cached data
-	used bool
+	h     *metaHdr
+	words []uint32
+	link  string // its ".d" file, "": no cached data
+	used  bool
 }
 
 // newMeta is a meta file to be written.
 type newMeta struct {
-	ent  *dataEnt
-	h    metaHdr
-	bm   []byte
-	data string // a path of the file, for its new ".d" link; "": no cached data
+	ent   *dataEnt
+	h     metaHdr
+	words []uint32
+	data  string // a path of the file, for its new ".d" link; "": no cached data
 	// named: its names are known, by pending records or placeLone. queued: one is a data record.
 	named, queued bool
 	// rebuild: blocks that hold data but are not cached according to the
 	// meta file are local changes.
 	rebuild bool
 	dirty   bool
+	// odd: the words are not those that belong to the header or the file.
+	odd bool
 }
 
 // rekeyObj is an object that pending records are about.
@@ -604,7 +612,7 @@ func (r *rekeyer) readMetas() {
 			return true
 		}
 		o := &oldMeta{}
-		if o.h, o.bm, err = decodeMeta(buf, r.fs.bs); err != nil {
+		if o.h, o.words, err = decodeMeta(buf, key, r.fs.bs); err != nil {
 			return true
 		}
 		if o.h.flags&fData != 0 && pathExists(path+".d") {
@@ -650,11 +658,14 @@ func (r *rekeyer) matchFiles() {
 	}
 	for ino, ms := range byFile {
 		sortSlice(ms, func(a, b match) bool { return a.o.h.bt.ns() > b.o.h.bt.ns() })
-		m := &newMeta{ent: ms[0].ent, h: *ms[0].o.h, bm: ms[0].o.bm}
+		m := &newMeta{ent: ms[0].ent, h: *ms[0].o.h, words: ms[0].o.words}
 		for _, x := range ms[1:] {
 			r.merge(m, x.o)
 		}
 		for _, x := range ms {
+			o := x.o.h
+			m.odd = m.odd || o.torn || slices.ContainsFunc(x.o.words, impossible) ||
+				o.version == metaVersion && o.flags&fData != 0 && int64(o.nwords) != r.fs.numBlocks(m.ent.size)
 			if x.o.link != "" {
 				m.data = x.o.link
 				r.byGen[x.o.h.gen] = m
@@ -665,18 +676,6 @@ func (r *rekeyer) matchFiles() {
 		}
 		r.byIno[ino] = m
 	}
-}
-
-func getBits(bm []byte, b int64) int {
-	if b/4 >= int64(len(bm)) {
-		return bNone
-	}
-	return int(bm[b/4]>>((b%4)*2)) & 3
-}
-
-func putBits(bm []byte, b int64, v int) {
-	sh := uint((b % 4) * 2)
-	bm[b/4] = bm[b/4]&^(3<<sh) | byte(v)<<sh
 }
 
 // merge adds what the older meta file o of the same file knows to m.
@@ -703,21 +702,24 @@ func (r *rekeyer) merge(m *newMeta, o *oldMeta) {
 	// The older clean blocks are only clean if backing did not change in
 	// between.
 	same := o.h.flags&fSnap != 0 && o.h.snapMtime == m.h.snapMtime && o.h.snapCtime == m.h.snapCtime && o.h.snapSize == m.h.snapSize
-	bm := make([]byte, max(len(m.bm), len(o.bm)))
-	copy(bm, m.bm)
-	for b := int64(0); b < int64(len(o.bm))*4; b++ {
-		switch old := getBits(o.bm, b); {
-		case old == bDirty && getBits(bm, b) == bNone:
-			putBits(bm, b, bDirty)
+	words := make([]uint32, max(len(m.words), len(o.words)))
+	copy(words, m.words)
+	for b, w := range o.words {
+		if o.h.gen != m.h.gen {
+			w &^= sumMask // it covers the generation
+		}
+		switch old, now := wordState(w), wordState(words[b]); {
+		case old == bDirty && now == bNone:
+			words[b] = w
 			m.h.backingSize = min(m.h.backingSize, o.h.backingSize)
-		case old == bDirty && getBits(bm, b) == bClean && len(m.ent.paths) > 0:
+		case old == bDirty && now == bClean && len(m.ent.paths) > 0:
 			// The older version has fetched the block over the change.
 			r.doubt(m.ent.paths[0])
-		case old == bClean && same && getBits(bm, b) == bNone:
-			putBits(bm, b, bClean)
+		case old == bClean && same && now == bNone:
+			words[b] = w
 		}
 	}
-	m.bm = bm
+	m.words = words
 }
 
 // matchRecords finds the objects that the pending records are about, and
@@ -914,7 +916,7 @@ func (r *rekeyer) placeLone() {
 	type key struct{ size, mtime int64 }
 	lone := map[key][]*newMeta{}
 	for _, m := range r.byIno {
-		if m.ent.lone && !m.named && m.h.flags&fData != 0 && !hasBits(m.bm, bDirty) {
+		if m.ent.lone && !m.named && m.h.flags&fData != 0 && !hasState(m.words, bDirty) {
 			k := key{m.ent.size, m.ent.mtime}
 			lone[k] = append(lone[k], m)
 		}
@@ -976,7 +978,7 @@ func (r *rekeyer) sameData(m *newMeta, e *dataEnt, full bool) bool {
 	}
 	abuf, bbuf := make([]byte, n), make([]byte, n)
 	for i := int64(0); i < blocks; i++ {
-		if getBits(m.bm, i) == bNone {
+		if !isCached(wordAt(m.words, i)) {
 			continue
 		}
 		if a.hole(i) != b.hole(i) {
@@ -1042,7 +1044,7 @@ func (r *rekeyer) findHoles(m *newMeta) error {
 	}
 	defer unix.Close(d.fd)
 	for b := int64(0); b < blocks && !r.dense.Load(); b++ {
-		if getBits(m.bm, b) != bNone {
+		if isCached(wordAt(m.words, b)) {
 			continue
 		}
 		if d.hole(b) {
@@ -1062,7 +1064,7 @@ func (r *rekeyer) findHoles(m *newMeta) error {
 // file was not copied as a sparse one. That copy may have been copied
 // again, so all files are the same age now.
 func (r *rekeyer) checkBlocks(m *newMeta) error {
-	if m.h.flags&fData == 0 || m.ent.lone && !m.named && !hasBits(m.bm, bDirty) {
+	if m.h.flags&fData == 0 || m.ent.lone && !m.named && !hasState(m.words, bDirty) {
 		return nil
 	}
 	d, blocks, err := r.openData(m)
@@ -1088,26 +1090,41 @@ func (r *rekeyer) checkBlocks(m *newMeta) error {
 	// Zeros in a changed block may have been written, or the data is
 	// missing. A local change sets the mtime, so rsync has seen it.
 	sure := r.whole && born >= r.since
-	bm := make([]byte, (blocks+3)/4)
-	doubt := false
-	for b := int64(0); b < blocks; b++ {
-		v := getBits(m.bm, b)
-		switch {
+	words := make([]uint32, blocks)
+	// Words that are damaged, or were copied while they were written, and
+	// changes are pending: any block with data may be one.
+	lost := m.odd && m.queued
+	doubt := lost
+	for i := range words {
+		b := int64(i)
+		w := wordAt(m.words, b)
+		switch v := wordState(w); {
+		case lost && missing(b):
+			w = 0
+		case lost && r.whole:
+			w = bDirty | w&sumMask
+		case lost:
+			w = bDirty
+		case m.odd && !(isCached(w) && hasSum(w) || v == bDirty && !missing(b)):
+			w = 0
 		case v == bClean:
 			if !believe || missing(b) {
-				v = bNone
+				w = 0
 				r.dropped.Add(1)
 			}
 		case v == bDirty:
 			doubt = doubt || !sure && d.empty(b)
+			if !r.whole {
+				w = bDirty // the data may be newer than its checksum
+			}
 		case m.rebuild && !d.empty(b):
-			v = bDirty
+			w = bDirty
 		}
-		putBits(bm, b, v)
-		m.dirty = m.dirty || v == bDirty
+		words[i] = w
+		m.dirty = m.dirty || wordState(w) == bDirty
 	}
-	for b := blocks; b < int64(len(m.bm))*4; b++ {
-		doubt = doubt || getBits(m.bm, b) == bDirty
+	if n := int64(len(m.words)); n > blocks {
+		doubt = doubt || hasState(m.words[blocks:], bDirty)
 	}
 	if doubt {
 		name := m.data
@@ -1116,7 +1133,7 @@ func (r *rekeyer) checkBlocks(m *newMeta) error {
 		}
 		r.doubt(name)
 	}
-	m.bm = bm
+	m.words = words
 	return nil
 }
 
@@ -1168,15 +1185,6 @@ func (d *dataMap) empty(b int64) bool {
 		}
 	}
 	return true
-}
-
-func hasBits(bm []byte, v int) bool {
-	for b := int64(0); b < int64(len(bm))*4; b++ {
-		if getBits(bm, b) == v {
-			return true
-		}
-	}
-	return false
 }
 
 // addRecords adds data records for changed files that have none: their
@@ -1354,7 +1362,8 @@ func (r *rekeyer) writeMeta(m *newMeta) error {
 	}
 	ino := m.ent.ino
 	p := filepath.Join(r.fs.rekeyPath("meta"), fmt.Sprintf("%03x", ino&0xfff), fmt.Sprintf("%x", ino))
-	buf := encodeMeta(r.fs.bs, &h, m.bm)
+	h.dataCtime = 0 // not of this file
+	buf := encodeMeta(r.fs.bs, ino, &h, m.words)
 	err := os.WriteFile(p, buf, 0600)
 	if os.IsNotExist(err) {
 		if err := os.MkdirAll(filepath.Dir(p), 0700); err != nil {

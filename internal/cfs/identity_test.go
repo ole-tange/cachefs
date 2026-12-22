@@ -46,18 +46,14 @@ func (e *env) olderVersion() {
 	if e.exists("clean") {
 		must(e.t, os.Truncate(filepath.Join(e.cache, "clean"), 0))
 	}
-	must(e.t, filepath.Walk(filepath.Join(e.cache, "meta"), func(p string, fi os.FileInfo, err error) error {
-		if err != nil || fi.IsDir() || strings.HasSuffix(p, ".d") {
-			return err
-		}
+	e.toFormat3()
+	e.eachMeta(func(p string, _ uint64) {
 		f, err := os.OpenFile(p, os.O_WRONLY, 0)
-		if err != nil {
-			return err
-		}
+		must(e.t, err)
 		defer f.Close()
 		_, err = f.WriteAt(make([]byte, 8), 240)
-		return err
-	}))
+		must(e.t, err)
+	})
 }
 
 // mountedAs checks whether the cache was taken for moved, and where the
@@ -261,8 +257,8 @@ func TestIdentitySameInodes(t *testing.T) {
 		e.aFile()
 		e.unmount()
 		if older {
-			e.olderVersion()
 			e.patchMeta("f", func(buf []byte) { buf[40] ^= 1 })
+			e.olderVersion()
 		} else {
 			e.setIdentity(func(id *identity) { id.Data.Born++ })
 		}

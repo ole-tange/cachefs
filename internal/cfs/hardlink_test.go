@@ -28,11 +28,11 @@ func statOf(t *testing.T, p string) *unix.Stat_t {
 // patchMeta changes the meta file of the cache file at rel (unmounted).
 func (e *env) patchMeta(rel string, fn func(buf []byte)) {
 	e.t.Helper()
-	ino := statOf(e.t, filepath.Join(e.cache, "data", rel)).Ino
-	p := filepath.Join(e.cache, "meta", fmt.Sprintf("%03x", ino&0xfff), fmt.Sprintf("%x", ino))
+	p, ino := e.metaFile(rel)
 	buf, err := os.ReadFile(p)
 	must(e.t, err)
 	fn(buf)
+	resealMeta(buf, ino)
 	must(e.t, os.WriteFile(p, buf, 0600))
 }
 
@@ -414,20 +414,7 @@ func TestUploadSkippedWhenGone(t *testing.T) {
 			write(e, "f", "changed")
 			c.do(e)
 			e.crash()
-			p := filepath.Join(e.cache, "journal")
-			b, err := os.ReadFile(p)
-			must(t, err)
-			var keep []string
-			for _, l := range strings.SplitAfter(string(b), "\n") {
-				drop := false
-				for _, op := range c.lost {
-					drop = drop || strings.Contains(l, `"o":"`+op+`"`)
-				}
-				if !drop {
-					keep = append(keep, l)
-				}
-			}
-			must(t, os.WriteFile(p, []byte(strings.Join(keep, "")), 0600))
+			e.dropRecords(c.lost...)
 			e.mount()
 			if n := pendingOps(e.fs.j); !strings.Contains(n, OpData+" f") {
 				t.Fatalf("no data record for f: %q", n)
