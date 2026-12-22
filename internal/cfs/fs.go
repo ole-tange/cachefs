@@ -47,7 +47,7 @@ type Config struct {
 	// CacheResize is how often a percentage capacity is recomputed
 	// (default 1 minute).
 	CacheResize time.Duration
-	// CheckpointInterval is how often bitmaps are written to the meta
+	// CheckpointInterval is how often the block words are written to the meta
 	// files and the journal is fsynced.
 	CheckpointInterval time.Duration
 	// Prefetch of file data (pool.go); the zero values mean the

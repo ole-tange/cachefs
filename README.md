@@ -146,8 +146,10 @@ cat MOUNTPOINT/.cachefs/resume   # write the changes anyway, over what is in BAC
 To drop the held changes instead, unmount and start with an empty CACHE.
 
 An older cachefs refuses a cache that a newer one has used, if the format of the
-cache is newer than it supports. To go back to a version before 20261252, read
-`.cachefs/sync`, unmount, and start the older one with an empty CACHE.
+cache is newer than it supports. That is so for all versions before 20261257: from
+then on the cache has checksums. To go back to one of them, read `.cachefs/sync`,
+unmount, and start the older one with an empty CACHE. A cache of an older version
+can be used without doing anything.
 
 With `--offline` nothing is compared, so the changes are held until the next mount
 without it, or `resume`. With `--nearline` they are compared when BACKING is awake.
@@ -204,11 +206,24 @@ the next mount. A second Ctrl-C exits immediately. The journal is crash safe.
 
 ### Damaged cache
 
-If the journal in CACHE is damaged (by a bad disk, for instance), it does not
-tell reliably what is to be written to BACKING. Then cachefs does not mount:
+CACHE has checksums of the cached data and of cachefs' own files, so that damage
+(by a bad disk, for instance) is found when the data is used and does not get to
+BACKING. What happens depends on what is damaged:
+
+* **Cached data that is also in BACKING** is fetched again. The log says so, and
+  `checksum_errors` in `.cachefs/status` counts the blocks. If it is not 0, the
+  disk (or the memory) is worth a check.
+* **Changes that are not in BACKING yet**: reading the damaged block gives an I/O
+  error, and no changes are written to BACKING any more, also not those of other
+  files. `status` has a line `held` that tells which file it is. If you have a
+  good version of the file, write it again. Then read `.cachefs/resume`: all
+  changes are written, and a damaged block that was not replaced is written as
+  it is.
+* **The journal** (the list of what is to be written to BACKING): cachefs does not
+  mount:
 
 ```
-the cache is damaged: line 2 of the journal: it cannot be read: run fsck, or use --force
+the cache is damaged: line 2 of the journal: it does not fit its checksum: run fsck, or use --force
 ```
 
 There is no fsck for the cache yet. With `--force` cachefs mounts with the
@@ -218,12 +233,17 @@ looked at the files in the mount and read `.cachefs/resume`. Other damage that
 is found in files with unwritten changes holds the changes in the same way, but
 needs no `--force`.
 
+Data from before 20261257 has no checksums until it is written or fetched again.
+After a power failure or `kill -9` nothing needs to be done.
+
 ## Test
 
 ```
 sudo make test                                     # backing on the same fs
 sudo CFS_TEST_BACKING=/mnt/sshfs go test ./internal/cfs/
 CFS_TEST_SEEDS=40 sudo go test -run TestRandomOps ./internal/cfs/
+sudo CFS_TEST_SEEDS=40 go test -run TestKill ./cmd/cachefs/    # kill -9 at random times
+sudo CFS_TEST_OLD_BINARY=/path/to/older/cachefs go test -run TestCacheOfOlderVersion ./cmd/cachefs/
 sudo go test -run 'Prefetch|Stream|Throttled|ReadAhead|Jump|Paced|Bulk|Seek|Scrub|LRU|Detect|LinkParams|BackingStats' -v ./internal/cfs/
 ```
 
