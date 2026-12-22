@@ -143,6 +143,16 @@ func TestTornJournal(t *testing.T) {
 	}
 }
 
+// Versions before 20261255 could write a data record without a path.
+func TestDataRecordWithoutPath(t *testing.T) {
+	if r, why := parseRecord([]byte(`{"s":1,"t":2,"o":"data","p":"","i":3,"gn":4}`)); why != "" || r.Ino != 3 {
+		t.Error(why)
+	}
+	if _, why := parseRecord([]byte(`{"s":1,"t":2,"o":"unlink","p":"","i":3}`)); why == "" {
+		t.Error("unlink of the root is accepted")
+	}
+}
+
 // changedFile leaves a file of three blocks with one pending change, in
 // the second one, and returns its inode number, and what it should be.
 func (e *env) changedFile() (ino uint64, want []byte) {

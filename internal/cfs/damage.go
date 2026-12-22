@@ -167,11 +167,15 @@ func (r *Record) wrong() string {
 		if r.P == "" {
 			return "" // the root
 		}
+	case OpData:
+		if r.P == "" {
+			return "" // versions before 20261255 could write that
+		}
 	case OpRename, OpLink:
 		if !okPath(r.P2) {
 			return fmt.Sprintf("%s with the bad path %q", r.Op, r.P2)
 		}
-	case OpMkdir, OpMknod, OpSymlink, OpUnlink, OpRmdir, OpData:
+	case OpMkdir, OpMknod, OpSymlink, OpUnlink, OpRmdir:
 	default:
 		return fmt.Sprintf("unknown operation %q", r.Op)
 	}
@@ -327,6 +331,9 @@ func (fs *FS) recoverChanged(clean bool) error {
 		s := tree.step(r)
 		switch r.Op {
 		case OpData:
+			if r.P == "" {
+				break
+			}
 			if files[s.obj] == nil {
 				order = append(order, s.obj)
 			}
