@@ -74,6 +74,11 @@ type Finding struct {
 	// all of them.
 	Count  int64  `json:"count,omitempty"`
 	Detail string `json:"detail"`
+	// Repair tells what is done about it, if it is to be repaired. After:
+	// it was found after the repair.
+	Repair string `json:"repair,omitempty"`
+	After  bool   `json:"after_repair,omitempty"`
+	left   bool   // it was not repaired
 }
 
 // BlockRun is N blocks from From on.
@@ -100,7 +105,14 @@ func (f *Finding) String() string {
 	if len(where) > 0 {
 		s += strings.Join(where, ": ") + ": "
 	}
-	return s + f.Detail
+	s += f.Detail
+	if f.Repair != "" {
+		s += "\n    -> " + f.Repair
+	}
+	if f.After {
+		s = "After the repair: " + s
+	}
+	return s
 }
 
 // blockList collects blocks in ascending order. It keeps the first runs of
@@ -108,6 +120,7 @@ func (f *Finding) String() string {
 type blockList struct {
 	runs []BlockRun
 	n    int64
+	all  bool // keep all
 }
 
 const maxRuns = 1000
@@ -116,7 +129,7 @@ func (l *blockList) add(b, n int64) {
 	l.n += n
 	if k := len(l.runs) - 1; k >= 0 && l.runs[k].From+l.runs[k].N == b {
 		l.runs[k].N += n
-	} else if len(l.runs) < maxRuns {
+	} else if l.all || len(l.runs) < maxRuns {
 		l.runs = append(l.runs, BlockRun{b, n})
 	}
 }
@@ -131,6 +144,8 @@ type FsckConfig struct {
 	// Found is called for each finding, by one goroutine at a time. Those
 	// about a file come last, when its name is known.
 	Found func(*Finding)
+	// Repair: Repair is called instead of Run.
+	Repair bool
 }
 
 // Fsck checks a cache.
@@ -140,6 +155,7 @@ type Fsck struct {
 	fs      *FS
 	lockFd  int  // -1: there is no lock
 	hadLock bool // the file is there
+	newLock bool // this made it
 	allSeen bool // the processes that can have the cache mounted
 
 	format    int       // of the cache, 0: older than the note of it
@@ -177,6 +193,18 @@ type Fsck struct {
 	mu                  sync.Mutex
 	held                []*Finding // about files whose name is not known yet
 	count               [4]int64
+
+	// For a repair (fsckrepair.go).
+	after    atomic.Pointer[Fsck] // the check after it
+	all      []*Finding           // what was found
+	codes    map[uint64][]string  // the codes of the errors of each inode
+	replays  []replayProblem
+	strange  []string // files in meta/ that are not where they belong
+	badMeta  map[uint64]error
+	lost     bool  // lines of the journal are lost
+	missing  int64 // changed blocks since the last unmount
+	redone   bool  // which records are done is not known for sure
+	resealed bool  // the files of the journal must be written anew
 }
 
 // fsckRec is about a file with pending data records.
@@ -210,6 +238,8 @@ const (
 	entBadMeta             // it has one that cannot
 	entData                // it has cached data
 	entLink                // it has a good "<ino>.d"
+	entListed              // a directory whose entries are all in the cache
+	entNew                 // a file or directory that was made here
 )
 
 type fsckShard struct {
@@ -230,9 +260,24 @@ func (s *fsckShard) find(ino uint64) *fsckEnt {
 	return &s.ents[i]
 }
 
-// NewFsck locks the cache and reads what it needs to know to check it.
-// It fails if the cache is in use.
+// NewFsck locks the cache, and reads what it needs to know to check it. It
+// fails if the cache is in use.
 func NewFsck(cfg FsckConfig) (*Fsck, error) {
+	c, err := lockForFsck(cfg)
+	if err != nil {
+		return nil, err
+	}
+	if !cfg.Repair { // Repair may have to finish the last one first
+		if err := c.start(); err != nil {
+			c.Close()
+			return nil, err
+		}
+	}
+	return c, nil
+}
+
+// lockForFsck makes the Fsck of a cache, and locks it.
+func lockForFsck(cfg FsckConfig) (*Fsck, error) {
 	dir, err := filepath.Abs(cfg.CacheDir)
 	if err != nil {
 		return nil, err
@@ -241,27 +286,6 @@ func NewFsck(cfg FsckConfig) (*Fsck, error) {
 	if dir, err = filepath.EvalSymlinks(dir); err != nil {
 		return nil, err
 	}
-	cfg.CacheDir = dir
-	c := &Fsck{
-		cfg:    cfg,
-		lockFd: -1,
-		recs:   map[uint64]*fsckRec{},
-		inos:   map[uint64]bool{},
-		lines:  map[uint64]int{},
-		fs: &FS{
-			cfg:      Config{CacheDir: dir},
-			dataDir:  filepath.Join(dir, "data"),
-			metaDir:  filepath.Join(dir, "meta"),
-			linksDir: filepath.Join(dir, "links"),
-			tmpDir:   filepath.Join(dir, "tmp"),
-			log:      log.New(io.Discard, "", 0),
-		},
-	}
-	jobs := cfg.Jobs
-	if c.cfg.Jobs <= 0 {
-		c.cfg.Jobs, jobs = 8, 1
-	}
-	c.reading = make(chan struct{}, jobs)
 	if fi, err := os.Lstat(dir); err != nil {
 		return nil, err
 	} else if !fi.IsDir() {
@@ -276,19 +300,61 @@ func NewFsck(cfg FsckConfig) (*Fsck, error) {
 	if known < 2 {
 		return nil, fmt.Errorf("%s is not the cache directory of a cachefs", logName(dir))
 	}
+	cfg.CacheDir = dir
+	c := newFsck(cfg)
 	if err := c.lock(); err != nil {
 		return nil, err
 	}
+	return c, nil
+}
+
+func newFsck(cfg FsckConfig) *Fsck {
+	dir := cfg.CacheDir
+	c := &Fsck{
+		cfg:    cfg,
+		lockFd: -1,
+		recs:   map[uint64]*fsckRec{},
+		inos:   map[uint64]bool{},
+		lines:  map[uint64]int{},
+
+		codes:   map[uint64][]string{},
+		badMeta: map[uint64]error{},
+		fs: &FS{
+			cfg:      Config{CacheDir: dir},
+			dataDir:  filepath.Join(dir, "data"),
+			metaDir:  filepath.Join(dir, "meta"),
+			linksDir: filepath.Join(dir, "links"),
+			tmpDir:   filepath.Join(dir, "tmp"),
+			isRoot:   os.Geteuid() == 0,
+			euid:     os.Geteuid(),
+			egid:     os.Getegid(),
+			log:      log.New(io.Discard, "", 0),
+		},
+	}
+	jobs := cfg.Jobs
+	if c.cfg.Jobs <= 0 {
+		c.cfg.Jobs, jobs = 8, 1
+	}
+	c.reading = make(chan struct{}, jobs)
+	return c
+}
+
+// start reads what Run needs to know of the cache.
+func (c *Fsck) start() error {
 	c.readMetaDirs()
 	if err := c.readBlockSize(); err != nil {
-		c.Close()
-		return nil, err
+		return err
 	}
-	// Versions that take no lock refuse a cache of this format.
-	if c.lockFd >= 0 && !c.allSeen && c.format < cacheFormat {
+	switch {
+	case c.lockFd < 0 && c.allSeen:
+		c.found(Finding{Code: "U-LOCK", File: "lock", Detail: "the cache has no lock file, or it cannot be locked: do not mount the cache while it is checked"})
+	case c.lockFd < 0:
+		c.found(Finding{Code: "U-LOCK", File: "lock", Detail: "the cache has no lock file, or it cannot be locked, and not all processes can be seen: make sure that the cache is not mounted"})
+	case !c.allSeen && c.format < cacheFormat:
+		// Versions that take no lock refuse a cache of this format.
 		c.found(Finding{Code: "U-LOCK", File: "lock", Detail: "not all processes can be seen: make sure that the cache is not mounted by a version before 20261255, which takes no lock"})
 	}
-	return c, nil
+	return nil
 }
 
 // Close releases the lock on the cache.
@@ -304,7 +370,6 @@ func (c *Fsck) lock() error {
 	inUse := func(how string) error {
 		return fmt.Errorf("the cache %s is in use by another cachefs%s: unmount it first", logName(c.cfg.CacheDir), how)
 	}
-	locked := false
 	c.hadLock = pathExists(filepath.Join(c.cfg.CacheDir, "lock"))
 	for _, mode := range []int{unix.O_RDONLY, unix.O_RDWR} { // NFS wants O_RDWR
 		fd, err := unix.Open(filepath.Join(c.cfg.CacheDir, "lock"), mode|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
@@ -312,7 +377,7 @@ func (c *Fsck) lock() error {
 			break
 		}
 		if err = unix.Flock(fd, unix.LOCK_EX|unix.LOCK_NB); err == nil {
-			c.lockFd, locked = fd, true
+			c.lockFd = fd
 			break
 		}
 		unix.Close(fd)
@@ -325,14 +390,32 @@ func (c *Fsck) lock() error {
 	if pid != "" {
 		return inUse(" (process " + pid + " has its journal open)")
 	}
-	c.allSeen = all
-	switch {
-	case locked: // NewFsck tells what this cannot make sure
-	case all:
-		c.found(Finding{Code: "U-LOCK", File: "lock", Detail: "the cache has no lock file, or it cannot be locked: do not mount the cache while it is checked"})
-	default:
-		c.found(Finding{Code: "U-LOCK", File: "lock", Detail: "the cache has no lock file, or it cannot be locked, and not all processes can be seen: make sure that the cache is not mounted"})
+	c.allSeen = all // start tells what this cannot make sure
+	return nil
+}
+
+// makeLock makes the lock of a cache that has none: from now on, nobody may
+// mount it.
+func (c *Fsck) makeLock() error {
+	if c.lockFd >= 0 || c.hadLock {
+		return nil // as LockCache on a file system without locks
 	}
+	p := filepath.Join(c.cfg.CacheDir, "lock")
+	fd, err := unix.Open(p, unix.O_RDWR|unix.O_CREAT|unix.O_EXCL|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0600)
+	if err == unix.EEXIST {
+		return errors.New("the cache was mounted while it was checked: unmount it and check it again")
+	} else if err != nil {
+		return &os.PathError{Op: "open", Path: p, Err: err}
+	}
+	c.hadLock, c.newLock = true, true
+	if err := unix.Flock(fd, unix.LOCK_EX|unix.LOCK_NB); err != nil {
+		unix.Close(fd)
+		if err == unix.EWOULDBLOCK {
+			return errors.New("the cache was mounted while it was checked: unmount it and check it again")
+		}
+		return nil
+	}
+	c.lockFd = fd
 	return nil
 }
 
@@ -401,8 +484,11 @@ func (c *Fsck) Run(ctx context.Context) error {
 	return ctx.Err()
 }
 
-// Progress tells what Run is doing.
+// Progress tells what Run or Repair is doing.
 func (c *Fsck) Progress() string {
+	if n := c.after.Load(); n != nil {
+		return "after the repair: " + n.Progress()
+	}
 	s, _ := c.phase.Load().(string)
 	if n := c.files.Load(); n > 0 {
 		s += fmt.Sprintf(", %d meta files", n)
@@ -435,6 +521,13 @@ func (c *Fsck) found(f Finding) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.count[f.Class]++
+	if c.cfg.Repair {
+		c.all = append(c.all, &f)
+		if f.Ino != 0 && f.Class != FsckInfo {
+			c.codes[f.Ino] = append(c.codes[f.Ino], f.Code)
+		}
+		return
+	}
 	if f.Ino != 0 && f.Path == "" && len(c.held) < maxHeld {
 		c.held = append(c.held, &f)
 		return
@@ -471,6 +564,23 @@ func (c *Fsck) unread(p string, err error) {
 		err = pe.Err
 	}
 	c.found(Finding{Code: "U-READ", Class: FsckFatal, File: rel, Detail: fmt.Sprintf("it cannot be read: %v", err)})
+}
+
+// unreadMeta notes that the meta file p of an inode cannot be read.
+func (c *Fsck) unreadMeta(ino uint64, p string, err error) {
+	if e := errnoOf(err); e == unix.EACCES || e == unix.EPERM {
+		c.unread(p, err) // it may be a good one
+		return
+	}
+	c.mu.Lock()
+	c.badMeta[ino] = err
+	c.mu.Unlock()
+	rel, _ := filepath.Rel(c.cfg.CacheDir, p)
+	var pe *os.PathError
+	if errors.As(err, &pe) {
+		err = pe.Err
+	}
+	c.found(Finding{Code: "U-READ", Class: FsckFatal, Ino: ino, File: rel, Detail: fmt.Sprintf("its meta file %s cannot be read: %v", rel, err)})
 }
 
 // nameHeld finds the names of the files that findings wait for, and shows
@@ -526,13 +636,23 @@ func (c *Fsck) readMetaDirs() {
 			c.oldDirs = true
 			return true
 		}
-		c.found(Finding{Code: "M-NAME", Class: FsckClean, File: "meta/" + name, Detail: "it is not a directory of meta files"})
+		f := Finding{Code: "M-NAME", Class: FsckClean, File: "meta/" + name, Detail: "it is not a directory of meta files"}
+		c.found(f)
+		c.noteStrange(f)
 		return true
 	})
 	if err != nil {
 		c.unread(c.fs.metaDir, err)
 	}
 	slices.Sort(c.dirs)
+}
+
+func (c *Fsck) noteStrange(f Finding) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.cfg.Repair && f.Class != FsckInfo {
+		c.strange = append(c.strange, f.File)
+	}
 }
 
 func isDir(p string) bool {
@@ -663,7 +783,7 @@ func (c *Fsck) eachName(dir string, fn func(name string) bool) error {
 // ownFiles are the names in CACHE, besides the names with .tmp.
 var ownFiles = []string{"data", "meta", "links", "tmp", "journal", "journal.pos", "journal.done",
 	"manifest", "identity", "blocksize", "cacheid", "lock", "clean", "lru.snap", "hold", "paused",
-	"rekey", "backing-probe"}
+	"rekey", "backing-probe", "fsck"}
 
 // checkState looks at the small files of the cache, and finds out how
 // strict the rest is to be judged.
@@ -686,6 +806,7 @@ func (c *Fsck) checkState(context.Context) {
 	}
 
 	c.checkRekey()
+	c.checkRepaired()
 	c.checkIdentity()
 
 	if c.unchecked == "" {
@@ -903,6 +1024,34 @@ func (c *Fsck) checkRekey() {
 		c.unchecked = "a rekey is damaged"
 	}
 	c.found(f)
+}
+
+// checkRepaired tells of repairs before this one.
+func (c *Fsck) checkRepaired() {
+	ds, err := repairs(c.cfg.CacheDir)
+	if err != nil {
+		c.unread(repairsDir(c.cfg.CacheDir), err)
+	}
+	for _, d := range ds {
+		f := Finding{Code: "U-REPAIR", File: "fsck/" + d.id}
+		switch what := d.unfinished(); {
+		case what != "":
+			f.Class = FsckDirty
+			f.Detail = fmt.Sprintf("the %s was interrupted: cachefs fsck --repair finishes it; the files cannot be checked before", what)
+			c.unchecked = "a repair is not finished"
+		case !d.planned():
+			f.Detail = "left by a repair that was killed before it changed anything: the next one removes it"
+		case d.has("undone") || d.has("given-up"):
+			f.Detail = "left by a repair that was undone, or never finished: remove it when it is not needed"
+		default:
+			f.Detail = "what is needed to undo a repair: remove it when it is not needed"
+		}
+		c.found(f)
+	}
+	for _, dir := range lostFiles(c.cfg.CacheDir) {
+		rel, _ := filepath.Rel(c.cfg.CacheDir, dir)
+		c.found(Finding{Code: "U-KEPT", File: rel, Detail: "changes that a repair set aside (see list.txt there): remove it when they are not needed"})
+	}
 }
 
 // checkHold looks at CACHE/hold. It needs the journal.

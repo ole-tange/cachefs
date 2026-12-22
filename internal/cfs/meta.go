@@ -219,6 +219,24 @@ func encodeHeader(bs int64, ino uint64, h *metaHdr) []byte {
 	return buf
 }
 
+// changeListed sets or clears fListed in the header buf of inode ino. It
+// reports whether that changed it.
+func changeListed(buf []byte, ino uint64, listed bool) bool {
+	le := binary.LittleEndian
+	flags := le.Uint32(buf[12:]) &^ fListed
+	if listed {
+		flags |= fListed
+	}
+	if flags == le.Uint32(buf[12:]) {
+		return false
+	}
+	le.PutUint32(buf[12:], flags)
+	if le.Uint32(buf[4:]) == metaVersion {
+		le.PutUint32(buf[76:], headerSum(buf, ino))
+	}
+	return true
+}
+
 func appendWords(buf []byte, words []uint32) []byte {
 	for _, w := range words {
 		buf = binary.LittleEndian.AppendUint32(buf, w)

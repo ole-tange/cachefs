@@ -116,7 +116,7 @@ func (c *Fsck) readNames(ctx context.Context) {
 		s.ents = append(s.ents, e)
 		s.mu.Unlock()
 	}, c.unread)
-	for _, dir := range []string{"links", "tmp", "unplaced"} {
+	for _, dir := range []string{"links", "tmp", "unplaced", "fsck"} {
 		c.walk(ctx, filepath.Join(c.cfg.CacheDir, dir), func(_ string, st *unix.Stat_t, _ btime) {
 			if st.Mode&unix.S_IFMT == unix.S_IFREG {
 				s := &c.shards[st.Ino&0xfff]
@@ -192,6 +192,8 @@ type fsckWorker struct {
 	c    *Fsck
 	raw  []byte // of the meta file
 	data []byte
+	// full: note all blocks, and compare all data.
+	full bool
 	at   int64 // where data[:n] is in the data file
 	n    int
 }
@@ -215,6 +217,7 @@ func (w *fsckWorker) checkShard(i uint64) {
 				}
 				if !old || i>>8 == 0 {
 					c.found(f)
+					c.noteStrange(f)
 				}
 				return true
 			}
@@ -349,7 +352,7 @@ func (w *fsckWorker) checkFile(s *fsckShard, f *fsckFile) {
 		if e != nil {
 			e.flags |= entBadMeta
 		}
-		c.unread(f.meta, err)
+		c.unreadMeta(f.ino, f.meta, err)
 		return
 	}
 	defer mf.Close()
@@ -366,7 +369,7 @@ func (w *fsckWorker) checkFile(s *fsckShard, f *fsckFile) {
 		if e != nil {
 			e.flags |= entBadMeta
 		}
-		c.unread(f.meta, err)
+		c.unreadMeta(f.ino, f.meta, err)
 		return
 	}
 	h, err := decodeHeader(w.raw[:n], f.ino, c.fs.bs)
@@ -414,6 +417,12 @@ func (w *fsckWorker) checkFile(s *fsckShard, f *fsckFile) {
 	}
 	if e != nil {
 		e.flags |= entMeta
+		if h.flags&fListed != 0 {
+			e.flags |= entListed
+		}
+		if h.flags&fSnap == 0 && (h.flags&fListed != 0 || h.flags&fData != 0 && h.backingSize == 0) {
+			e.flags |= entNew // or from an older version
+		}
 	}
 	if e == nil && here && !linked {
 		say("M-ORPHAN", FsckInfo, "a meta file of a file that is gone")
@@ -579,6 +588,9 @@ func (w *fsckWorker) checkWords(mf *os.File, n int, size int64, h *metaHdr, df *
 	c := w.c
 	bs := c.fs.bs
 	k := &wordCheck{blocks: c.numBlocks(st.Size)}
+	for _, l := range []*blockList{&k.data, &k.hole[0], &k.hole[1], &k.wrong[0], &k.wrong[1], &k.failed[0], &k.failed[1]} {
+		l.all = w.full
+	}
 	rest := int64(size - metaHeaderSize)
 	old := h.version == 2
 	if old {
@@ -593,7 +605,8 @@ func (w *fsckWorker) checkWords(mf *os.File, n int, size int64, h *metaHdr, df *
 		k.want = metaHeaderSize + 4*k.words
 		rest = min(rest, 4*k.words) &^ 3
 	}
-	if c.cfg.ReadData {
+	readData := c.cfg.ReadData || w.full
+	if readData {
 		c.reading <- struct{}{}
 		defer func() { <-c.reading }()
 		// From the disk, not from memory.
@@ -644,7 +657,7 @@ func (w *fsckWorker) checkWords(mf *os.File, n int, size int64, h *metaHdr, df *
 			}
 			return
 		}
-		if !c.cfg.ReadData {
+		if !readData {
 			return
 		}
 		crc, err := w.blockCRC(int(df.Fd()), st.Ino, b*bs, size, st.Size)
@@ -713,7 +726,7 @@ func (w *fsckWorker) checkWords(mf *os.File, n int, size int64, h *metaHdr, df *
 	}
 	// Zeros do no harm: not all file systems can make a hole.
 	if k.data.n > 0 && st.Blocks*512 > (cachedBytes+4095)&^4095 {
-		var data blockList
+		data := blockList{all: w.full}
 		for _, r := range k.data.runs {
 			for b := r.From; b < r.From+r.N && w.ctx.Err() == nil; b++ {
 				if !w.empty(int(df.Fd()), b*bs, min(bs, st.Size-b*bs)) {
@@ -851,6 +864,7 @@ func (c *Fsck) checkLRU(ctx context.Context) {
 	class := FsckClean
 	if dirty < h.dirty {
 		class = FsckDirty
+		c.missing = int64(h.dirty - dirty)
 	}
 	bad("B-COUNT", class, fmt.Sprintf("%d clean and %d changed blocks were cached at the last unmount, and now %d and %d", h.clean, h.dirty, clean, dirty))
 }

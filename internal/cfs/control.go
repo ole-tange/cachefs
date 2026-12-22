@@ -310,6 +310,9 @@ func (cfs *FS) Status() string {
 		}
 		p("held", s)
 	}
+	if lost := lostFiles(cfs.cfg.CacheDir); len(lost) > 0 {
+		p("lost_changes", fmt.Sprintf("set aside by cachefs fsck: see list.txt in %s, and remove it when it is not needed", strings.Join(lost, " and ")))
+	}
 	if cfs.moved != "" {
 		p("moved", "rekeyed at this mount: "+cfs.moved)
 	}

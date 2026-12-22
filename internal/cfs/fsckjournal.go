@@ -43,38 +43,58 @@ func (c *Fsck) checkJournal(context.Context) {
 	} else if !os.IsNotExist(err) {
 		c.unread(c.j.posPath, err)
 	}
-	c.scan = &journalScan{}
-	if f, err := openRead(c.j.path, 0); err == nil {
-		read := func() {
-			bySeq := map[uint64]int{}
-			c.j.applied = pos
+	read := func() {
+		c.scan = &journalScan{}
+		c.j = newJournal(dir)
+		c.j.applied = pos
+		c.j.nextSeq = pos + 1
+		bySeq := map[uint64]int{}
+		f, err := openRead(c.j.path, 0)
+		if os.IsNotExist(err) {
+			return
+		} else if err == nil {
+			defer f.Close()
 			c.scan, err = scanLines(&sparseReader{f: f}, func(n int, _ []byte, r *Record) {
 				c.lines[r.Seq] = n
 				c.j.load(r, bySeq)
 			})
-			if err != nil {
-				c.unread(c.j.path, err)
-				c.scan = &journalScan{}
-			}
 		}
-		if read(); c.scan.last > 0 && pos > c.scan.last {
-			c.journalFinding("J-POS", FsckDirty, "journal.pos", fmt.Sprintf("it is %d, but the journal ends at %d", pos, c.scan.last))
-			badPos, pos = true, 0
-			c.j = newJournal(dir)
-			read()
+		if err != nil {
+			c.unread(c.j.path, err)
+			c.scan = &journalScan{}
 		}
-		f.Close()
-	} else if !os.IsNotExist(err) {
-		c.unread(c.j.path, err)
+	}
+	read()
+	tooHigh := !badPos && c.scan.last > 0 && pos > c.scan.last
+	if tooHigh {
+		c.journalFinding("J-POS", FsckDirty, "journal.pos", fmt.Sprintf("it is %d, but the journal ends at %d", pos, c.scan.last))
+	}
+	was := pos
+	if badPos = badPos || tooHigh; badPos {
+		pos = 0
+		c.resealed = true
+	}
+	if c.cfg.Repair {
+		// The manifest tells what it was.
+		if n, ok := c.posAtUnmount(was, max(c.scan.last, was)); ok {
+			pos, badPos = n, false
+		} else if badPos || c.man != nil {
+			c.redone = true
+		}
+	}
+	if pos != was {
+		read()
 	}
 	s := c.scan
 	for _, p := range s.probs {
 		c.found(Finding{Code: p.code, Class: FsckDirty, File: "journal", Line: p.line, Seq: p.seq, Detail: p.why})
+		c.lost, c.resealed = true, true
 	}
 	if s.torn != nil {
 		f := Finding{Code: "J-TAIL", File: "journal", Line: s.torn.line, Detail: "the last change was not written to the end: " + s.torn.why}
 		if c.strict && c.man == nil {
 			f.Class = FsckDirty // the manifest would tell
+			c.lost, c.resealed = true, true
 		}
 		c.found(f)
 	}
@@ -86,6 +106,9 @@ func (c *Fsck) checkJournal(context.Context) {
 		for _, b := range bad {
 			name, what, _ := strings.Cut(b, " ")
 			c.journalFinding("J-MANIFEST", FsckDirty, name, "it "+what)
+			c.resealed = true
+			c.lost = c.lost || name == "journal"
+			c.redone = c.redone || name == "journal.done"
 		}
 	}
 	c.checkDone(pos, badPos)
@@ -100,10 +123,75 @@ func (c *Fsck) checkJournal(context.Context) {
 	c.checkHold()
 }
 
+// posAtUnmount finds the number that was in journal.pos at the last unmount.
+// The manifest has its checksum only. now is what is there, and most the
+// highest number that it is likely to have been.
+func (c *Fsck) posAtUnmount(now, most uint64) (uint64, bool) {
+	if c.man == nil {
+		return 0, false
+	}
+	was := c.man.Pos
+	if was.Size < 0 {
+		return 0, true
+	}
+	fits := func(n uint64) bool {
+		s := sealNum(n, " ") + "\n"
+		return int64(len(s)) == was.Size && dataCRC([]byte(s)) == was.CRC
+	}
+	if fits(now) {
+		return now, true
+	}
+	for i := uint64(0); i <= min(most, 1<<24); i++ {
+		if fits(most - i) {
+			return most - i, true
+		}
+	}
+	// The journal may have been emptied after a higher number.
+	for n := most; n < most+1<<20; n++ {
+		if fits(n) {
+			return n, true
+		}
+	}
+	return 0, false
+}
+
+// addUploaded adds the data records that are surely done to seqs: nothing of
+// the file is changed any more. Which are done is not known, and doing a
+// record again can do harm: a file that is removed and made anew gets its
+// changed blocks only, and there are none. So the records before them count
+// as done too (whichDone).
+func (c *Fsck) addUploaded(seqs map[uint64]bool) {
+	if c.moved != "" || c.unchecked != "" {
+		return
+	}
+	for _, r := range c.j.pending {
+		if r.Op != OpData {
+			continue
+		}
+		var st, ms unix.Stat_t
+		if unix.Lstat(c.fs.linkPath(r.Ino), &st) != nil || st.Ino != r.Ino || st.Mode&unix.S_IFMT != unix.S_IFREG ||
+			unix.Lstat(c.fs.metaPath(r.Ino), &ms) != nil || ms.Mode&unix.S_IFMT != unix.S_IFREG {
+			continue
+		}
+		h, words, err := c.fs.readMetaFile(r.Ino)
+		if err != nil || h.torn || h.gen != r.Gen || h.flags&(fData|fSnap) != fData|fSnap ||
+			h.snapSize != st.Size || h.backingSize != st.Size ||
+			hasState(words, bDirty) || slices.ContainsFunc(words, impossible) || !c.strict && olderMeta(h, &ms, &st) {
+			continue
+		}
+		seqs[r.Seq] = true
+	}
+}
+
 // checkDone reads journal.done, and ends the loading of the journal.
 func (c *Fsck) checkDone(pos uint64, badPos bool) {
 	seqs := map[uint64]bool{}
-	defer func() { c.j.loaded(seqs) }()
+	defer func() {
+		if c.redone {
+			c.addUploaded(seqs)
+		}
+		c.j.loaded(seqs)
+	}()
 	f, err := openRead(c.j.donePath, 0)
 	if os.IsNotExist(err) {
 		return
@@ -145,6 +233,8 @@ func (c *Fsck) checkDone(pos uint64, badPos bool) {
 	} else if err != nil {
 		c.unread(c.j.donePath, err)
 	}
+	c.resealed = c.resealed || class != FsckInfo && bad+unknown > 0
+	c.redone = c.redone || c.cfg.Repair && bad > 0
 	if bad > 0 {
 		c.found(Finding{Code: "J-DONE", Class: class, File: "journal.done", Count: bad, Detail: fmt.Sprintf("%d lines are damaged (%s): what they say is done is done again", bad, what)})
 	}
@@ -177,6 +267,21 @@ func (c *Fsck) lstat(rel string, st *unix.Stat_t) (btime, error) {
 	return lstatx(c.fs.cpath(rel), st)
 }
 
+// replayProblem is a name in data/ that is not as the journal says. rec is
+// the last record about it, and ino the inode that should have the name.
+type replayProblem struct {
+	kind int
+	rec  *Record
+	ino  uint64
+	path string
+}
+
+const (
+	replayLost = iota // a record before rec is missing
+	replayBack        // rec removed the name, and it is there
+	replayName        // the file is not at the name
+)
+
 // checkReplay replays the pending records on the names, and compares the
 // result with data/, as recoverChanged does.
 func (c *Fsck) checkReplay(ctx context.Context) {
@@ -202,7 +307,8 @@ func (c *Fsck) checkReplay(ctx context.Context) {
 	objects := map[*nsNode]*object{}
 	freed := map[gone]*Record{}
 	tree := newNSTree()
-	bad := func(r *Record, ino uint64, name, what string) {
+	bad := func(kind int, r *Record, ino uint64, name, what string) {
+		c.replays = append(c.replays, replayProblem{kind, r, ino, name})
 		c.found(Finding{Code: "J-REPLAY", Class: c.class(true, true), File: "journal", Line: c.lines[r.Seq], Seq: r.Seq, Ino: ino, Path: name, Detail: what})
 	}
 	for _, r := range c.j.pending {
@@ -214,7 +320,7 @@ func (c *Fsck) checkReplay(ctx context.Context) {
 			continue
 		}
 		if s.lost {
-			bad(r, 0, r.P, fmt.Sprintf("%s: a record before it is missing", r.Op))
+			bad(replayLost, r, 0, r.P, fmt.Sprintf("%s: a record before it is missing", r.Op))
 		}
 		o := objects[s.obj]
 		if o == nil {
@@ -244,7 +350,7 @@ func (c *Fsck) checkReplay(ctx context.Context) {
 			p := joinPath(d, g.name)
 			var st unix.Stat_t
 			if _, err := c.lstat(p, &st); err == nil {
-				bad(r, 0, p, "it is there, but was removed or renamed according to the journal")
+				bad(replayBack, r, 0, p, "it is there, but was removed or renamed according to the journal")
 			}
 		}
 	}
@@ -273,15 +379,15 @@ func (c *Fsck) checkReplay(ctx context.Context) {
 				if o.data != nil && unix.Lstat(c.fs.linkPath(o.ino), &ls) == nil && ls.Ino == o.ino {
 					// checkFile tells it if it has no name at all.
 					if ls.Nlink > 1 {
-						bad(o.last, o.ino, p, "the changed file does not have this name, but another")
+						bad(replayName, o.last, o.ino, p, "the changed file does not have this name, but another")
 					}
 					break
 				}
-				bad(o.last, o.ino, p, fmt.Sprintf("%s: it is not in data/: %v", o.last.Op, err))
+				bad(replayName, o.last, o.ino, p, fmt.Sprintf("%s: it is not in data/: %v", o.last.Op, err))
 			case o.ino != 0 && st.Ino != o.ino:
-				bad(o.last, o.ino, p, fmt.Sprintf("%s: it was inode %d, and is another file now (inode %d)", o.last.Op, o.ino, st.Ino))
+				bad(replayName, o.last, o.ino, p, fmt.Sprintf("%s: it was inode %d, and is another file now (inode %d)", o.last.Op, o.ino, st.Ino))
 			case o.data != nil && st.Mode&unix.S_IFMT != unix.S_IFREG:
-				bad(o.last, o.ino, p, "its data was changed, but it is no file")
+				bad(replayName, o.last, o.ino, p, "its data was changed, but it is no file")
 			}
 		}
 	}

@@ -320,6 +320,9 @@ func New(cfg Config) (*FS, error) {
 	}
 	fs.pf = newPrefetcher(fs)
 	fs.lru.setColdInsert(fs.pf.coldInsert())
+	if err := checkRepairs(cfg.CacheDir); err != nil {
+		return nil, err
+	}
 	if err := fs.checkFormat(); err != nil {
 		return nil, err
 	}
