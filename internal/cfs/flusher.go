@@ -826,7 +826,13 @@ func (fs *FS) upload(r *Record) error {
 		unix.Close(st.bfd)
 		st.bfd = -1
 	}
+	// Before the record leaves the journal: without it, nothing tells
+	// after a crash that the meta file is out of date.
+	err = st.persistLocked(false)
 	st.mu.Unlock()
+	if err != nil {
+		return err
+	}
 	if bstErr == nil && bino != "" && bino != fs.binoKey(&bst) {
 		// The backing file is not the one its names were indexed by.
 		fs.reindex(st.ino, fmt.Sprintf("/proc/self/fd/%d", st.fd), &bst, fs.bpath(r.P))

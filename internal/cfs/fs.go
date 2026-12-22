@@ -92,7 +92,9 @@ type Config struct {
 	// last touched (default 1 minute).
 	NearlineAwake time.Duration
 	NoCopyXattrs  bool
-	Logger        *log.Logger
+	// Force: mount although the journal is damaged (damage.go).
+	Force  bool
+	Logger *log.Logger
 }
 
 func (c *Config) setDefaults() {
@@ -314,6 +316,10 @@ func New(cfg Config) (*FS, error) {
 	if err != nil {
 		return nil, fmt.Errorf("rekey: %w", err)
 	}
+	// Before anything reads the journal.
+	if err := fs.checkJournal(); err != nil {
+		return nil, err
+	}
 	for _, d := range []string{fs.dataDir, fs.metaDir, fs.linksDir} {
 		if err := os.MkdirAll(d, 0700); err != nil {
 			return nil, err
@@ -403,6 +409,11 @@ func New(cfg Config) (*FS, error) {
 	fs.mountID = newGen()
 	if err := fs.migrateMetaDirs(); err != nil {
 		return nil, fmt.Errorf("migrate meta: %w", err)
+	}
+	if !rekeyed && !testHookNoRekey { // that looked at every file already
+		if err := fs.recoverChanged(snap != nil); err != nil {
+			return nil, fmt.Errorf("pending changes: %w", err)
+		}
 	}
 	if err := fs.loadHold(); err != nil {
 		return nil, fmt.Errorf("hold: %w", err)

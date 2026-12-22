@@ -67,6 +67,7 @@ A boolean option is turned on with `--name` and off with `--name=false`
 | `--flush-jobs` | `8` | how many independent operations are written to BACKING at a time |
 | `--debug-slow-flush` | `false` | debug: sleep 1/30 s before each operation, so the flusher lags behind |
 | `--paused` / `--resume` | | start paused / clear a saved pause (not held changes, see *Moving the cache*) |
+| `--force` | `false` | mount although the journal in CACHE is damaged (see *Damaged cache*) |
 | `--offline` | `false` | do not check cached files against BACKING after mount |
 | `--nearline` | `false` | for disks that spin down: touch BACKING only for what is not cached, and then write all pending changes (see below) |
 | `--nearline-awake` | `1m` | near-line: how long BACKING counts as awake after it was touched |
@@ -200,6 +201,22 @@ During a flush, progress is logged every 30 seconds. If a single operation
 against backing hangs for more than 30 seconds, that is logged too.
 `fusermount -u` or Ctrl-C interrupts an upload in progress, and it continues at
 the next mount. A second Ctrl-C exits immediately. The journal is crash safe.
+
+### Damaged cache
+
+If the journal in CACHE is damaged (by a bad disk, for instance), it does not
+tell reliably what is to be written to BACKING. Then cachefs does not mount:
+
+```
+the cache is damaged: line 2 of the journal: it cannot be read: run fsck, or use --force
+```
+
+There is no fsck for the cache yet. With `--force` cachefs mounts with the
+changes that can still be read. The damaged files are kept in
+`CACHE/journal.damaged-<time>/`. Nothing is written to BACKING until you have
+looked at the files in the mount and read `.cachefs/resume`. Other damage that
+is found in files with unwritten changes holds the changes in the same way, but
+needs no `--force`.
 
 ## Test
 
