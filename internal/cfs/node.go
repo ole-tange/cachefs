@@ -565,7 +565,7 @@ func (cfs *FS) noteVictim(r *Record, cp string, st *unix.Stat_t, h metaHdr, hasM
 	case unix.S_IFLNK:
 		r.Name, _ = os.Readlink(cp)
 	case unix.S_IFREG:
-		r.Mtime = unix.TimespecToNsec(st.Mtim)
+		r.RSize, r.Mtime = st.Size, unix.TimespecToNsec(st.Mtim)
 		if hasMeta {
 			// The snapshot of the last upload may only be in memory.
 			h, hasMeta = cfs.headerNow(st.Ino, h.bt)

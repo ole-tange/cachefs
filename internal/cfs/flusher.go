@@ -249,7 +249,15 @@ func (fs *FS) apply(r *Record) error {
 	if r.Op == OpData {
 		return fs.upload(r)
 	}
+	done := func() {}
+	switch r.Op {
+	case OpUnlink:
+		done = fs.losesName(r.Ino, r.P)
+	case OpRename:
+		done = fs.losesName(r.RIno, r.P2)
+	}
 	err := fs.applyNS(r)
+	done()
 	if err != nil {
 		return err
 	}
@@ -299,6 +307,59 @@ func (fs *FS) apply(r *Record) error {
 	return nil
 }
 
+// losesName is called before name p of cache inode ino is removed from
+// backing. If the file lives on under other names, it gets a new ctime by
+// that: the function returned, to be called afterwards, puts it in the
+// snapshot. It does not when the file was changed by someone else.
+func (fs *FS) losesName(ino uint64, p string) func() {
+	none := func() {}
+	h, ok := fs.snapOf(ino)
+	if !ok {
+		return none
+	}
+	fd, err := unix.Open(fs.bpath(p), unix.O_PATH|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return none
+	}
+	var b unix.Stat_t
+	if unix.Fstat(fd, &b) != nil || h.snapSize != b.Size || h.snapMtime != unix.TimespecToNsec(b.Mtim) {
+		unix.Close(fd)
+		return none
+	}
+	fs.snapMu.Lock()
+	delete(fs.snapPend, ino)
+	fs.snapMu.Unlock()
+	fs.refreshSnap(ino, &b, p)
+	return func() {
+		// Some network file systems cannot stat it any more. They have
+		// no real ctime either, so what we have will do.
+		unix.Fstat(fd, &b)
+		unix.Close(fd)
+		fs.storeSnap(ino, &b)
+	}
+}
+
+// snapOf returns the meta header of cache inode ino, if the file is still
+// there and has a snapshot.
+func (fs *FS) snapOf(ino uint64) (metaHdr, bool) {
+	if ino == 0 {
+		return metaHdr{}, false
+	}
+	fs.statesMu.Lock()
+	st := fs.states[ino]
+	fs.statesMu.Unlock()
+	if st != nil {
+		st.mu.Lock()
+		defer st.mu.Unlock()
+		return st.metaHdr, st.flags&fSnap != 0 && !st.removed
+	}
+	h, _, err := fs.readMetaFile(ino)
+	if err != nil {
+		return metaHdr{}, false
+	}
+	return *h, h.flags&fSnap != 0
+}
+
 // flushSnaps refreshes the deferred snapshots. Paths are the latest
 // ones recorded; an object gone since is skipped.
 func (fs *FS) flushSnaps() {
@@ -325,13 +386,18 @@ func (fs *FS) flushSnaps() {
 	for ino, p := range pend {
 		var b unix.Stat_t
 		if unix.Lstat(fs.bpath(p), &b) != nil {
-			// Gone under that name. A hard link may live on under
-			// another one we do not know: forget the snapshot, so the
-			// next check compares size and mtime only.
-			fs.dropSnap(ino)
 			continue
 		}
-		if t := b.Mode & unix.S_IFMT; t == unix.S_IFREG || t == unix.S_IFDIR {
+		switch b.Mode & unix.S_IFMT {
+		case unix.S_IFREG:
+			h, ok := fs.snapOf(ino)
+			if ok && h.snapMount == fs.mountID && h.snapIno != b.Ino && (h.snapSize != b.Size || h.snapMtime != unix.TimespecToNsec(b.Mtim)) {
+				// Not that file: the one in the record is gone from
+				// the cache, and a new file has its inode number.
+				continue
+			}
+			fs.refreshSnap(ino, &b, p)
+		case unix.S_IFDIR:
 			fs.refreshSnap(ino, &b, p)
 		}
 	}
@@ -358,8 +424,12 @@ func (fs *FS) refreshSnap(ino uint64, b *unix.Stat_t, p string) {
 func (fs *FS) storeSnap(ino uint64, b *unix.Stat_t) (bino string) {
 	fs.statesMu.Lock()
 	st := fs.states[ino]
+	if st != nil {
+		st.refs++ // or it could be written and freed before we change it
+	}
 	fs.statesMu.Unlock()
 	if st != nil {
+		defer fs.putState(st)
 		st.mu.Lock()
 		defer st.mu.Unlock()
 		fs.adopt(ino, &st.metaHdr)
@@ -376,29 +446,6 @@ func (fs *FS) storeSnap(ino uint64, b *unix.Stat_t) (bino string) {
 	fs.mcache.put(ino, h)
 	fs.writeMetaFile(ino, encodeMeta(fs.bs, h, bm), false)
 	return h.bino
-}
-
-// dropSnap forgets the backing snapshot of cache inode ino.
-func (fs *FS) dropSnap(ino uint64) {
-	fs.statesMu.Lock()
-	st := fs.states[ino]
-	fs.statesMu.Unlock()
-	if st != nil {
-		st.mu.Lock()
-		if st.flags&fSnap != 0 {
-			st.flags &^= fSnap
-			st.metaDirty = true
-		}
-		st.mu.Unlock()
-		return
-	}
-	h, bm, err := fs.readMetaFile(ino)
-	if err != nil || h.flags&fSnap == 0 {
-		return
-	}
-	h.flags &^= fSnap
-	fs.mcache.put(ino, h)
-	fs.writeMetaFile(ino, encodeMeta(fs.bs, h, bm), false)
 }
 
 // checkBackingIno logs when the backing file we upload to is not the

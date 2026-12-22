@@ -249,6 +249,39 @@ func TestHoldCoarseTimes(t *testing.T) {
 	}
 }
 
+// Random changes, moved again and again with some of them flushed: they
+// always fit, and nothing is lost.
+func TestHoldRandomOps(t *testing.T) {
+	n := int64(6)
+	if v := os.Getenv("CFS_TEST_SEEDS"); v != "" {
+		fmt.Sscan(v, &n)
+	}
+	for seed := range n {
+		t.Run(fmt.Sprint("seed", seed), func(t *testing.T) {
+			t.Parallel()
+			randomOps(t, seed, func(e *env, r *rand.Rand) {
+				if left := e.fs.j.PendingCount(); left > 0 && r.Intn(4) > 0 {
+					left = r.Intn(left)
+					e.ctl("flush")
+					for e.fs.j.PendingCount() > left {
+						time.Sleep(100 * time.Microsecond)
+					}
+				}
+				e.fs.Interrupt()
+				e.unmount()
+				e.move(goCopy)
+				e.mount()
+				for h := e.fs.hold.Load(); h != nil; h = e.fs.hold.Load() {
+					if h.decided() {
+						t.Fatalf("held: %v\n%s", h, pendingOps(e.fs.j))
+					}
+					time.Sleep(time.Millisecond)
+				}
+			})
+		})
+	}
+}
+
 // The upload of a file is stopped halfway.
 func TestHoldPlainMoveInUpload(t *testing.T) {
 	for _, made := range []bool{false, true} {
@@ -262,7 +295,9 @@ func TestHoldPlainMoveInUpload(t *testing.T) {
 			want := randBytes(r, 60<<20)
 			must(t, os.WriteFile(e.m("f"), want, 0644))
 			e.ctl("flush")
-			waitFor(t, func() bool { return e.fs.uploaded.Load() > 1<<20 })
+			for e.fs.uploaded.Load() < 1<<20 {
+				time.Sleep(100 * time.Microsecond)
+			}
 			e.fs.Interrupt()
 			e.unmount()
 			if n := statOf(t, e.b("f")).Size; n == 0 || n >= int64(len(want)) {
@@ -292,6 +327,15 @@ var staleCases = []struct {
 		must(t, os.WriteFile(m("f"), []byte("first change"), 0644))
 	}, func(t *testing.T, m func(string) string) {
 		must(t, os.WriteFile(m("f"), []byte("second"), 0644))
+	}, []string{whyChanged, `"f"`}},
+	{"edit with the old time, changed with the old time", func(t *testing.T, m func(string) string) {
+		st := statOf(t, m("f"))
+		must(t, os.WriteFile(m("f"), []byte("our f"), 0644))
+		must(t, os.Chtimes(m("f"), time.Time{}, time.Unix(st.Mtim.Unix())))
+	}, func(t *testing.T, m func(string) string) {
+		st := statOf(t, m("f"))
+		must(t, os.WriteFile(m("f"), []byte("new f"), 0644))
+		must(t, os.Chtimes(m("f"), time.Time{}, time.Unix(st.Mtim.Unix())))
 	}, []string{whyChanged, `"f"`}},
 	{"edit, removed", func(t *testing.T, m func(string) string) {
 		must(t, os.WriteFile(m("f"), []byte("first change"), 0644))
@@ -928,6 +972,41 @@ func TestHoldCompactedJournal(t *testing.T) {
 		must(t, j.Close())
 	}
 	t.Logf("%d records checked", checked)
+}
+
+// A file with pending changes loses another name. That gives it a new
+// ctime in backing.
+func TestHoldOtherNameGone(t *testing.T) {
+	for _, how := range []string{"unlink", "replace"} {
+		t.Run(how, func(t *testing.T) {
+			e := newEnv(t, Config{})
+			must(t, os.WriteFile(e.b("a"), []byte("a"), 0644))
+			must(t, os.Link(e.b("a"), e.b("b")))
+			must(t, os.WriteFile(e.b("c"), []byte("c"), 0644))
+			e.mount()
+			e.readsAs("b", []byte("a"))
+			e.readsAs("a", []byte("a"))
+			if how == "unlink" {
+				must(t, os.Remove(e.m("b")))
+			} else {
+				must(t, os.Rename(e.m("c"), e.m("b")))
+			}
+			n := e.fs.j.LastSeq()
+			must(t, os.WriteFile(e.m("a"), []byte("changed"), 0644))
+			want := describe(t, e.mnt)
+			e.fs.flushUntil.Store(n)
+			waitFor(t, func() bool { return e.fs.j.PendingCount() == 1 })
+			e.unmount()
+			e.move(goCopy)
+			e.cfg.FlushDelay = time.Millisecond
+			e.mount()
+			if e.fs.j.PendingCount() != 1 {
+				t.Fatal(pendingOps(e.fs.j))
+			}
+			e.flushesAlone()
+			same(t, "backing", describe(t, e.back), want)
+		})
+	}
 }
 
 // rename(2) does nothing with two names of one file.

@@ -878,7 +878,9 @@ Other records are about names. The journal is replayed on a tree of names, which
 gives the names that each object has now, and `lstat` its inode number. An
 object that is gone gets a random number with the high bit set, the same in all
 its records, as compaction and the order of the flusher go by that. (Its old
-number may be that of another file now.) If one file has several meta files, an
+number may be that of another file now.) If only names of it are gone, and no
+record is about the others, its old meta file tells which file it is. If one
+file has several meta files, an
 older version has used the copy without noticing: the latest birth time is that
 of the newest one, and what only the older ones know (dirty blocks above all) is
 added to it.
@@ -989,19 +991,24 @@ A file with the size and mtime that the cache has is fine in all cases, as are a
 new symlink with the same target and a link that is there already: then the
 original of the copy has written the change, and it is just written again. If it
 has renamed or replaced something, the old name is gone or is another file, and
-the changes are held, although nothing would be lost. A linked file (one with an
-entry in `links/`) may have a new ctime, as each name that comes or goes gives
-it one.
+the changes are held, although nothing would be lost. If data was written and the
+old mtime set back, that size and mtime say nothing, and only the snapshot counts.
 
-`rs` and `rm` are the snapshot of the file at the time of the removal. If the
-flusher had already set its mtime then, the snapshot is older; so the record also
-has the mtime in the cache (`mt`). Compaction moves these fields along when it
-turns a rename into a removal or merges two renames. Older versions ignore them.
-Removals in a journal of an older version do not have them: they are held, unless
-the file is gone or empty.
+`rs` and `rm` are the size and mtime in the snapshot of the file at the time of
+the removal (`rs` is the size in the cache if there is none). An upload may come
+between the removal and its record's turn, so what is there may also have the
+mtime that the file had in the cache then (`mt`), be like in another removal of a
+name of the same file, or be as in the snapshot now if the file has other names
+left. Compaction moves these fields along when it turns a rename into a removal
+or merges two renames. Older versions ignore them. Removals in a journal of an
+older version do not have them: they are held, unless the file is gone or empty,
+or the snapshot tells.
 
-An upload that stops halfway (unmount) leaves a file that is neither old nor new.
-It gets a new snapshot, so that the rest is written after a move.
+So the snapshots must follow what the flusher itself does. An upload that stops
+halfway (unmount) leaves a file that is neither old nor new; it gets a new
+snapshot, so that the rest is written after a move. A file that loses one of its
+names in backing gets a new ctime by that, which goes into the snapshot too
+(`losesName`).
 
 If backing cannot be asked (an I/O error), or is another directory than before and
 empty (not mounted?), the changes stay held, and it is tried again every minute

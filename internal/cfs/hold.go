@@ -405,6 +405,8 @@ func (fs *FS) pendingChecks() []backCheck {
 	tree := newNSTree()
 	seen := map[*nsNode]bool{}
 	removed := map[*nsNode]*Record{}
+	victims := map[uint64][]*Record{} // by inode: a file can lose several names
+	data := map[*nsNode]bool{}
 	var checks []backCheck
 	var later []func()
 	add := func(path string, fits func(b *unix.Stat_t) string) {
@@ -418,11 +420,11 @@ func (fs *FS) pendingChecks() []backCheck {
 		seen[n] = true
 		later = append(later, func() {
 			if r := removed[n]; r != nil {
-				add(n.back, func(b *unix.Stat_t) string { return fs.fitsRemoval(r, n, b) })
+				add(n.back, func(b *unix.Stat_t) string { return fs.fitsRemoval(r, victims[r.victim()], n, b) })
 				return
 			}
 			e := fs.entryAt(tree.paths(n))
-			add(n.back, func(b *unix.Stat_t) string { return fs.fitsChange(e, n.back, b) })
+			add(n.back, func(b *unix.Stat_t) string { return fs.fitsChange(e, data[n], n.back, b) })
 		})
 	}
 	// The names in the cache and the journal agree under nsMu.
@@ -445,10 +447,14 @@ func (fs *FS) pendingChecks() []backCheck {
 		switch {
 		case r.Op == OpUnlink || r.Op == OpRmdir:
 			removed[s.obj] = r
+			victims[r.Ino] = append(victims[r.Ino], r)
 		case s.over != nil && r.Flags&renameExchange == 0:
 			removed[s.over] = r
+			victims[r.RIno] = append(victims[r.RIno], r)
 		}
 		switch r.Op {
+		case OpData:
+			data[s.obj] = true
 		case OpRename:
 			asBefore(s.dir2)
 		case OpMkdir, OpMknod, OpSymlink, OpLink:
@@ -467,8 +473,16 @@ func (fs *FS) pendingChecks() []backCheck {
 	return checks
 }
 
-func (e *cacheEntry) sameTimes(b *unix.Stat_t) bool {
+// like reports whether b has the size and mtime of the cache file, so it
+// has our changes.
+func (e *cacheEntry) like(b *unix.Stat_t) bool {
 	return b.Size == e.st.Size && b.Mtim == e.st.Mtim
+}
+
+// likeBefore reports whether the cache file has the size and mtime that
+// its backing file had before.
+func (e *cacheEntry) likeBefore() bool {
+	return e.h.flags&fSnap != 0 && e.h.snapSize == e.st.Size && e.h.snapMtime == unix.TimespecToNsec(e.st.Mtim)
 }
 
 func (fs *FS) sameTarget(path, target string) bool {
@@ -477,8 +491,9 @@ func (fs *FS) sameTarget(path, target string) bool {
 }
 
 // fitsChange: something changes, or moves, what is at path in backing.
-// e is the cache entry with the changes.
-func (fs *FS) fitsChange(e *cacheEntry, path string, b *unix.Stat_t) string {
+// data tells whether that is its data. e is the cache entry with the
+// changes.
+func (fs *FS) fitsChange(e *cacheEntry, data bool, path string, b *unix.Stat_t) string {
 	switch {
 	case b == nil:
 		return whyGone
@@ -494,8 +509,9 @@ func (fs *FS) fitsChange(e *cacheEntry, path string, b *unix.Stat_t) string {
 	case e.typ != unix.S_IFREG:
 		// A directory always changes; what is in it counts.
 		return ""
-	case e.sameTimes(b):
-		// Its data did not change, or our change is there already.
+	case e.like(b) && !(data && e.likeBefore()):
+		// Its data did not change, or our change is there already. That
+		// says nothing if the mtime was set back after the change.
 		return ""
 	case e.h.flags&fSnap == 0:
 		if b.Size == 0 && e.h.flags&fData != 0 && e.h.backingSize == 0 {
@@ -505,16 +521,21 @@ func (fs *FS) fitsChange(e *cacheEntry, path string, b *unix.Stat_t) string {
 		return whyUnknown
 	case fs.snapMatches(&e.h, b, false):
 		return ""
-	case e.h.bino != "" && b.Size == e.h.snapSize && unix.TimespecToNsec(b.Mtim) == e.h.snapMtime:
-		// Only the ctime is new: another name of it came or went,
-		// maybe by a change of ours.
-		return ""
 	}
 	return whyChanged
 }
 
+// victim returns the inode of what r removes.
+func (r *Record) victim() uint64 {
+	if r.Op == OpRename {
+		return r.RIno
+	}
+	return r.Ino
+}
+
 // fitsRemoval: record r removes n, or puts something else in its place.
-func (fs *FS) fitsRemoval(r *Record, n *nsNode, b *unix.Stat_t) string {
+// same are the records that remove names of that file, r included.
+func (fs *FS) fitsRemoval(r *Record, same []*Record, n *nsNode, b *unix.Stat_t) string {
 	if b == nil {
 		return "" // gone already
 	}
@@ -545,10 +566,18 @@ func (fs *FS) fitsRemoval(r *Record, n *nsNode, b *unix.Stat_t) string {
 		return ""
 	case typ != unix.S_IFREG && typ != unix.S_IFLNK, typ == unix.S_IFREG && b.Size == 0:
 		return "" // nothing in it to lose
-	case typ == unix.S_IFREG && r.RMtime != 0 && b.Size == r.RSize && mtime == r.RMtime,
-		typ == unix.S_IFREG && r.Mtime != 0 && mtime == r.Mtime:
-		return ""
-	case r.RMtime == 0 && r.Name == "":
+	case typ == unix.S_IFREG:
+		// Uploads between the records may have changed it since.
+		for _, v := range same {
+			if v.Mtime != 0 && (mtime == v.Mtime || mtime == v.RMtime && b.Size == v.RSize) {
+				return ""
+			}
+		}
+		if h, ok := fs.snapOf(r.victim()); ok && fs.snapMatches(&h, b, false) {
+			return ""
+		}
+	}
+	if r.RMtime == 0 && r.Name == "" {
 		return whyUnknown
 	}
 	return whyChanged
@@ -581,7 +610,7 @@ func (fs *FS) fitsNew(r *Record, n *nsNode, e *cacheEntry, path string, b *unix.
 			return ""
 		}
 	case unix.S_IFREG:
-		if e.sameTimes(b) || r.Op == OpMknod && b.Size == 0 {
+		if e.like(b) || r.Op == OpMknod && b.Size == 0 || e.h.flags&fSnap != 0 && fs.snapMatches(&e.h, b, false) {
 			return ""
 		}
 	default:

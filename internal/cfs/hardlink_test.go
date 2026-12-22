@@ -294,7 +294,8 @@ func TestUploadHeldWhenDataNotFound(t *testing.T) {
 }
 
 // copyCache copies a cache directory as rsync -aH does: the files get
-// new inode numbers.
+// new inode numbers, and those in a directory come before what is in the
+// directories below it.
 func copyCache(t *testing.T, from, to string) {
 	t.Helper()
 	type dir struct {
@@ -303,14 +304,33 @@ func copyCache(t *testing.T, from, to string) {
 	}
 	var dirs []dir // they get mode and times when they are full
 	seen := map[uint64]string{}
-	must(t, filepath.Walk(from, func(p string, fi os.FileInfo, err error) error {
+	var walk func(p string) error
+	walk = func(p string) error {
+		fi, err := os.Lstat(p)
 		if err != nil {
 			return err
 		}
 		q := to + strings.TrimPrefix(p, from)
 		if fi.IsDir() {
 			dirs = append(dirs, dir{q, fi})
-			return os.MkdirAll(q, 0700)
+			if err := os.MkdirAll(q, 0700); err != nil {
+				return err
+			}
+			names, err := os.ReadDir(p)
+			if err != nil {
+				return err
+			}
+			for _, below := range []bool{false, true} {
+				for _, n := range names {
+					if n.IsDir() != below {
+						continue
+					}
+					if err := walk(filepath.Join(p, n.Name())); err != nil {
+						return err
+					}
+				}
+			}
+			return nil
 		}
 		ino := statOf(t, p).Ino
 		if o := seen[ino]; o != "" {
@@ -335,7 +355,8 @@ func copyCache(t *testing.T, from, to string) {
 			return err
 		}
 		return os.Chtimes(q, fi.ModTime(), fi.ModTime())
-	}))
+	}
+	must(t, walk(from))
 	for i := len(dirs) - 1; i >= 0; i-- {
 		d := dirs[i]
 		must(t, os.Chmod(d.to, d.fi.Mode().Perm()))

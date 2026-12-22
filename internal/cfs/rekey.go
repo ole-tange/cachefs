@@ -788,6 +788,12 @@ func (r *rekeyer) matchRecords(id *identity) {
 		}
 		if ids[old] == 0 {
 			ids[old] = newGen() | 1<<63
+			// It may have other names, which no record is about.
+			if x := r.metas[old]; x != nil && x.link != "" {
+				if m := r.byGen[x.h.gen]; m != nil && !m.ent.lone {
+					ids[old] = m.ent.ino
+				}
+			}
 		}
 		*f.p = ids[old]
 	}

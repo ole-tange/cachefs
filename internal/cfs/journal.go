@@ -71,9 +71,10 @@ type Record struct {
 	RIno uint64 `json:"ri,omitempty"`
 	// RSize and RMtime are the size and mtime (ns) in backing of the
 	// regular file that this unlink or rename removes there; no RMtime:
-	// not known. Mtime is the one it had in the cache: that of backing,
-	// if our own last change of the file has got there. Name is the
-	// target if it is a symlink. Only hold.go looks at them.
+	// not known, then RSize is that in the cache. Mtime is the one it had
+	// in the cache: that of backing, if our own last change of the times
+	// has got there. Name is the target if it is a symlink. Only hold.go
+	// looks at them.
 	RSize  int64 `json:"rs,omitempty"`
 	RMtime int64 `json:"rm,omitempty"`
 	// Cancel and X are records compaction cancelled (they become noops)
