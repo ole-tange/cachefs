@@ -121,7 +121,7 @@ rekeys the cache by itself. It logs how long it took: about 10 seconds for
 
 | Left out | Cost |
 |---|---|
-| `-H` | the cached data is fetched again (pending changes survive); the copy takes twice the space |
+| `-H` | the copy takes twice the space until its first mount, which is slower; files that are alike in size, mtime and data are fetched again |
 | `-S` | the copy takes the full size of the files, also what is not cached, and the first mount is slower |
 | `-A`, `-X` | ACLs and other extended attributes are missing in the mount |
 | `--delete` | when COPY exists already: old files are left in it |

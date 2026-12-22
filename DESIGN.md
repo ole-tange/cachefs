@@ -942,10 +942,17 @@ fetched again, so in doubt it is dropped:
 that create the file, and the directories above it, if it was never in
 backing): in a live copy the journal may be older than the meta files. In a copy
 made without hard links (`rsync -a`) the `.d` file is a file of its own. It is
-linked to the names that the journal gives it. Without hard links, only files
-with pending changes are kept. A changed file whose name nothing tells is saved
+linked to the names that the journal gives it. A changed file whose name nothing tells is saved
 as `unplaced/<generation>`. If the meta file of a file with a data record is
 lost, all data in the file that is not zero counts as changed.
+
+**Unchanged files in a copy without hard links** (`placeLone`, only if clean data
+can be trusted) are found by comparing: the file in `data/` has the same size and
+mtime as its `.d` file, and the same data in the cached blocks. The first 4 KiB
+of each block are compared, or all of it if several files have that size and
+mtime. If two files are the same in all this, or more than 16 are to be compared,
+their data is dropped and fetched again: a name is never guessed. The copy in
+`data/` is then replaced by a link to the `.d` file, which frees its space.
 
 Backing may have changed since the copy was made, so nothing is written to it
 until the changes were compared with it (see *Held changes*). The rekey notes the

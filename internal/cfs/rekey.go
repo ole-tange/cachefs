@@ -441,7 +441,7 @@ type newMeta struct {
 	h    metaHdr
 	bm   []byte
 	data string // a path of the file, for its new ".d" link; "": no cached data
-	// named: pending records are about it. queued: one is a data record.
+	// named: its names are known, by pending records or placeLone. queued: one is a data record.
 	named, queued bool
 	// rebuild: blocks that hold data but are not cached according to the
 	// meta file are local changes.
@@ -502,6 +502,7 @@ func (fs *FS) rekey(p place) error {
 	r.matchFiles()
 	r.matchRecords(p.id)
 	if r.whole {
+		r.placeLone()
 		if err := r.each(r.findHoles); err != nil {
 			return err
 		}
@@ -900,6 +901,100 @@ func (r *rekeyer) resolve(n *nsNode, o *rekeyObj) {
 		}
 		m.rebuild = true
 	}
+}
+
+// maxAlike is how many files of the same size and mtime are compared.
+const maxAlike = 16
+
+// placeLone finds the names of the unchanged files in a copy made without
+// hard links. There the file in data/ is a copy of the ".d" file: it has
+// the same size, mtime and data. If several files are alike in that, their
+// data is fetched again.
+func (r *rekeyer) placeLone() {
+	type key struct{ size, mtime int64 }
+	lone := map[key][]*newMeta{}
+	for _, m := range r.byIno {
+		if m.ent.lone && !m.named && m.h.flags&fData != 0 && !hasBits(m.bm, bDirty) {
+			k := key{m.ent.size, m.ent.mtime}
+			lone[k] = append(lone[k], m)
+		}
+	}
+	if len(lone) == 0 {
+		return
+	}
+	named := map[key][]*dataEnt{}
+	for _, e := range r.ents {
+		if k := (key{e.size, e.mtime}); e.is(unix.S_IFREG) && lone[k] != nil {
+			named[k] = append(named[k], e)
+		}
+	}
+	for k, ms := range lone {
+		ents := named[k]
+		if len(ents) == 0 || len(ents) > maxAlike || len(ms) > maxAlike {
+			continue
+		}
+		is := map[*newMeta][]*dataEnt{}
+		of := map[*dataEnt]int{}
+		for _, m := range ms {
+			for _, e := range ents {
+				if r.sameData(m, e, len(ents)+len(ms) > 2) {
+					is[m] = append(is[m], e)
+					of[e]++
+				}
+			}
+		}
+		for m, es := range is {
+			// A file with a meta file of its own was used since.
+			if len(es) != 1 || of[es[0]] != 1 || r.byIno[es[0].ino] != nil {
+				continue
+			}
+			for _, p := range es[0].paths {
+				r.c.Relink = append(r.c.Relink, relink{fileName(p), m.ent.ino})
+				m.ent.paths = append(m.ent.paths, p)
+			}
+			m.named = true
+		}
+	}
+}
+
+// sameData reports whether file e in data/ has the cached blocks of m:
+// all of them, or the start of each unless full.
+func (r *rekeyer) sameData(m *newMeta, e *dataEnt, full bool) bool {
+	a, blocks, err := r.openData(m)
+	if err != nil {
+		return false
+	}
+	defer unix.Close(a.fd)
+	b := a
+	if b.fd, err = unix.Open(r.fs.cpath(e.paths[0]), unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0); err != nil {
+		return false
+	}
+	defer unix.Close(b.fd)
+	n := len(zeroPage)
+	if full {
+		n = a.bs
+	}
+	abuf, bbuf := make([]byte, n), make([]byte, n)
+	for i := int64(0); i < blocks; i++ {
+		if getBits(m.bm, i) == bNone {
+			continue
+		}
+		if a.hole(i) != b.hole(i) {
+			return false
+		}
+		an, err := unix.Pread(a.fd, abuf, i*int64(a.bs))
+		if err != nil {
+			return false
+		}
+		bn, err := unix.Pread(b.fd, bbuf, i*int64(a.bs))
+		if err != nil {
+			return false
+		}
+		if !bytes.Equal(abuf[:an], bbuf[:bn]) {
+			return false
+		}
+	}
+	return true
 }
 
 // each calls fn for all new meta files, from several goroutines.
