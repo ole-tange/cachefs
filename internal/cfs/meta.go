@@ -48,6 +48,9 @@ import (
 //	208 i64  backing ctime (ns)  } what the backing file looked like when
 //	216 i64  backing size        } the cached data was right (fSnap); checked
 //	224 u64  backing inode       } at the first open after a mount
+//	232 u64  mount the snapshot was taken in
+//	240 u64  id of the backing it was taken of (0: unknown, written by an
+//	         older version); see identity.go
 //	256      bitmap, 2 bits per block, block b in byte b/4 bits (b%4)*2
 //
 // Regular files with cached data (fData) also have "<ino>.d" next to
@@ -75,6 +78,8 @@ type btime struct {
 	nsec uint32
 }
 
+func (b btime) ns() int64 { return b.sec*1e9 + int64(b.nsec) }
+
 type metaHdr struct {
 	flags       uint32
 	backingSize int64
@@ -96,11 +101,15 @@ type metaHdr struct {
 	// inode numbers can be compared even on backing file systems that
 	// number them anew on each mount.
 	snapMount uint64
+	// snapBack: the id of the backing directory the snapshot was taken
+	// of (identity.go), 0 if unknown.
+	snapBack uint64
 }
 
-// setSnap records what the backing file looks like now.
-func (h *metaHdr) setSnap(b *unix.Stat_t, mount uint64) {
-	h.snapMount = mount
+// setSnap records in h what the backing file looks like now.
+func (fs *FS) setSnap(h *metaHdr, b *unix.Stat_t) {
+	h.snapMount = fs.mountID
+	h.snapBack = fs.ident.BackingID
 	h.flags |= fSnap
 	h.snapMtime = unix.TimespecToNsec(b.Mtim)
 	h.snapCtime = unix.TimespecToNsec(b.Ctim)
@@ -113,10 +122,18 @@ func (h *metaHdr) setSnap(b *unix.Stat_t, mount uint64) {
 // backing: sshfs (without -o use_ino), encfs on top of it and other
 // network file systems number inodes anew at each mount. Across mounts
 // size, mtime and ctime decide; ctime cannot be set back, so a replaced
-// file still shows.
-func (h *metaHdr) snapMatches(b *unix.Stat_t, cmpIno bool) bool {
-	return h.snapMtime == unix.TimespecToNsec(b.Mtim) && h.snapCtime == unix.TimespecToNsec(b.Ctim) &&
-		h.snapSize == b.Size && (!cmpIno || h.snapIno == b.Ino)
+// file still shows. In a backing that was restored from a copy every
+// ctime is new, so there only size and mtime decide.
+func (fs *FS) snapMatches(h *metaHdr, b *unix.Stat_t, cmpIno bool) bool {
+	return h.snapMtime == unix.TimespecToNsec(b.Mtim) && h.snapSize == b.Size &&
+		(h.snapCtime == unix.TimespecToNsec(b.Ctim) || fs.otherBacking(h)) &&
+		(!cmpIno || h.snapIno == b.Ino)
+}
+
+// otherBacking reports whether the snapshot in h was taken of another
+// backing directory than the one mounted now: this one is a copy.
+func (fs *FS) otherBacking(h *metaHdr) bool {
+	return h.snapBack != 0 && h.snapBack != fs.ident.BackingID
 }
 
 func encodeMeta(bs int64, h *metaHdr, bitmap []byte) []byte {
@@ -151,6 +168,7 @@ func encodeMeta(bs int64, h *metaHdr, bitmap []byte) []byte {
 	le.PutUint64(buf[216:], uint64(h.snapSize))
 	le.PutUint64(buf[224:], h.snapIno)
 	le.PutUint64(buf[232:], h.snapMount)
+	le.PutUint64(buf[240:], h.snapBack)
 	copy(buf[metaHeaderSize:], bitmap)
 	return buf
 }
@@ -188,6 +206,7 @@ func decodeMeta(buf []byte, bs int64) (*metaHdr, []byte, error) {
 		snapSize:    int64(le.Uint64(buf[216:])),
 		snapIno:     le.Uint64(buf[224:]),
 		snapMount:   le.Uint64(buf[232:]),
+		snapBack:    le.Uint64(buf[240:]),
 	}
 	var bm []byte
 	if h.flags&fData != 0 {
@@ -265,6 +284,7 @@ func (fs *FS) readMetaFile(ino uint64) (*metaHdr, []byte, error) {
 }
 
 func (fs *FS) writeMetaFile(ino uint64, buf []byte, sync bool) error {
+	defer fs.metaWrites.Add(1)
 	p := fs.metaPath(ino)
 	f, err := os.OpenFile(p, os.O_CREATE|os.O_WRONLY, 0600)
 	if os.IsNotExist(err) {
@@ -287,6 +307,21 @@ func (fs *FS) writeMetaFile(ino uint64, buf []byte, sync bool) error {
 	return nil
 }
 
+// readMetaHdr reads only the header of the meta file at path p.
+func readMetaHdr(p string, bs int64) (*metaHdr, error) {
+	f, err := os.Open(p)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	buf := make([]byte, metaHeaderSize)
+	if _, err := f.ReadAt(buf, 0); err != nil {
+		return nil, err
+	}
+	h, _, err := decodeMeta(buf, bs)
+	return h, err
+}
+
 // lstatx stats a cache entry and returns its birth time too.
 func lstatx(path string, st *unix.Stat_t) (btime, error) {
 	return statxAt(unix.AT_FDCWD, path, unix.AT_SYMLINK_NOFOLLOW, st)
@@ -295,6 +330,9 @@ func lstatx(path string, st *unix.Stat_t) (btime, error) {
 func fstatx(fd int, st *unix.Stat_t) (btime, error) {
 	return statxAt(fd, "", unix.AT_EMPTY_PATH, st)
 }
+
+// testHookNoBtime (tests): the file systems have no birth times.
+var testHookNoBtime bool
 
 func statxAt(dirfd int, path string, flags int, st *unix.Stat_t) (btime, error) {
 	var x unix.Statx_t
@@ -316,7 +354,7 @@ func statxAt(dirfd int, path string, flags int, st *unix.Stat_t) (btime, error) 
 		Mtim:    unix.Timespec{Sec: x.Mtime.Sec, Nsec: int64(x.Mtime.Nsec)},
 		Ctim:    unix.Timespec{Sec: x.Ctime.Sec, Nsec: int64(x.Ctime.Nsec)},
 	}
-	if x.Mask&unix.STATX_BTIME == 0 {
+	if x.Mask&unix.STATX_BTIME == 0 || testHookNoBtime {
 		return btime{}, nil
 	}
 	return btime{x.Btime.Sec, x.Btime.Nsec}, nil
@@ -443,5 +481,6 @@ func (fs *FS) updateMetaPath(cp string, fn func(h *metaHdr)) error {
 func (fs *FS) dropMeta(ino uint64) {
 	os.Remove(fs.metaPath(ino))
 	os.Remove(fs.linkPath(ino))
+	fs.metaWrites.Add(1)
 	fs.mcache.drop(ino)
 }

@@ -370,15 +370,14 @@ type lruSnap struct {
 }
 
 // takeLRUSnap is called at mount before anything in the cache is
-// changed. If the last unmount was clean, it reads lru.snap. Either way
-// it removes clean and lru.snap and makes that durable, so a crash
-// from now on leads to the full scan. It returns nil if there is no
-// valid snapshot, and an error only if the marker cannot be removed.
-func (fs *FS) takeLRUSnap() (*lruSnap, error) {
+// changed. If use is set (the last unmount was clean, and the cache was
+// not moved since), it reads lru.snap. Either way it removes clean and
+// lru.snap and makes that durable, so a crash from now on leads to the
+// full scan. It returns nil if there is no valid snapshot, and an error
+// only if the marker cannot be removed.
+func (fs *FS) takeLRUSnap(use bool) (*lruSnap, error) {
 	var snap *lruSnap
-	_, err := os.Lstat(fs.cleanPath())
-	clean := err == nil
-	if clean {
+	if use {
 		t0 := time.Now()
 		l, h, err := readLRUSnapFile(fs.lruSnapPath(), fs.lruSnapWant())
 		if err != nil {
@@ -387,7 +386,7 @@ func (fs *FS) takeLRUSnap() (*lruSnap, error) {
 			snap = &lruSnap{l: l, hdr: h, dur: time.Since(t0)}
 		}
 	} else if _, err := os.Lstat(fs.lruSnapPath()); err == nil {
-		fs.log.Printf("lru.snap without the clean marker (no clean unmount): reading all meta files")
+		fs.log.Printf("lru.snap not used (no clean unmount, or the cache was moved): reading all meta files")
 	}
 	removed := false
 	for _, p := range []string{fs.cleanPath(), fs.lruSnapPath(), fs.lruSnapPath() + ".tmp"} {
@@ -438,11 +437,18 @@ func (fs *FS) writeLRUSnap() error {
 	if err := syncDir(fs.cfg.CacheDir); err != nil {
 		return err
 	}
-	f, err := os.OpenFile(fs.cleanPath(), os.O_CREATE|os.O_WRONLY, 0600)
+	f, err := os.OpenFile(fs.cleanPath(), os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0600)
 	if err != nil {
 		return err
 	}
-	if err := f.Close(); err != nil {
+	_, err = fmt.Fprintln(f, fs.ident.Session)
+	if err == nil {
+		err = f.Sync()
+	}
+	if err2 := f.Close(); err == nil {
+		err = err2
+	}
+	if err != nil {
 		return err
 	}
 	if err := syncDir(fs.cfg.CacheDir); err != nil {

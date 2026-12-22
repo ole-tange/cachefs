@@ -47,8 +47,10 @@ CACHE/
   journal.done       operations done out of order (see *Parallel flush*)
   blocksize          the block size the cache was created with
   cacheid            random id of this cache, created at the first mount
+  identity           which place and which backing the cache belongs to (see *Moved cache*)
   lru.snap           LRU snapshot written at clean unmount (see *LRU snapshot*)
-  clean              exists after a clean unmount, until the next mount changes anything
+  clean              exists after a clean unmount, until the next mount changes anything;
+                     holds the session in identity
   paused             exists when flushing is paused
 ```
 
@@ -79,6 +81,9 @@ made anew, with its inode numbers given to other files. So before a name is
 linked, the cache file's snapshot is compared with the `lstat` of the new name:
 
 * Snapshot from this mount: the inode number decides.
+* Snapshot of another backing directory (see *Restored backing*): another file.
+  Its inode number says nothing here, and two files with the same size and mtime
+  are common.
 * From an earlier mount: the same size, mtime and ctime is the same file. If
   they differ, the birth time (`statx`, one more call) decides where backing has
   one. Born after the snapshot's ctime: another file. Born before, with a ctime
@@ -105,6 +110,14 @@ in this mount. The others are compared with it by one `lstat` each when they are
 looked up after that, and all names in a changed directory when it is merged. A
 name that is another file gets a new cache file, renamed over the old name.
 Files with local changes are left alone.
+
+A file system can have another device number at each mount. When backing is
+surely the same directory as at the last mount, its files keep the device number
+in the index that they had when the index was begun (`index_dev` in
+`identity`), so entries are still found. When that cannot be told, the names
+that come are looked up by the new number, and a file whose snapshot is renewed
+moves its entry. Other file systems mounted below backing always go by their
+number now.
 
 ### Open files
 
@@ -159,6 +172,7 @@ bytes, little endian, version 2):
 | 192 | number of names of the backing hard link not yet in the cache |
 | 200–224 | snapshot of the backing file/directory: mtime, ctime, size, inode |
 | 232 | mount id for the snapshot (random id for the mount it was taken in) |
+| 240 | backing id for the snapshot (see *Restored backing*); 0: unknown |
 | 256 | bitmap, 2 bits per block |
 
 Bitmap: `00` not cached, `01` cached and clean, `11` dirty, `10` reserved.
@@ -187,16 +201,19 @@ and the journal are fsynced:
 
 1. write `lru.snap.tmp`, fsync it, rename it to `lru.snap`
 2. fsync the cache directory
-3. create `clean`, fsync the cache directory
+3. create `clean` with the session of this mount (from `identity`), fsync it
+   and the cache directory
 
 Mount, before anything in the cache is changed (journal replay, eviction,
 writes, the `meta/` migration):
 
-1. if `clean` exists, read and check `lru.snap`
+1. if `clean` exists and holds the session in `identity`, and the cache was not
+   moved (see *Moved cache*), read and check `lru.snap`
 2. remove `clean` and `lru.snap`, fsync the cache directory (if that fails,
    the mount fails: a `clean` left behind would make the mount after a crash
    trust an old snapshot)
-3. with a valid snapshot: load it; otherwise run the full scan
+3. write a new `identity` with a new session
+4. with a valid snapshot: load it; otherwise run the full scan
 
 So a crash at any point after the mount, or before `clean` was written at
 unmount, leads to the full scan. A `lru.snap` without `clean` is stale and
@@ -770,6 +787,69 @@ keeps backing awake. `sync` writes at once, as always. Not avoided: the
 `stat` of the backing root at mount and `statfs` (at most every 30 s), which
 normally need no disk access. `status` shows `nearline` (asleep, or how long
 it is still awake) and `nearline_wakes`.
+
+## Moved cache
+
+The meta files, the `.d` links, `lru.snap` and the journal name files by their
+inode numbers in `cache/data`. In a copy of the cache (rsync, a restored backup)
+the files have other numbers. The first thing a mount does is to see if that has
+happened (`identity.go`, `findPlace`). So far a moved cache is only detected: it
+is logged, `lru.snap` is not used, and nothing else is different.
+
+`CACHE/identity` (JSON) is written anew at every mount: temporary file, fsync,
+rename, fsync of the directory. It holds
+
+* `session`: random, new at every mount. `clean` repeats it, so a marker that a
+  backup or an incremental copy brought from another session is not believed.
+* `self`, `data`, `meta`: inode number and birth time of the file itself and of
+  the two directories. All 0 after a mount of a moved cache, which stays moved.
+* `backing`, `backing_id`, `index_dev`: see below.
+
+The cache was moved if one of these is true:
+
+* An inode number or birth time does not fit. A restore over the same cache
+  directory keeps the directories, but gives `identity` a new inode number.
+* The ctime of `identity` is more than 2 seconds later than its mtime. cachefs
+  sets the mtime to the time now; a program that writes the file in place (`cp
+  -a`, `rsync --inplace`) sets the old one. A `chmod` or `chown` of the file
+  counts too.
+* The file system has no birth times, and one of the first 100 `.d` links does
+  not fit its name.
+* There is no usable `identity` (a cache of an older version), and a `.d` link
+  has another inode number than its name, or (the first 100) another birth time
+  than its meta file. An older version may have used the copy, so that some
+  links fit. Therefore all links are looked at, once, at the first mount after
+  the upgrade. In a cache without `.d` links, `data/` must have its meta file.
+  An empty `clean` is believed here, if nothing has moved.
+
+If in doubt the cache is taken for moved: that costs time, while the opposite
+mistake could show and upload the wrong data.
+
+rsync skips files with the same size and mtime (in whole seconds). So that
+`identity` is not skipped when a backup is restored that was made earlier in the
+same mount, the checkpointer gives it a new mtime when meta files or the journal
+have been written since the last time (at most one call every 2 seconds, and one
+at unmount).
+
+Not detected: a restore over the same directory of a backup made less than 2
+seconds before the last change (or, when written in place, less than 2 seconds
+before the restore), and a restore of only parts of the cache, without
+`identity`.
+
+### Restored backing
+
+`identity` also has the inode number and birth time of the backing directory,
+and a random `backing_id`, which each snapshot in the meta files repeats. When
+the birth time is another one, backing was restored to a new directory, or is
+another disk: it gets a new `backing_id`. Every ctime in a restored copy is new,
+so files and directories whose snapshot is of the earlier backing are compared
+on size and mtime only. The new snapshot has the new id, so from then on ctime
+counts again.
+
+If a birth time is unknown (sshfs and other FUSE file systems, or a snapshot of
+an older version), nothing is relaxed: the inode number does not tell, as such
+file systems number their root anew at each mount. The same goes for a backup
+restored into the same backing directory.
 
 ## Eviction
 

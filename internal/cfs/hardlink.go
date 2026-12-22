@@ -29,8 +29,20 @@ import (
 // compared with that when they are looked up, or listed in a changed
 // directory, and get a cache file of their own if they are another file.
 
-// binoKey is the name in cache/links of backing file b.
-func binoKey(b *unix.Stat_t) string { return fmt.Sprintf("%x-%x", b.Dev, b.Ino) }
+// binoKey is the name in cache/links of backing file b. A file system
+// can have another device number at each mount. That of the backing
+// directory is written as it was when the index was begun (IndexDev);
+// another file system below it that now has this number swaps with it.
+func (fs *FS) binoKey(b *unix.Stat_t) string {
+	dev := b.Dev
+	switch dev {
+	case fs.backingDev:
+		dev = fs.ident.IndexDev
+	case fs.ident.IndexDev:
+		dev = fs.backingDev
+	}
+	return fmt.Sprintf("%x-%x", dev, b.Ino)
+}
 
 func (fs *FS) indexPath(key string) string { return filepath.Join(fs.linksDir, key) }
 
@@ -110,10 +122,13 @@ func (fs *FS) isBackingOf(cst *unix.Stat_t, bt btime, key string, b *unix.Stat_t
 			return false, true // the entry was not removed (crash)
 		case !ok || h.flags&fSnap == 0:
 			return likeCopy, likeCopy
+		case fs.otherBacking(&h):
+			// The inode number was that of a file in another backing.
+			return false, true
 		case h.snapMount == fs.mountID:
 			return h.snapIno == b.Ino, true
 		}
-		same = h.snapMatches(b, false)
+		same = fs.snapMatches(&h, b, false)
 		return same, same
 	}
 	if same, sure := check(); sure {
@@ -123,8 +138,7 @@ func (fs *FS) isBackingOf(cst *unix.Stat_t, bt btime, key string, b *unix.Stat_t
 		var now unix.Stat_t
 		born, err := lstatx(bp, &now)
 		if err == nil && now.Ino == b.Ino && born != (btime{}) {
-			bornNs := born.sec*1e9 + int64(born.nsec)
-			if bornNs > h.snapCtime {
+			if born.ns() > h.snapCtime {
 				return false
 			}
 			likeSnap := b.Size == h.snapSize && bmtime == h.snapMtime
@@ -181,8 +195,8 @@ func (fs *FS) pin(ino uint64, bt btime, idx string, b *unix.Stat_t) {
 		return
 	}
 	fs.adopt(ino, &h)
-	if h.flags&fSnap == 0 || h.snapMatches(b, false) {
-		fs.updateMeta(ino, bt, func(h *metaHdr) { h.setSnap(b, fs.mountID) })
+	if h.flags&fSnap == 0 || fs.snapMatches(&h, b, false) {
+		fs.updateMeta(ino, bt, func(h *metaHdr) { fs.setSnap(h, b) })
 	} else {
 		st, err := fs.getState(ino, func() (int, error) {
 			return unix.Open(idx, unix.O_RDWR|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
@@ -255,7 +269,7 @@ func (fs *FS) checkNames(rel, brel string, bnames []string) (swapped []string) {
 	// file and its data.
 	for _, unchanged := range []bool{true, false} {
 		for i, name := range names {
-			if errs[i] != nil || hdrs[i].snapMatches(&sts[i], false) != unchanged {
+			if errs[i] != nil || fs.snapMatches(&hdrs[i], &sts[i], false) != unchanged {
 				continue
 			}
 			if fs.checkName(joinPath(rel, name), joinPath(brel, name), &sts[i]) {
@@ -322,7 +336,7 @@ func (fs *FS) checkName(crel, brel string, b *unix.Stat_t) bool {
 		fs.compare(st, b, crel, brel)
 		return false
 	}
-	if h.snapIno == b.Ino || h.snapMatches(b, false) {
+	if h.snapIno == b.Ino || fs.snapMatches(&h, b, false) {
 		return false // the same, or numbered anew (checkBackingIno)
 	}
 
@@ -414,7 +428,7 @@ func (fs *FS) reindex(ino uint64, src string, b *unix.Stat_t, bp string) {
 	}
 	key := ""
 	if b.Nlink > 1 {
-		key = binoKey(b)
+		key = fs.binoKey(b)
 	}
 	if key != h.bino && key != "" && !fs.addIndex(key, src, ino, b, bp) {
 		key = "" // the names have a cache file already

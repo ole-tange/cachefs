@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -105,9 +106,10 @@ type Journal struct {
 	renames int
 	// dataPend counts the data records per inode not popped yet.
 	dataPend map[uint64]int
-	dirtyW   bool  // buffered data not yet written+fsynced
-	closing  bool  // WaitChange returns at once
-	merged   int64 // records saved by compaction
+	dirtyW   bool         // buffered data not yet written+fsynced
+	writes   atomic.Int64 // changes of the journal files
+	closing  bool         // WaitChange returns at once
+	merged   int64        // records saved by compaction
 	// applying holds the backing paths of the namespace record the
 	// flusher is applying; readers holds the backing paths in use by
 	// readers. A reader and the flusher never work on related paths at
@@ -269,6 +271,7 @@ func (j *Journal) Append(r *Record) error {
 		return err
 	}
 	j.dirtyW = true
+	j.writes.Add(1)
 	j.pending = append(j.pending, r)
 	if r.Op == OpData {
 		if j.dataPend == nil {
@@ -766,6 +769,7 @@ func (j *Journal) rewriteRaw(b []byte) {
 	j.w.Write(b)
 	j.w.Flush()
 	j.dirtyW = true
+	j.writes.Add(1)
 }
 
 // Next picks the oldest record that can be applied now: it is idle,
@@ -855,6 +859,7 @@ func (j *Journal) Done(r *Record, err error, backoff time.Duration) error {
 		return nil
 	}
 	r.state = recApplied
+	defer j.writes.Add(1)
 	if len(j.pending) == 0 || j.pending[0] != r {
 		// Out of order: remember it in case we restart before the
 		// older records are done.

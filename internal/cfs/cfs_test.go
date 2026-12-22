@@ -1047,7 +1047,7 @@ func TestRenumberedBackingInoIsNotReplaced(t *testing.T) {
 	var b unix.Stat_t
 	must(t, unix.Lstat(e.b("f"), &b))
 	var h metaHdr
-	h.setSnap(&b, e.fs.mountID)
+	e.fs.setSnap(&h, &b)
 	h.snapIno = b.Ino + 1000
 	e.fs.checkBackingIno(&h, &b, "f")
 	if n := e.fs.inoChanges.Load(); n != 0 {

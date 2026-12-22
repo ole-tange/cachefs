@@ -170,6 +170,18 @@ type FS struct {
 	cacheID uint64
 	lruFrom string
 
+	// CACHE/identity (identity.go): what it says in this mount, why the
+	// cache must have been moved ("": it was not), and the device number
+	// of the backing directory.
+	ident      identity
+	moved      string
+	backingDev uint64
+	// Its mtime (unix ns), and the writes to meta files and the journal
+	// when it was set (touchIdentity).
+	idStamp    int64
+	idWrites   int64
+	metaWrites atomic.Int64
+
 	dirLocks [256]sync.Mutex
 	// linkLocks guard the entries of cache/links (see linkLock).
 	linkLocks [64]sync.Mutex
@@ -304,12 +316,22 @@ func New(cfg Config) (*FS, error) {
 	if err := fs.checkBlockSize(); err != nil {
 		return nil, err
 	}
-	// Before anything in the cache changes: take the LRU snapshot of
-	// a clean unmount, and remove the clean marker.
+	// Before anything in the cache changes: see if it was moved, take
+	// the LRU snapshot of a clean unmount, and remove the clean marker.
+	place, err := fs.findPlace()
+	if err != nil {
+		return nil, fmt.Errorf("identity: %w", err)
+	}
+	if fs.moved = place.moved; fs.moved != "" {
+		fs.log.Printf("the cache was moved, copied or restored (%s): its inode numbers do not fit any more, so cached data is not used", fs.moved)
+	}
 	fs.cacheID = fs.readCacheID()
-	snap, err := fs.takeLRUSnap()
+	snap, err := fs.takeLRUSnap(place.clean && place.moved == "")
 	if err != nil {
 		return nil, fmt.Errorf("clean marker: %w", err)
+	}
+	if err := fs.writeIdentity(); err != nil {
+		return nil, fmt.Errorf("identity: %w", err)
 	}
 	if err := fs.ensureCacheID(); err != nil {
 		return nil, fmt.Errorf("cache id: %w", err)
@@ -609,6 +631,9 @@ func (fs *FS) Stop() {
 		fs.log.Printf("journal close: %v", err)
 		ok = false
 	}
+	if !abandoned {
+		fs.touchIdentity()
+	}
 	switch {
 	case abandoned:
 		// It may still change the cache: no clean marker, so the
@@ -633,6 +658,7 @@ func (fs *FS) checkpointLoop() {
 			return
 		case <-t.C:
 			fs.checkpoint(false)
+			fs.touchIdentity()
 		case <-fs.ckptKick:
 			fs.checkpoint(false)
 		}

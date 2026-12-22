@@ -343,7 +343,7 @@ func parentPath(p string) string {
 // refreshSnap updates the backing snapshot of cache inode ino from b,
 // the stat of backing path p.
 func (fs *FS) refreshSnap(ino uint64, b *unix.Stat_t, p string) {
-	if bino := fs.storeSnap(ino, b); bino != "" && bino != binoKey(b) {
+	if bino := fs.storeSnap(ino, b); bino != "" && bino != fs.binoKey(b) {
 		// The backing file has another inode number than the one its
 		// names are looked up by.
 		fs.reindex(ino, fs.indexPath(bino), b, fs.bpath(p))
@@ -359,7 +359,7 @@ func (fs *FS) storeSnap(ino uint64, b *unix.Stat_t) (bino string) {
 		st.mu.Lock()
 		defer st.mu.Unlock()
 		fs.adopt(ino, &st.metaHdr)
-		st.setSnap(b, fs.mountID)
+		fs.setSnap(&st.metaHdr, b)
 		st.metaDirty = true
 		return st.bino
 	}
@@ -368,7 +368,7 @@ func (fs *FS) storeSnap(ino uint64, b *unix.Stat_t) (bino string) {
 		return ""
 	}
 	fs.adopt(ino, h)
-	h.setSnap(b, fs.mountID)
+	fs.setSnap(h, b)
 	fs.mcache.put(ino, h)
 	fs.writeMetaFile(ino, encodeMeta(fs.bs, h, bm), false)
 	return h.bino
@@ -417,7 +417,7 @@ func (fs *FS) checkBackingIno(h *metaHdr, b *unix.Stat_t, p string) {
 	if h.flags&fSnap == 0 || h.snapIno == 0 || h.snapIno == b.Ino {
 		return
 	}
-	if h.snapMatches(b, false) {
+	if fs.snapMatches(h, b, false) {
 		if fs.inoRenumberLogged.CompareAndSwap(false, true) {
 			fs.log.Printf("flush: backing is inode %d, was %d, with the same size and times: the backing renumbers inodes (sshfs?), so only a changed file counts as replaced: %s", b.Ino, h.snapIno, logName(p))
 		}
@@ -746,7 +746,7 @@ func (fs *FS) upload(r *Record) error {
 	}
 	if bstErr == nil {
 		fs.adopt(st.ino, &st.metaHdr)
-		st.setSnap(&bst, fs.mountID)
+		fs.setSnap(&st.metaHdr, &bst)
 	}
 	bino := st.bino
 	st.metaDirty = true
@@ -758,7 +758,7 @@ func (fs *FS) upload(r *Record) error {
 		st.bfd = -1
 	}
 	st.mu.Unlock()
-	if bstErr == nil && bino != "" && bino != binoKey(&bst) {
+	if bstErr == nil && bino != "" && bino != fs.binoKey(&bst) {
 		// The backing file is not the one its names were indexed by.
 		fs.reindex(st.ino, fmt.Sprintf("/proc/self/fd/%d", st.fd), &bst, fs.bpath(r.P))
 	}

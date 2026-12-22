@@ -102,7 +102,7 @@ func (fs *FS) compare(st *fileState, b *unix.Stat_t, rel, brel string) bool {
 	var changed bool
 	var why string
 	if h.flags&fSnap != 0 {
-		changed = !h.snapMatches(b, h.snapMount == fs.mountID)
+		changed = !fs.snapMatches(&h, b, h.snapMount == fs.mountID)
 		why = snapDiff(&h, b, h.snapMount == fs.mountID)
 	} else {
 		// Older cache entry without a snapshot: compare with the
@@ -116,6 +116,11 @@ func (fs *FS) compare(st *fileState, b *unix.Stat_t, rel, brel string) bool {
 			// Take the inode number of this mount, for the check on
 			// upload.
 			fs.refreshSnap(st.ino, b, brel)
+			if h.bino == "" && b.Nlink > 1 {
+				// Its index entry was taken by another file, which
+				// has its old inode number in a restored backing.
+				fs.reindex(st.ino, fmt.Sprintf("/proc/self/fd/%d", st.fd), b, fs.bpath(brel))
+			}
 		}
 		return false
 	}
@@ -144,7 +149,7 @@ func (st *fileState) invalidate(b *unix.Stat_t) {
 	st.evictGen++
 	st.invalGen = st.evictGen
 	st.backingSize = b.Size
-	st.setSnap(b, fs.mountID)
+	fs.setSnap(&st.metaHdr, b)
 	st.flags |= fBlocks
 	st.stBlocks = b.Blocks
 	st.metaDirty = true
@@ -208,7 +213,7 @@ func (fs *FS) validateDir(n *Node, ino uint64, rel string) syscall.Errno {
 		if !ok {
 			return 0 // created here
 		}
-		if err == nil && h.snapMatches(&b, h.snapMount == fs.mountID) {
+		if err == nil && fs.snapMatches(&h, &b, h.snapMount == fs.mountID) {
 			if h.snapMount != fs.mountID {
 				fs.refreshSnap(cst.Ino, &b, brel)
 			}
@@ -300,7 +305,7 @@ func (fs *FS) mergeDir(n *Node, ino uint64, rel string) syscall.Errno {
 	fs.updateMetaPath(fs.cpath(rel), func(h *metaHdr) {
 		h.flags |= fListed
 		if berr == nil {
-			h.setSnap(&bst, fs.mountID)
+			fs.setSnap(h, &bst)
 		}
 	})
 	if len(added)+len(removed) > 0 {

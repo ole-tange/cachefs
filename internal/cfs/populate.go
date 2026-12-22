@@ -224,7 +224,7 @@ func (fs *FS) listDir(j *listJob, ino uint64, rel string) syscall.Errno {
 	return errnoOf(fs.updateMetaPath(fs.cpath(rel), func(h *metaHdr) {
 		h.flags |= fListed
 		if berr == nil {
-			h.setSnap(&bst, fs.mountID)
+			fs.setSnap(h, &bst)
 		}
 	}))
 }
@@ -296,7 +296,7 @@ func (fs *FS) makePlaceholder(bp, final string, bst *unix.Stat_t) syscall.Errno 
 		// Another name of an already cached file: a hard link is made
 		// in one step. Otherwise the lock is kept until the new file
 		// is complete, as other names link to it.
-		key := binoKey(bst)
+		key := fs.binoKey(bst)
 		l := fs.linkLock(key)
 		l.Lock()
 		defer l.Unlock()
@@ -391,7 +391,7 @@ func (fs *FS) makePlaceholder(bp, final string, bst *unix.Stat_t) syscall.Errno 
 	if override || bino != "" || blocks >= 0 || typ == unix.S_IFREG {
 		err := fs.updateMetaPath(cp, func(h *metaHdr) {
 			if typ == unix.S_IFREG {
-				h.setSnap(&st, fs.mountID)
+				fs.setSnap(h, &st)
 			}
 			if override {
 				h.flags |= fOverride
@@ -443,7 +443,7 @@ func (fs *FS) dropBino(bino, cp string) {
 // the index in cache/links (placeholderStat links further names).
 func (fs *FS) placeholderFile(cp string, st *unix.Stat_t) (bino string, errno syscall.Errno) {
 	if st.Nlink > 1 {
-		bino = binoKey(st)
+		bino = fs.binoKey(st)
 	}
 	f, err := os.OpenFile(cp, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
 	if err != nil {

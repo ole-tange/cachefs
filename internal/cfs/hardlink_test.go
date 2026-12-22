@@ -91,6 +91,7 @@ func TestHardLinkIndexReusedInode(t *testing.T) {
 			if b, _ := os.ReadFile(e.m("a/x")); string(b) != "aaaa one" {
 				t.Fatalf("got %q", b)
 			}
+			binoKey := e.fs.binoKey
 			e.unmount()
 			a, b := statOf(t, e.b("a/x")), statOf(t, e.b("b/x"))
 			time.Sleep(20 * time.Millisecond)

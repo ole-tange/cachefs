@@ -345,7 +345,7 @@ func (st *fileState) fetch(b0, b1 int64, prefetch bool) syscall.Errno {
 		return errnoOf(err)
 	}
 	if st.flags&fSnap == 0 && bstErr == nil {
-		st.setSnap(&bst, fs.mountID)
+		fs.setSnap(&st.metaHdr, &bst)
 	}
 	defer st.keepMtimeLocked()()
 	size := st.sizeLocked()
