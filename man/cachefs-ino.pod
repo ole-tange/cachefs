@@ -1,0 +1,45 @@
+# SPDX-FileCopyrightText: 2026 Ole Tange
+#
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+=head1 NAME
+
+cachefs-ino - find the file behind an inode number from the cachefs log
+
+=head1 SYNOPSIS
+
+B<cachefs-ino> I<CACHE> I<INO>... [B<-m> I<MOUNT>] [B<-b> I<BACKING>]
+
+B<cachefs-ino> I<CACHE>/meta/I<xxx>/I<INO>... [B<-m> I<MOUNT>] [B<-b> I<BACKING>]
+
+=head1 DESCRIPTION
+
+B<cachefs-ino> prints the path, relative to the mount, of the files that have
+the inode numbers I<INO> in the cache directory I<CACHE> of B<cachefs>(1).
+
+I<INO> may be decimal (1338291), hex with 0x (0x146bb3), hex as in the names
+of the meta files (146bb3, 162e1a6.d), or the path of a meta file. A number
+with only digits is tried as decimal first, then as hex.
+
+=head1 OPTIONS
+
+=over 4
+
+=item B<-m> I<MOUNT>
+
+Also print the full path in the mount.
+
+=item B<-b> I<BACKING>
+
+Also print the full path in the backing directory. It can differ while
+renames of a parent directory are still queued.
+
+=back
+
+=head1 EXIT STATUS
+
+0 if all inode numbers were found, 1 if some were not, 2 on wrong usage.
+
+=head1 SEE ALSO
+
+B<cachefs>(1)

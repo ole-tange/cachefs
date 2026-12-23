@@ -19,6 +19,7 @@ See [DESIGN.md](DESIGN.md) for how it works.
 make            # builds ./cachefs
 make test       # runs the test suite (needs FUSE)
 sudo make install
+sudo make install-man   # man pages (needs pod2man from perl)
 ```
 
 Requires Linux with FUSE (`/dev/fuse`, and `fusermount3` when not run as root).
@@ -57,6 +58,21 @@ sudo dnf install ./cachefs-*.x86_64.rpm                    # Fedora
 sudo pacman -U cachefs-*-x86_64.pkg.tar.zst                # Arch Linux
 sudo apk add --allow-untrusted ./cachefs_*_x86_64.apk      # Alpine
 ```
+
+For the distributions themselves, `make source-packages` makes source packages
+in `dist/`, from which they build their own packages. It needs the tools
+`dpkg-source` (Debian: dpkg-dev) and `rpmbuild` (Debian: rpm, Fedora: rpm-build):
+
+```
+make dsc        # Debian: dist/cachefs_*.dsc, build with dpkg-buildpackage
+make srpm       # Fedora: dist/cachefs-*.src.rpm, build with rpmbuild --rebuild or mock
+make pkgbuild   # Arch Linux: dist/arch/, build with makepkg
+make apkbuild   # Alpine: dist/alpine/, build with abuild -r
+```
+
+The recipes are in `packaging/`. They expect a release to have a tag that is the
+version alone, e.g. `20261257`. Go 1.26 or newer is needed (Debian 13: from
+backports), and a 64-bit machine.
 
 ## Usage
 

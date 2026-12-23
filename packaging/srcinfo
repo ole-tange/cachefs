@@ -1,0 +1,18 @@
+#!/bin/bash
+
+# SPDX-FileCopyrightText: 2026 Ole Tange
+#
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+# srcinfo PKGBUILD - print what "makepkg --printsrcinfo" prints for our
+# PKGBUILD, so that .SRCINFO can be made without Arch Linux.
+
+. "$1"
+echo "pkgbase = $pkgname"
+for name in pkgdesc pkgver pkgrel url arch license makedepends depends source sha256sums; do
+	declare -n values=$name
+	for value in "${values[@]}"; do
+		printf '\t%s = %s\n' "$name" "$value"
+	done
+done
+printf '\npkgname = %s\n' "$pkgname"

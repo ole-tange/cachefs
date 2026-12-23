@@ -1,0 +1,58 @@
+# SPDX-FileCopyrightText: 2026 Ole Tange
+#
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+=encoding utf8
+
+=head1 NAME
+
+cachefs - FUSE file system that caches a slow directory on a fast disk
+
+=head1 SYNOPSIS
+
+B<cachefs> [I<options>] I<BACKING> I<CACHE> I<MOUNTPOINT>
+
+B<cachefs> B<--help> | B<--version>
+
+=head1 DESCRIPTION
+
+B<cachefs> shows the directory I<BACKING> (NFS, sshfs, a USB disk, ...) at
+I<MOUNTPOINT> and keeps what is read and written in I<CACHE>, a directory on
+a fast local disk. It fetches only the blocks that are read, and writes
+changes back in the background.
+
+B<cachefs> runs in the foreground until the file system is unmounted with
+B<fusermount3 -u> I<MOUNTPOINT> or it gets Ctrl-C. Changes that are not written
+to I<BACKING> yet stay in I<CACHE> and are written at the next mount.
+
+=head1 OPTIONS
+
+B<cachefs --help> lists all options with their defaults.
+
+=head1 FILES
+
+These files are not shown by B<ls> I<MOUNTPOINT>. Reading one of them does
+what it says:
+
+=over 4
+
+=item I<MOUNTPOINT>/.cachefs/status
+
+Show the status.
+
+=item I<MOUNTPOINT>/.cachefs/sync
+
+Write all changes to I<BACKING> and wait until it is done.
+
+=item I<MOUNTPOINT>/.cachefs/pause, I<MOUNTPOINT>/.cachefs/resume
+
+Stop and resume writing to I<BACKING>.
+
+=back
+
+The rest of them, and everything else about B<cachefs>, are in F<README.md>,
+which is installed with the documentation of the package.
+
+=head1 SEE ALSO
+
+B<cachefs-ino>(1), B<list-open-files>(1), B<fusermount3>(1)

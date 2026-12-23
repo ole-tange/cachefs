@@ -6,35 +6,9 @@ Comment: The program /usr/bin/cachefs also contains parts of the libraries
  go-fuse and golang.org/x/sys and of the Go standard library. They are not
  in the source of cachefs, but their licenses are included here, as they
  must be with a compiled program.
-
-Files: *
-Copyright: 2026 Ole Tange
-License: GPL-3.0-or-later
-
-Files: github.com/hanwen/go-fuse/v2/*
-Copyright: 2010 the Go-FUSE Authors
-License: BSD-3-Clause-go-fuse
-
-Files: golang.org/x/sys/* go/src/*
-Copyright: 2009 The Go Authors
-License: BSD-3-Clause-Go
-
-License: GPL-3.0-or-later
- This program is free software: you can redistribute it and/or modify it
- under the terms of the GNU General Public License as published by the Free
- Software Foundation, either version 3 of the License, or (at your option)
- any later version.
  .
- This program is distributed in the hope that it will be useful, but WITHOUT
- ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
- FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for
- more details.
+ github.com/hanwen/go-fuse/v2 is copyright 2010 the Go-FUSE Authors:
  .
- On Debian systems the full text of the GNU General Public License version 3
- is in /usr/share/common-licenses/GPL-3. Other packages have it next to this
- file.
-
-License: BSD-3-Clause-go-fuse
  Redistribution and use in source and binary forms, with or without
  modification, are permitted provided that the following conditions are
  met:
@@ -60,8 +34,10 @@ License: BSD-3-Clause-go-fuse
  THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
  (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
  OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
-
-License: BSD-3-Clause-Go
+ .
+ golang.org/x/sys and the Go standard library are copyright 2009 The Go
+ Authors:
+ .
  Redistribution and use in source and binary forms, with or without
  modification, are permitted provided that the following conditions are
  met:
@@ -87,3 +63,22 @@ License: BSD-3-Clause-Go
  THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
  (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
  OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+Files: *
+Copyright: 2026 Ole Tange
+License: GPL-3.0-or-later
+
+License: GPL-3.0-or-later
+ This program is free software: you can redistribute it and/or modify it
+ under the terms of the GNU General Public License as published by the Free
+ Software Foundation, either version 3 of the License, or (at your option)
+ any later version.
+ .
+ This program is distributed in the hope that it will be useful, but WITHOUT
+ ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+ FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for
+ more details.
+ .
+ On Debian systems the full text of the GNU General Public License version 3
+ is in /usr/share/common-licenses/GPL-3. Other packages have it next to this
+ file.

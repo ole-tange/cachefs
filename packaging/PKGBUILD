@@ -1,0 +1,47 @@
+# SPDX-FileCopyrightText: 2026 Ole Tange
+#
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+# Maintainer: Ole Tange <github.com@tange.dk>
+
+# "make pkgbuild" fills in the version and the checksum.
+pkgname=cachefs
+pkgver=@VERSION@
+pkgrel=1
+pkgdesc='FUSE file system that caches a slow directory on a fast disk'
+arch=(x86_64 aarch64)
+url=https://github.com/ole-tange/cachefs
+license=(GPL-3.0-or-later)
+depends=(bash findutils fuse3 glibc perl)
+makedepends=(go)
+source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/$pkgver.tar.gz")
+sha256sums=(@SHA256@)
+
+prepare() {
+  cd "$pkgname-$pkgver"
+  export GOPATH="$srcdir"
+  go mod download -modcacherw
+}
+
+build() {
+  cd "$pkgname-$pkgver"
+  export GOPATH="$srcdir"
+  export CGO_CPPFLAGS="$CPPFLAGS" CGO_CFLAGS="$CFLAGS" CGO_LDFLAGS="$LDFLAGS"
+  export GOFLAGS='-buildmode=pie -trimpath -mod=readonly -modcacherw'
+  make build GO_LDFLAGS="-linkmode=external -extldflags '$LDFLAGS'"
+  make man POD2MAN=/usr/bin/core_perl/pod2man
+}
+
+check() {
+  cd "$pkgname-$pkgver"
+  # The tests mount FUSE file systems, which a clean chroot does not allow.
+  ./cachefs --version | grep -F "$pkgver"
+}
+
+package() {
+  cd "$pkgname-$pkgver"
+  # "-o build": do not build again.
+  make -o build install install-man DESTDIR="$pkgdir" PREFIX=/usr
+  install -Dm644 -t "$pkgdir/usr/share/doc/$pkgname" README.md DESIGN.md
+  install -Dm644 -t "$pkgdir/usr/share/licenses/$pkgname" packaging/copyright LICENSES/GPL-3.0-or-later.txt
+}
