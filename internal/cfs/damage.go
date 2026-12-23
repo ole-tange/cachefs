@@ -189,7 +189,7 @@ func (r *Record) wrong() string {
 // the journal, since the loader drops all that follows a bad line. With
 // --force, the damaged files are kept in CACHE/journal.damaged-<time>/,
 // the good lines are used, and nothing is written to backing until the
-// user reads .cachefs/resume.
+// user touches .cachefs/resume.
 func (fs *FS) checkJournal() error {
 	dir := fs.cfg.CacheDir
 	s, err := scanJournal(filepath.Join(dir, "journal"))

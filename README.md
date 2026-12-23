@@ -174,13 +174,13 @@ backup is old, and the files were changed since), nothing is written, not even b
 
 ```
 cat MOUNTPOINT/.cachefs/status   # held: which file does not fit, and how many
-cat MOUNTPOINT/.cachefs/resume   # write the changes anyway, over what is in BACKING
+touch MOUNTPOINT/.cachefs/resume # write the changes anyway, over what is in BACKING
 ```
 
 To drop the held changes instead, unmount and start with an empty CACHE.
 
 An older cachefs refuses a cache that a newer one has used, if the format of the
-cache is newer than it supports. To go back to a version before 20261252, read
+cache is newer than it supports. To go back to a version before 20261252, touch
 `.cachefs/sync`, unmount, and start the older one with an empty CACHE.
 
 With `--offline` nothing is compared, so the changes are held until the next mount
@@ -201,10 +201,10 @@ below 262,144. Running as another user, raise the hard limit first (e.g.
 
 ```
 cat MOUNTPOINT/.cachefs/status   # status
-cat MOUNTPOINT/.cachefs/sync     # write everything to BACKING and wait
-cat MOUNTPOINT/.cachefs/flush    # write everything in the background
-cat MOUNTPOINT/.cachefs/pause    # stop writing to BACKING
-cat MOUNTPOINT/.cachefs/resume   # resume, or write held changes
+touch MOUNTPOINT/.cachefs/sync   # write everything to BACKING and wait
+touch MOUNTPOINT/.cachefs/flush  # write everything in the background
+touch MOUNTPOINT/.cachefs/pause  # stop writing to BACKING
+touch MOUNTPOINT/.cachefs/resume # resume, or write held changes
 cat MOUNTPOINT/.cachefs/version  # version of the running cachefs
 cat MOUNTPOINT/.cachefs/prefetch # prefetch settings, key=value
 cat MOUNTPOINT/.cachefs/lru      # cached data, next to be evicted first: Start Size Name
@@ -224,6 +224,12 @@ scripts/cachefs-ino CACHE INO -m MOUNTPOINT -b BACKING
                                  # file behind an inode number from the log
                                  # (decimal, 0xhex, hex as in meta/, or meta path)
 ```
+
+`sync`, `flush`, `pause` and `resume` act when they are changed: `touch FILE`,
+`> FILE` and `echo 1 > FILE` do the same. `touch` returns when it is done, for
+`sync` when everything is in BACKING, and fails if it could not be done. Reading
+them changes nothing: `cat FILE` tells what the file does, and when it was last
+run and with what answer. (Before version 20261261 reading them triggered them.)
 
 `prefetch` takes one or more `key=value` lines (`enabled`, `stream`,
 `read_ahead`, `lead`, `max_ahead`, `jobs`, `cold_insert`, `rate`,
@@ -248,7 +254,7 @@ the cache is damaged: line 2 of the journal: it cannot be read: run fsck, or use
 There is no fsck for the cache yet. With `--force` cachefs mounts with the
 changes that can still be read. The damaged files are kept in
 `CACHE/journal.damaged-<time>/`. Nothing is written to BACKING until you have
-looked at the files in the mount and read `.cachefs/resume`. Other damage that
+looked at the files in the mount and touched `.cachefs/resume`. Other damage that
 is found in files with unwritten changes holds the changes in the same way, but
 needs no `--force`.
 

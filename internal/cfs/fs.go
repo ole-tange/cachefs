@@ -256,6 +256,8 @@ type FS struct {
 	rateMu            sync.Mutex
 	rate              float64
 
+	ctl ctlState // control.go
+
 	stackMu sync.Mutex
 	stack   string
 	stackAt time.Time

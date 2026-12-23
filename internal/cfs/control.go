@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"runtime"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -19,14 +20,20 @@ import (
 // The control directory (default "/.cachefs") is hidden from listings.
 // It holds:
 //
-//	sync    reading it writes everything to the backing directory and
-//	        returns "ok" when done (the "magic button"); works while
-//	        paused too, but not while the changes are held (hold.go)
-//	flush   reading it starts writing everything in the background and
-//	        returns at once
-//	pause   reading it pauses writing to the backing directory (kept
-//	        across remounts)
-//	resume  reading it resumes writing, or releases a hold
+//	sync    writes everything to the backing directory and waits until it
+//	        is done (the "magic button"); works while paused too, but not
+//	        while the changes are held (hold.go)
+//	flush   starts writing everything in the background and returns at
+//	        once
+//	pause   pauses writing to the backing directory (kept across
+//	        remounts)
+//	resume  resumes writing, or releases a hold
+//
+// These four are the action files. Reading must never change anything, so
+// they act when they are changed: by touch, > or a write (see ctlRun).
+// Reading one tells what it does and how it went the last time. The others
+// show something:
+//
 //	status  counters
 //	version version of the running binary
 //	stacks  goroutine dump
@@ -69,7 +76,7 @@ func (cfs *FS) ctlInode(ctx context.Context, parent *Node, out *fuse.EntryOut) *
 var ctlFiles = []string{"sync", "flush", "pause", "resume", "status", "version", "stacks", "prefetch", "list-open-files", "lru"}
 
 // ctlWritable reports whether a control file can be written.
-func ctlWritable(name string) bool { return name == "prefetch" }
+func ctlWritable(name string) bool { return name == "prefetch" || ctlIsAction(name) }
 
 // ctlAttr fills in the attributes of a control file.
 func (cfs *FS) ctlAttr(name string, a *fuse.Attr) {
@@ -81,6 +88,10 @@ func (cfs *FS) ctlAttr(name string, a *fuse.Attr) {
 		// The user who mounted may change it.
 		a.Mode = syscall.S_IFREG | 0644
 		a.Uid, a.Gid = uint32(cfs.euid), uint32(cfs.egid)
+	}
+	if ctlIsAction(name) {
+		// Everybody who can use the mount may use them.
+		a.Mode = syscall.S_IFREG | 0666
 	}
 	a.Nlink = 1
 }
@@ -135,21 +146,76 @@ func (f *ctlFile) Getattr(ctx context.Context, fh fs.FileHandle, out *fuse.AttrO
 // one above; the kernel rounds it up to one clock tick.
 const ctlAttrTimeout = time.Nanosecond
 
-// ctlActionSize is the size shown for the action files (sync, flush,
-// pause, resume). Their answer is made at open, so stat cannot know its
-// length, and stat must not trigger them. Some kernels and tools trust
-// st_size even with direct I/O and read nothing from a file of size 0,
-// so they show this upper bound; a shorter answer ends with a short
-// read, and a longer one is cut to it.
-const ctlActionSize = 4096
+// ctlActions tells what the action files do.
+var ctlActions = map[string]string{
+	"sync":   "write all changes to the backing directory and wait until it is done",
+	"flush":  "write all changes to the backing directory in the background",
+	"pause":  "stop writing to the backing directory",
+	"resume": "write to the backing directory again, or write held changes",
+}
 
 // ctlIsAction reports whether name is an action file.
-func ctlIsAction(name string) bool {
-	switch name {
-	case "sync", "flush", "pause", "resume":
-		return true
+func ctlIsAction(name string) bool { return ctlActions[name] != "" }
+
+// ctlState is what is known of the action files.
+type ctlState struct {
+	mu   sync.Mutex
+	last map[string]string // by name: when it was run last, and the answer
+	// writers are the handles open for writing. The value is true if a
+	// write has nothing left to do.
+	writers map[*ctlHandle]bool
+}
+
+// ctlText is the content of an action file. The answer has a line of its
+// own after the time, so nobody takes an old "ok" for a new one.
+func (cfs *FS) ctlText(name string) string {
+	cfs.ctl.mu.Lock()
+	defer cfs.ctl.mu.Unlock()
+	last := cfs.ctl.last[name]
+	if last == "" {
+		last = "not run since the mount\n"
 	}
-	return false
+	return "touch this file to " + ctlActions[name] + "\n" + last
+}
+
+// ctlRun runs an action file. The caller of touch or > only gets an error
+// number, so the answer is kept for who reads the file, and an error is
+// logged.
+func (cfs *FS) ctlRun(name string) syscall.Errno {
+	start := time.Now()
+	var answer string
+	var err error
+	switch name {
+	case "sync":
+		if err = cfs.SyncAll(24 * time.Hour); err == nil {
+			answer = fmt.Sprintf("ok %.3fs", time.Since(start).Seconds())
+		}
+	case "flush":
+		cfs.FlushInBackground()
+		answer = "flushing in background"
+		if h := cfs.hold.Load(); h.decided() {
+			err = fmt.Errorf("%v; %s", h, howToRelease)
+		}
+	case "pause":
+		answer = "paused"
+		err = cfs.SetPaused(true)
+	case "resume":
+		answer, err = cfs.Resume()
+	}
+	if err != nil {
+		answer = fmt.Sprintf("error: %v", err)
+		cfs.log.Printf("%s: %v", name, err)
+	}
+	cfs.ctl.mu.Lock()
+	defer cfs.ctl.mu.Unlock()
+	if cfs.ctl.last == nil {
+		cfs.ctl.last = map[string]string{}
+	}
+	cfs.ctl.last[name] = fmt.Sprintf("last run %s:\n%s\n", start.Format(time.RFC3339), answer)
+	if err != nil {
+		return syscall.EIO
+	}
+	return 0
 }
 
 // ctlSize is the size shown for a control file. Reads are direct I/O,
@@ -157,7 +223,7 @@ func ctlIsAction(name string) bool {
 // real length.
 func (cfs *FS) ctlSize(name string) uint64 {
 	if ctlIsAction(name) {
-		return ctlActionSize
+		return uint64(len(cfs.ctlText(name)))
 	}
 	switch name {
 	case "status":
@@ -178,11 +244,36 @@ func (cfs *FS) ctlSize(name string) uint64 {
 
 var _ = (fs.NodeSetattrer)((*ctlFile)(nil))
 
-// Setattr lets "echo key=value > prefetch" truncate the file first; it
-// changes nothing.
+// Setattr runs an action file when its size or time is set. That is all
+// that > file and touch do, and some versions of touch do not even open the
+// file. One command must run it only once: a second resume would release a
+// hold that the user was not told of. So opening it does nothing, and what
+// is written after > (echo 1 > resume) does nothing more: the kernel sends
+// the truncation of > after the open, from the same thread.
+//
+// For the other files it only lets "echo key=value > prefetch" truncate the
+// file first; it changes nothing.
 func (f *ctlFile) Setattr(ctx context.Context, fh fs.FileHandle, in *fuse.SetAttrIn, out *fuse.AttrOut) syscall.Errno {
 	if !ctlWritable(f.name) {
 		return syscall.EPERM
+	}
+	if ctlIsAction(f.name) {
+		if in.Valid&(fuse.FATTR_MODE|fuse.FATTR_UID|fuse.FATTR_GID) != 0 {
+			return syscall.EPERM
+		}
+		if in.Valid&(fuse.FATTR_SIZE|fuse.FATTR_ATIME|fuse.FATTR_MTIME) != 0 {
+			c := &f.cfs.ctl
+			c.mu.Lock()
+			for h := range c.writers {
+				if h.name == f.name && h.pid == in.Pid {
+					c.writers[h] = true
+				}
+			}
+			c.mu.Unlock()
+			if e := f.cfs.ctlRun(f.name); e != 0 {
+				return e
+			}
+		}
 	}
 	return f.Getattr(ctx, fh, out)
 }
@@ -198,30 +289,13 @@ func (f *ctlFile) Open(ctx context.Context, flags uint32) (fs.FileHandle, uint32
 	}
 	var content string
 	switch f.name {
-	case "sync":
-		start := time.Now()
-		if err := f.cfs.SyncAll(24 * time.Hour); err != nil {
-			content = fmt.Sprintf("error: %v\n", err)
-		} else {
-			content = fmt.Sprintf("ok %.3fs\n", time.Since(start).Seconds())
+	case "sync", "flush", "pause", "resume":
+		h := &ctlHandle{data: []byte(f.cfs.ctlText(f.name))}
+		if flags&syscall.O_ACCMODE != syscall.O_RDONLY {
+			f.cfs.ctlWriter(ctx, f.name, h)
 		}
-	case "flush":
-		f.cfs.FlushInBackground()
-		content = "flushing in background\n"
-		if h := f.cfs.hold.Load(); h.decided() {
-			content = fmt.Sprintf("error: %v; %s\n", h, howToRelease)
-		}
-	case "pause":
-		content = "paused\n"
-		if err := f.cfs.SetPaused(true); err != nil {
-			content = fmt.Sprintf("error: %v\n", err)
-		}
-	case "resume":
-		if s, err := f.cfs.Resume(); err != nil {
-			content = fmt.Sprintf("error: %v\n", err)
-		} else {
-			content = s + "\n"
-		}
+		f.NotifyContent(-1, 0)
+		return h, fuse.FOPEN_DIRECT_IO, 0
 	case "status":
 		content = f.cfs.Status()
 	case "version":
@@ -244,25 +318,63 @@ func (f *ctlFile) Open(ctx context.Context, flags uint32) (fs.FileHandle, uint32
 		f.NotifyContent(-1, 0)
 		return h, fuse.FOPEN_DIRECT_IO, 0
 	}
-	// Only the action files show ctlActionSize; the others show their
-	// real length and must not be cut.
-	if ctlIsAction(f.name) && len(content) > ctlActionSize {
-		content = content[:ctlActionSize-1] + "\n"
-	}
 	// A negative offset drops only the attributes.
 	f.NotifyContent(-1, 0)
 	return &ctlHandle{data: []byte(content)}, fuse.FOPEN_DIRECT_IO, 0
 }
 
+// ctlWriter makes the first write to h run action file name (>> file),
+// unless the file was truncated for it.
+func (cfs *FS) ctlWriter(ctx context.Context, name string, h *ctlHandle) {
+	c := &cfs.ctl
+	h.name = name
+	if caller, ok := fuse.FromContext(ctx); ok {
+		h.pid = caller.Pid
+	}
+	h.write = func([]byte) syscall.Errno {
+		c.mu.Lock()
+		done := c.writers[h]
+		c.writers[h] = true
+		c.mu.Unlock()
+		if done {
+			return 0
+		}
+		return cfs.ctlRun(name)
+	}
+	h.release = func() {
+		c.mu.Lock()
+		delete(c.writers, h)
+		c.mu.Unlock()
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.writers == nil {
+		c.writers = map[*ctlHandle]bool{}
+	}
+	c.writers[h] = false
+}
+
 type ctlHandle struct {
-	data  []byte
-	write func([]byte) syscall.Errno // nil: read only
+	data    []byte
+	write   func([]byte) syscall.Errno // nil: read only
+	release func()                     // nil: nothing to do
+	name    string                     // of an action file open for writing
+	pid     uint32                     // the thread that opened it
 }
 
 var _ = (fs.FileReader)((*ctlHandle)(nil))
 var _ = (fs.FileWriter)((*ctlHandle)(nil))
+var _ = (fs.FileReleaser)((*ctlHandle)(nil))
 
-// Write applies the key=value lines of one write call at once.
+func (h *ctlHandle) Release(ctx context.Context) syscall.Errno {
+	if h.release != nil {
+		h.release()
+	}
+	return 0
+}
+
+// Write applies the key=value lines of one write call at once, or runs an
+// action file.
 func (h *ctlHandle) Write(ctx context.Context, data []byte, off int64) (uint32, syscall.Errno) {
 	if h.write == nil {
 		return 0, syscall.EBADF

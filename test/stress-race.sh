@@ -357,14 +357,12 @@ tried=$(cat "$work"/mv.* | awk 'FNR > 1' | wc -l)
 say "$appends appends and $moves of $tried mv succeeded (failed ones are expected: stale paths, moves into own subdirectory)"
 
 t0=$SECONDS
-out=$(timeout "$SYNC_TIMEOUT" cat "$mnt/.cachefs/sync")
-case $out in
-ok*) say "sync: $out (waited $((SECONDS - t0))s)" ;;
-*)
-	fail "sync: '$out'"
+if timeout "$SYNC_TIMEOUT" touch "$mnt/.cachefs/sync"; then
+	say "sync: $(tail -n 1 "$mnt/.cachefs/sync") (waited $((SECONDS - t0))s)"
+else
+	fail "sync: '$(cat "$mnt/.cachefs/sync")'"
 	cat "$mnt/.cachefs/status" >&2
-	;;
-esac
+fi
 pending=$(status_val pending_ops)
 [ "$pending" = 0 ] || fail "$pending operations pending after sync"
 say "status: flushed_ops $(status_val flushed_ops), compacted_ops $(status_val compacted_ops), skipped_uploads $(status_val skipped_uploads)"

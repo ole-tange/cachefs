@@ -89,8 +89,13 @@ func (d *daemon) sync() {
 	d.t.Helper()
 	got := make(chan string, 1)
 	go func() {
-		b, err := os.ReadFile(filepath.Join(d.mnt, ".cachefs/sync"))
-		got <- fmt.Sprintf("%s %v", b, err)
+		name := filepath.Join(d.mnt, ".cachefs/sync")
+		if err := os.Chtimes(name, time.Now(), time.Now()); err != nil {
+			b, _ := os.ReadFile(name)
+			got <- fmt.Sprintf("%v: %s", err, b)
+			return
+		}
+		got <- "ok"
 	}()
 	select {
 	case s := <-got:

@@ -23,7 +23,7 @@ import (
 // now: the copy can be an old one. So they are held: nothing is written
 // to backing, whoever asks for it, until each of them was compared with
 // what it is about there (DESIGN.md, "Held changes"). If all fit, the
-// hold is over. Otherwise it stays until the user reads .cachefs/resume.
+// hold is over. Otherwise it stays until the user touches .cachefs/resume.
 //
 // The hold is kept in CACHE/hold, so it survives a remount. It has
 // nothing to do with the user's own pause.
@@ -67,7 +67,7 @@ func (h *hold) Error() string {
 	return "nothing is written to backing: " + strings.Join(s, "; ")
 }
 
-const howToRelease = "read .cachefs/resume to write the changes anyway"
+const howToRelease = "touch .cachefs/resume to write the changes anyway"
 
 func (fs *FS) holdPath() string { return filepath.Join(fs.cfg.CacheDir, "hold") }
 
@@ -173,7 +173,7 @@ func (fs *FS) setHold(was, h *hold) bool {
 	return true
 }
 
-// Resume is what reading .cachefs/resume does. It returns the answer.
+// Resume is what touching .cachefs/resume does. It returns the answer.
 // The user's own pause and a hold are released one at a time: who ends a
 // pause need not know of the hold.
 func (fs *FS) Resume() (string, error) {
