@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -17,14 +18,6 @@ import (
 	"time"
 
 	"golang.org/x/sys/unix"
-)
-
-// Block states, 2 bits per block in the bitmap.
-const (
-	bNone  = 0 // 00: not cached
-	bClean = 1 // 01: cached, identical to backing
-	bResv  = 2 // 10: reserved
-	bDirty = 3 // 11: cached and modified, not yet written to backing
 )
 
 // fileState is the in-memory state of one cached regular file (one
@@ -44,13 +37,19 @@ type fileState struct {
 	bfdSeq bool // FADV_SEQUENTIAL given on bfd
 
 	metaHdr
-	bitmap []byte
+	words  []uint32 // state and checksum of each block (sum.go)
+	nDirty int      // blocks in state bDirty
 
-	metaDirty bool // in-memory meta is newer than the meta file
-	dataDirty bool // data written since last fdatasync
-	queued    bool // a data record for this file is pending in the journal
-	uploading int  // uploads of this file running right now
-	truncGen  uint64
+	metaDirty bool   // in-memory meta is newer than the meta file
+	punching  bool   // see beginPunchLocked
+	metaPages bitset // the pages of the meta file with newer words
+	dataDirty bool   // data written since last fdatasync
+	queued    bool   // a data record for this file is pending in the journal
+	// queueing: that record is being written, no data may change yet.
+	queueing  chan struct{}
+	uploading int // uploads of this file running right now
+	// cutTo: the smallest size the file had since its last upload began.
+	cutTo int64
 	// evictGen counts evictions in the file; evictedAt holds, per
 	// LRU extent, the evictGen of its last eviction, and invalGen the
 	// evictGen when all cached data was dropped. A read checks them
@@ -58,11 +57,29 @@ type fileState struct {
 	evictGen  uint64
 	evictedAt map[int64]uint64
 	invalGen  uint64
-	blockVer  map[int64]uint64
-	fetching  map[int64]chan struct{}
-	removed   bool          // the file is gone, meta deleted
-	gonePend  bool          // file lost its last name while open
-	hint      func() string // path of the file from the FUSE tree
+	// blockVer holds the verSeq of the last write to each dirty block.
+	// Never the same twice, also if the block was dropped in between.
+	blockVer map[int64]uint64
+	verSeq   uint64
+	fetching map[int64]chan struct{}
+
+	// Checksums. checked: the block was fetched, written or compared with
+	// its sum since the file was loaded. checking: it is compared now.
+	// bad: it was changed and is wrong, that was logged. unsummed: blocks
+	// written that have no sum yet. quietSeq: verSeq at the last makeSums.
+	checked  bitset
+	checking map[int64]chan struct{}
+	bad      map[int64]bool
+	unsummed map[int64]struct{}
+	quietSeq uint64
+	// readTo: the end of the last client read. readSeq: how much was read
+	// sequentially up to there. ahead: checkAhead is running.
+	readTo, readSeq int64
+	ahead           bool
+
+	removed  bool          // the file is gone, meta deleted
+	gonePend bool          // file lost its last name while open
+	hint     func() string // path of the file from the FUSE tree
 
 	streams *streamTable // sequential readers; guarded by fs.pf.mu
 	opens   atomic.Int32 // open file handles
@@ -129,31 +146,42 @@ func (st *fileState) otherName() (string, bool) {
 	return found, true
 }
 
-func (st *fileState) bits(b int64) int {
-	i := b / 4
-	if i >= int64(len(st.bitmap)) {
-		return bNone
-	}
-	return int(st.bitmap[i]>>((b%4)*2)) & 3
-}
+func (st *fileState) word(b int64) uint32 { return wordAt(st.words, b) }
 
-// setBits changes the state of block b and keeps the global counters
-// up to date. Caller holds st.mu and has called materializeLocked.
-func (st *fileState) setBits(b int64, v int) {
-	old := st.bits(b)
-	if old == v {
+func (st *fileState) bits(b int64) int { return wordState(st.word(b)) }
+
+// setWord changes the word of block b and keeps the counters and the
+// checksum of the words up to date. Caller holds st.mu and has called
+// materializeLocked.
+func (st *fileState) setWord(b int64, w uint32) {
+	old := st.word(b)
+	if old == w {
 		return
 	}
-	i := b / 4
-	if i >= int64(len(st.bitmap)) {
-		nb := make([]byte, i+1+int64(len(st.bitmap))/4)
-		copy(nb, st.bitmap)
-		st.bitmap = nb
+	if n := b + 1 - int64(len(st.words)); n > 0 {
+		st.words = append(st.words, make([]uint32, n)...)
 	}
-	sh := uint((b % 4) * 2)
-	st.bitmap[i] = st.bitmap[i]&^(3<<sh) | byte(v)<<sh
+	st.words[b] = w
+	st.wsum ^= wordHash(b, old) ^ wordHash(b, w)
+	st.metaPages.add((metaHeaderSize + 4*b) / metaPage)
 	st.metaDirty = true
-	st.fs.accountBits(old, v)
+	if wordState(old) == bDirty {
+		st.nDirty--
+	}
+	if wordState(w) == bDirty {
+		st.nDirty++
+	}
+	st.fs.accountBits(wordState(old), wordState(w))
+}
+
+// setBits changes the state of block b. The checksum stays: the data is
+// the same. Caller holds st.mu and has called materializeLocked.
+func (st *fileState) setBits(b int64, v int) {
+	if v == bNone {
+		st.setWord(b, 0)
+		return
+	}
+	st.setWord(b, st.word(b)&sumMask|uint32(v))
 }
 
 func (fs *FS) accountBits(old, v int) {
@@ -170,18 +198,18 @@ func (fs *FS) accountBits(old, v int) {
 	}
 }
 
-func (fs *FS) accountBitmap(bm []byte, sign int) {
-	for _, by := range bm {
-		for k := 0; k < 4; k++ {
-			if v := int(by>>(k*2)) & 3; v != bNone {
-				if sign > 0 {
-					fs.accountBits(bNone, v)
-				} else {
-					fs.accountBits(v, bNone)
-				}
-			}
+func (fs *FS) accountWords(words []uint32, sign int64) {
+	var cached, dirty int64
+	for _, w := range words {
+		if isCached(w) {
+			cached++
+		}
+		if wordState(w) == bDirty {
+			dirty++
 		}
 	}
+	fs.cachedBlocks.Add(sign * cached)
+	fs.dirtyBlocks.Add(sign * dirty)
 }
 
 // numBlocks returns the number of blocks a file of the given size has.
@@ -241,18 +269,22 @@ func (fs *FS) getStateHint(ino uint64, openFn func() (int, error), hint func() s
 		blockVer:  map[int64]uint64{},
 		evictedAt: map[int64]uint64{},
 		fetching:  map[int64]chan struct{}{},
+		checking:  map[int64]chan struct{}{},
+		bad:       map[int64]bool{},
+		unsummed:  map[int64]struct{}{},
 		hint:      hint,
 	}
-	h, bm, err := fs.readMetaFile(ino)
+	h, words, err := fs.readMetaFile(ino)
 	if err == nil && h.bt == bt {
 		st.metaHdr = *h
 		if h.flags&fData != 0 {
 			if fs.linkIno(ino) == ino {
-				st.bitmap = bm
+				st.loadWords(words, s.Size)
 			} else {
 				// Data link lost: forget the cached blocks.
-				fs.accountBitmap(bm, -1)
+				fs.accountWords(words, -1)
 				st.flags &^= fData
+				st.wsum = 0
 				st.metaDirty = true
 			}
 		}
@@ -260,7 +292,7 @@ func (fs *FS) getStateHint(ino uint64, openFn func() (int, error), hint func() s
 		if err == nil {
 			// Stale meta of an earlier entry with this inode number.
 			if h.flags&fData != 0 && fs.linkIno(ino) == ino {
-				fs.accountBitmap(bm, -1)
+				fs.accountWords(words, -1)
 			}
 			fs.dropMeta(ino)
 		}
@@ -275,6 +307,33 @@ func (fs *FS) getStateHint(ino uint64, openFn func() (int, error), hint func() s
 	fs.pf.adopt(st)
 	fs.states[ino] = st
 	return st, nil
+}
+
+// loadWords takes the words of a file of the given size from its meta file.
+func (st *fileState) loadWords(words []uint32, size int64) {
+	fs := st.fs
+	if st.torn || slices.ContainsFunc(words, impossible) {
+		// Damaged after the mount looked at it, or not looked at.
+		fs.accountWords(words, -1)
+		if fs.j != nil && fs.j.HasData(st.ino) {
+			words, _ = fs.changedBlocks(st.fd, size, &st.metaHdr, words, true, seesHoles(fs.tmpDir))
+			fs.log.Printf("damaged: the meta file of inode %d, which has pending changes", st.ino)
+			fs.holdNow(fmt.Sprintf("the meta file of a changed file (inode %d) does not fit its checksum", st.ino))
+		} else {
+			n := 0
+			words, n = fs.usableWords(st.fd, size, words)
+			fs.log.Printf("the meta file of inode %d does not fit its checksum: %d blocks are not used", st.ino, n)
+		}
+		fs.accountWords(words, 1)
+		st.metaDirty = true
+	}
+	st.words, st.wsum = words, hashWords(words)
+	for _, w := range words {
+		if wordState(w) == bDirty {
+			st.nDirty++
+		}
+	}
+	st.torn = false
 }
 
 // stateByIno loads a state via the "<ino>.d" link. If gen is non-zero
@@ -341,7 +400,7 @@ func (fs *FS) putStateTry(st *fileState, persist bool) {
 	}
 	st.mu.Lock()
 	gone := st.gonePend && !st.removed
-	keep := st.metaDirty && !st.removed && !gone
+	keep := (st.metaDirty || len(st.unsummed) > 0) && !st.removed && !gone
 	st.mu.Unlock()
 	if gone {
 		fs.removeStateLocked(st)
@@ -349,6 +408,7 @@ func (fs *FS) putStateTry(st *fileState, persist bool) {
 	if keep && persist && !st.lingering && fs.lingering >= maxLingering {
 		st.refs++
 		fs.statesMu.Unlock()
+		st.makeSums(true)
 		st.mu.Lock()
 		if err := st.persistLocked(false); err != nil {
 			fs.log.Printf("persist meta of ino %d: %v", st.ino, err)
@@ -404,9 +464,9 @@ func (fs *FS) freeStateLocked(st *fileState) {
 	}
 }
 
-// persistLocked writes the meta file. Data written before the bitmap
-// snapshot is made durable first, so the meta file never claims a
-// block is cached when its data might be lost. Caller holds st.mu.
+// persistLocked writes the meta file. Data written before is made durable
+// first, so the meta file never claims a block is cached when its data
+// might be lost. Caller holds st.mu.
 func (st *fileState) persistLocked(syncMeta bool) error {
 	if st.removed || st.gonePend || (!st.metaDirty && !syncMeta) {
 		return nil
@@ -425,23 +485,83 @@ func (st *fileState) persistLocked(syncMeta bool) error {
 		}
 		st.dataDirty = false
 	}
-	var bm []byte
+	st.dataCtime = 0
 	if st.hasData() {
-		nb := st.fs.numBlocks(st.sizeLocked())
-		bmLen := (nb + 3) / 4
-		bm = st.bitmap
-		if int64(len(bm)) > bmLen {
-			bm = bm[:bmLen]
-		} else if int64(len(bm)) < bmLen {
-			bm = append(append([]byte(nil), bm...), make([]byte, bmLen-int64(len(bm)))...)
+		var s unix.Stat_t
+		if err := unix.Fstat(st.fd, &s); err != nil {
+			return err
+		}
+		st.dataCtime = unix.TimespecToNsec(s.Ctim)
+		if st.punching {
+			st.dataCtime = ctimePunching
+		}
+		n := st.fs.numBlocks(s.Size)
+		for b := n; b < int64(len(st.words)); b++ {
+			st.setWord(b, 0)
+		}
+		if have := int64(len(st.words)); have > n {
+			st.words = st.words[:n:n]
+		} else if have < n {
+			st.words = append(st.words, make([]uint32, n-have)...)
 		}
 	}
-	if err := st.fs.writeMetaFile(st.ino, encodeMeta(st.fs.bs, &st.metaHdr, bm), syncMeta); err != nil {
+	pages := st.metaPages
+	if pages == nil {
+		pages = bitset{}
+	}
+	if st.whole {
+		pages = nil
+	}
+	if err := st.fs.writeMeta(st.ino, &st.metaHdr, st.words, pages, syncMeta); err != nil {
 		return err
 	}
+	st.whole = false
+	clear(st.metaPages)
 	st.fs.mcache.put(st.ino, &st.metaHdr)
 	st.metaDirty = false
 	return nil
+}
+
+// testHookPunch, if set (tests), runs before the data of a block is removed.
+var testHookPunch func(st *fileState, b int64)
+
+// beginPunchLocked writes the meta file before the data of blocks that are
+// not cached any more is removed: it must say so first. If we are killed
+// before all of it is gone, a file with pending changes would count as
+// changed where the old data still is, because its data is newer than its
+// meta file (recoverFile). So that gets a mark. Caller holds st.mu until
+// endPunchLocked, so nothing else changes the data.
+func (st *fileState) beginPunchLocked() error {
+	st.punching = st.queued || st.fs.j.HasData(st.ino)
+	err := st.persistLocked(true)
+	if err != nil {
+		st.unmarkLocked()
+	}
+	return err
+}
+
+// endPunchLocked removes the mark. It must be gone, also after a power
+// failure, before the next change of the data.
+func (st *fileState) endPunchLocked() {
+	if !st.punching {
+		return
+	}
+	st.punching = false
+	st.metaDirty = true
+	if err := st.persistLocked(true); err != nil {
+		st.fs.log.Printf("persist meta of ino %d: %v", st.ino, err)
+		st.unmarkLocked()
+	}
+}
+
+// unmarkLocked is for a meta file that could not be written. If it has the
+// mark, it is removed: then all data counts as changed after a crash.
+func (st *fileState) unmarkLocked() {
+	st.punching = false
+	if h, err := st.fs.readHeader(st.ino); err != nil || h.dataCtime == ctimePunching {
+		os.Remove(st.fs.metaPath(st.ino))
+		st.metaDirty, st.whole = true, true
+	}
 }
 
 func (st *fileState) sizeLocked() int64 {
@@ -457,8 +577,8 @@ func (st *fileState) sizeLocked() int64 {
 func (fs *FS) removeStateLocked(st *fileState) {
 	st.mu.Lock()
 	if !st.removed {
-		fs.accountBitmap(st.bitmap, -1)
-		st.bitmap = nil
+		fs.accountWords(st.words, -1)
+		st.words, st.wsum, st.nDirty = nil, 0, 0
 		st.removed = true
 		st.metaDirty = false
 	}
@@ -489,8 +609,8 @@ func (fs *FS) entryGone(ino uint64) {
 		fs.freeStateLocked(st)
 		return
 	}
-	if h, bm, err := fs.readMetaFile(ino); err == nil && h.flags&fData != 0 && fs.linkIno(ino) == ino {
-		fs.accountBitmap(bm, -1)
+	if h, words, err := fs.readMetaFile(ino); err == nil && h.flags&fData != 0 && fs.linkIno(ino) == ino {
+		fs.accountWords(words, -1)
 	}
 	fs.lru.removeIno(ino)
 	fs.dropMeta(ino)

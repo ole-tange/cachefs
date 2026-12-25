@@ -27,6 +27,7 @@ type nsNode struct {
 	// is free, because a record removed what was there.
 	kids  map[string]*nsNode
 	names []nsName // where it is after the records
+	busy  bool     // pathsOf is looking for its paths
 }
 
 type nsName struct {
@@ -100,17 +101,33 @@ func (t *nsTree) split(p string) (*nsNode, string) {
 // paths returns the paths of n after the records: none if it, or a
 // directory above it, was removed.
 func (t *nsTree) paths(n *nsNode) []string {
+	// With damaged records a directory can be inside itself, or have so
+	// many names that there is no end to it.
+	steps := maxPaths
+	return t.pathsOf(n, &steps)
+}
+
+func (t *nsTree) pathsOf(n *nsNode, steps *int) []string {
 	if n == t.root {
 		return []string{""}
 	}
+	if *steps--; n.busy || *steps < 0 {
+		return nil
+	}
+	n.busy = true
+	defer func() { n.busy = false }()
 	var out []string
 	for _, at := range n.names {
-		for _, d := range t.paths(at.dir) {
-			out = append(out, joinPath(d, at.name))
+		for _, d := range t.pathsOf(at.dir, steps) {
+			if len(out) < maxPaths {
+				out = append(out, joinPath(d, at.name))
+			}
 		}
 	}
 	return out
 }
+
+const maxPaths = 1000000
 
 // nsStep is what a record is about, as it was just before the record.
 type nsStep struct {

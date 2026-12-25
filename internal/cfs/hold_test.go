@@ -444,6 +444,9 @@ func TestHoldStaleBackup(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			t.Parallel()
 			e := newEnv(t, Config{})
+			if c.name == "edit, removed" {
+				e.mayFind = "R-NOREC" // the change stays in the cache
+			}
 			e.staleBackup(c.change, c.later)
 			e.cfg.FlushDelay = time.Millisecond
 			e.mount()
@@ -581,10 +584,7 @@ func TestHoldOldJournal(t *testing.T) {
 			want := describe(t, e.mnt)
 			e.unmount()
 			e.move(goCopy)
-			p := filepath.Join(e.cache, "journal")
-			b, err := os.ReadFile(p)
-			must(t, err)
-			must(t, os.WriteFile(p, strip.ReplaceAll(b, nil), 0600))
+			e.setJournal(strip.ReplaceAllString(e.journal(), ""))
 			e.cfg.FlushDelay = time.Millisecond
 			e.mount()
 			if c.held {
@@ -837,7 +837,7 @@ func TestHoldMovedAgain(t *testing.T) {
 	must(t, os.Remove(e.m("f")))
 	must(t, os.Remove(e.m("g")))
 	e.unmount()
-	must(t, os.Truncate(filepath.Join(e.cache, "journal"), 0))
+	e.setJournal("")
 	e.mount()
 	if e.fs.hold.Load() != nil || e.exists("hold") {
 		t.Fatal("held without pending changes")
@@ -846,7 +846,7 @@ func TestHoldMovedAgain(t *testing.T) {
 
 // mustNew returns an FS that only knows where the cache is.
 func (e *env) mustNew() *FS {
-	return &FS{cfg: Config{CacheDir: e.cache}}
+	return &FS{cfg: Config{CacheDir: e.cache}, metaDir: filepath.Join(e.cache, "meta")}
 }
 
 // A file that was found changed, before its pending changes were compared

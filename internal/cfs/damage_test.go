@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -21,16 +22,6 @@ import (
 func (e *env) newErr(force bool) error {
 	_, err := New(Config{Backing: e.back, CacheDir: e.cache, BlockSize: 64 << 10, Force: force, Logger: testLogger()})
 	return err
-}
-
-func (e *env) journal() string {
-	b, err := os.ReadFile(filepath.Join(e.cache, "journal"))
-	must(e.t, err)
-	return string(b)
-}
-
-func (e *env) setJournal(s string) {
-	must(e.t, os.WriteFile(filepath.Join(e.cache, "journal"), []byte(s), 0600))
 }
 
 // Every kind of damage to the journal: mounting is refused and changes
@@ -97,7 +88,7 @@ func TestDamagedJournal(t *testing.T) {
 			if len(kept) != 1 {
 				t.Fatalf("kept: %q", kept)
 			}
-			if b, _ := os.ReadFile(kept[0]); string(b) != bad {
+			if b, _ := os.ReadFile(kept[0]); plainJournal(b) != bad {
 				t.Error("the kept journal is another one")
 			}
 			// Sound and still held at the next mount.
@@ -179,11 +170,9 @@ func (e *env) changedFile() (ino uint64, want []byte) {
 // kept and held, and reaches backing after resume.
 func TestDamagedMetaOfChangedFile(t *testing.T) {
 	flip := func(off int, bit byte) func(t *testing.T, e *env, meta string) {
-		return func(t *testing.T, e *env, meta string) {
-			b, err := os.ReadFile(meta)
-			must(t, err)
-			b[off] ^= bit
-			must(t, os.WriteFile(meta, b, 0600))
+		return func(t *testing.T, e *env, _ string) {
+			// The checksum is right, so that is not what tells.
+			e.patchMeta("f", func(b []byte) { b[off] ^= bit })
 		}
 	}
 	for name, damage := range map[string]func(t *testing.T, e *env, meta string){
@@ -204,6 +193,7 @@ func TestDamagedMetaOfChangedFile(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			e := newEnv(t, Config{})
 			ino, want := e.changedFile()
+			e.unsummed = true // the changed blocks are not read to make them
 			old, err := os.ReadFile(e.b("f"))
 			must(t, err)
 			damage(t, e, filepath.Join(e.cache, "meta", fmt.Sprintf("%03x/%x", ino&0xfff, ino)))
@@ -230,6 +220,7 @@ func TestDamagedMetaOfChangedFile(t *testing.T) {
 // A record that is about another file than before.
 func TestDamagedPathInJournal(t *testing.T) {
 	e := newEnv(t, Config{})
+	e.mayFind = "J-REPLAY"
 	e.changedFile()
 	e.setJournal(strings.Replace(e.journal(), `"p":"f"`, `"p":"g"`, 1))
 	e.mount()
@@ -237,6 +228,7 @@ func TestDamagedPathInJournal(t *testing.T) {
 	e.unmount()
 
 	e = newEnv(t, Config{})
+	e.mayFind = "J-REPLAY"
 	for _, f := range []string{"a", "c"} {
 		must(t, os.WriteFile(e.b(f), []byte(f), 0644))
 	}
@@ -255,14 +247,11 @@ func TestDamagedPathInJournal(t *testing.T) {
 // Damaged sizes of a file without changes: it is fetched again, and an
 // append does not write zeros to backing.
 func TestDamagedSizeOfCleanFile(t *testing.T) {
-	for name, damage := range map[string]func(t *testing.T, data, meta string){
-		"backing size": func(t *testing.T, data, meta string) {
-			b, err := os.ReadFile(meta)
-			must(t, err)
-			binary.LittleEndian.PutUint64(b[16:], 4096)
-			must(t, os.WriteFile(meta, b, 0600))
+	for name, damage := range map[string]func(t *testing.T, e *env){
+		"backing size": func(t *testing.T, e *env) {
+			e.patchMeta("f", func(b []byte) { binary.LittleEndian.PutUint64(b[16:], 4096) })
 		},
-		"data cut": func(t *testing.T, data, meta string) { must(t, os.Truncate(data, 4096)) },
+		"data cut": func(t *testing.T, e *env) { must(t, os.Truncate(filepath.Join(e.cache, "data/f"), 4096)) },
 	} {
 		t.Run(name, func(t *testing.T) {
 			e := newEnv(t, Config{ReadAhead: 0})
@@ -274,10 +263,7 @@ func TestDamagedSizeOfCleanFile(t *testing.T) {
 			f.Read(make([]byte, 100))
 			f.Close()
 			e.unmount()
-			data := filepath.Join(e.cache, "data/f")
-			var st unix.Stat_t
-			must(t, unix.Stat(data, &st))
-			damage(t, data, filepath.Join(e.cache, "meta", fmt.Sprintf("%03x/%x", st.Ino&0xfff, st.Ino)))
+			damage(t, e)
 			e.mount()
 			f, err = os.OpenFile(e.m("f"), os.O_WRONLY|os.O_APPEND, 0)
 			must(t, err)
@@ -303,4 +289,179 @@ func TestLockCache(t *testing.T) {
 	release, err = LockCache(d)
 	must(t, err)
 	release()
+}
+
+// Damaged records can make a directory part of itself, or give it no end of
+// names.
+func TestNSTreeEnds(t *testing.T) {
+	tree := newNSTree()
+	for i := range 60 {
+		tree.step(&Record{Op: OpLink, P: fmt.Sprintf("a/%d", i+1), P2: "a"})
+	}
+	n := tree.at("a")
+	if len(tree.paths(n)) == 0 {
+		t.Error("no paths")
+	}
+	tree = newNSTree()
+	tree.step(&Record{Op: OpMkdir, P: "a"})
+	tree.step(&Record{Op: OpLink, P: "b", P2: "a"})
+	tree.step(&Record{Op: OpRename, P: "b", P2: "a/x"})
+	if p := tree.paths(tree.at("a")); len(p) != 1 {
+		t.Errorf("%q", p)
+	}
+}
+
+// killed is crash, but the meta files stay as they were last written.
+func (e *env) killed() {
+	e.t.Helper()
+	e.unsummed = true
+	must(e.t, e.srv.Unmount())
+	e.srv.Wait()
+	e.fs.Interrupt()
+	e.fs.wg.Wait()
+	e.fs.pf.shutdown()
+	e.fs.j.Close()
+	e.srv, e.fs = nil, nil
+}
+
+// Killed while it removes blocks from a file with pending changes: the data
+// that is still there is not taken for a change.
+func TestKilledWhileEvicting(t *testing.T) {
+	defer func() { testHookPunch = nil }()
+	for _, how := range []string{"evicted", "damaged"} {
+		for n := range 4 {
+			t.Run(fmt.Sprintf("%s after %d", how, n), func(t *testing.T) {
+				e := newEnv(t, Config{BlockSize: 4096, NoStream: true, ReadAhead: -1})
+				e.spoiled = how == "damaged"
+				old := pattern(1, 6*4096)
+				must(t, os.WriteFile(e.b("f"), old, 0644))
+				e.mount()
+				e.readsAs("f", old)
+				e.edit("f", 5*4096, []byte("a change"))
+				st := e.state("f")
+				st.mu.Lock()
+				must(t, st.persistLocked(true))
+				st.mu.Unlock()
+				if how == "damaged" {
+					e.changeData("f", func(f *os.File) { f.WriteAt(pattern(5, 5*4096), 0) })
+				}
+				k := 0
+				testHookPunch = func(st *fileState, _ int64) {
+					if k++; k == n+1 {
+						st.removed = true // nothing is written any more
+						runtime.Goexit()
+					}
+				}
+				done := make(chan bool)
+				go func() {
+					defer close(done)
+					if how == "evicted" {
+						e.fs.evictExtent(lruKey{st.ino, 0})
+						return
+					}
+					st.mu.Lock()
+					defer st.mu.Unlock()
+					st.dropLocked([]int64{0, 1, 2, 3, 4})
+				}()
+				<-done
+				if k != n+1 {
+					t.Fatalf("%d blocks removed", k)
+				}
+				testHookPunch = nil
+				e.killed()
+
+				e.mount()
+				if n := e.fs.dirtyBlocks.Load(); n != 1 {
+					t.Errorf("%d blocks count as changed", n)
+				}
+				e.edit("f", 5*4096+100, []byte("another change"))
+				must(t, e.fs.j.Sync())
+				e.killed()
+				e.mount()
+				if n := e.fs.dirtyBlocks.Load(); n != 1 {
+					t.Errorf("%d blocks count as changed after another change", n)
+				}
+				e.sync()
+				copy(old[5*4096:], "a change")
+				copy(old[5*4096+100:], "another change")
+				e.backingIs("f", old)
+				e.readsAs("f", old)
+			})
+		}
+	}
+}
+
+// The mark that blocks are being removed does not hide a later change.
+func TestPunchingMarkIsRemoved(t *testing.T) {
+	e := newEnv(t, Config{BlockSize: 4096, NoStream: true, ReadAhead: -1})
+	old := pattern(1, 6*4096)
+	must(t, os.WriteFile(e.b("f"), old, 0644))
+	e.mount()
+	e.readsAs("f", old)
+	e.edit("f", 5*4096, []byte("a change"))
+	ino := e.ino("f")
+	mark := func(want int64) {
+		t.Helper()
+		if h, err := e.fs.readHeader(ino); err != nil || (h.dataCtime == ctimePunching) != (want != 0) {
+			t.Fatalf("%v %v", h, err)
+		}
+	}
+	marked := false
+	testHookPunch = func(st *fileState, _ int64) {
+		h, err := e.fs.readHeader(ino)
+		marked = err == nil && h.dataCtime == ctimePunching
+	}
+	defer func() { testHookPunch = nil }()
+	e.fs.evictExtent(lruKey{ino, 0})
+	if !marked {
+		t.Error("no mark")
+	}
+	mark(0)
+	// A mount finds one, and the record is done.
+	e.sync()
+	e.killed()
+	e.patchMeta("f", func(b []byte) { binary.LittleEndian.PutUint64(b[248:], ^uint64(0)) })
+	e.mount()
+	mark(0)
+	e.edit("f", 0, []byte("a later change"))
+	must(t, e.fs.j.Sync())
+	e.killed()
+	e.mount()
+	e.sync()
+	copy(old, "a later change")
+	copy(old[5*4096:], "a change")
+	e.backingIs("f", old)
+}
+
+// A changed file whose name is lost, and cannot be put back, is kept.
+func TestChangedFileWithoutName(t *testing.T) {
+	for _, how := range []string{"directory lost", "other file"} {
+		t.Run(how, func(t *testing.T) {
+			e := newEnv(t, Config{BlockSize: 64 << 10})
+			e.spoiled = true
+			must(t, os.Mkdir(e.b("dir"), 0755))
+			must(t, os.WriteFile(e.b("dir/f"), pattern(1, 9000), 0644))
+			e.mount()
+			e.edit("dir/f", 0, []byte("a change"))
+			ino := e.ino("dir/f")
+			must(t, e.fs.j.Sync())
+			e.crash()
+			if how == "other file" {
+				must(t, os.Remove(e.file("data/dir/f")))
+				must(t, os.WriteFile(e.file("data/dir/f"), []byte("other"), 0644))
+			} else {
+				must(t, os.RemoveAll(e.file("data/dir")))
+			}
+			for range 2 { // the second mount does not remove it either
+				if err := e.newErr(false); err != nil {
+					t.Fatal(err)
+				}
+				b, err := os.ReadFile(e.file(fmt.Sprintf("unplaced/inode-%d", ino)))
+				if err != nil || !bytes.HasPrefix(b, []byte("a change")) {
+					t.Fatalf("%.20q %v", b, err)
+				}
+			}
+			e.backingIs("dir/f", pattern(1, 9000))
+		})
+	}
 }

@@ -243,19 +243,17 @@ func (e *env) metaCounts(bs int64) (cached, dirty int64) {
 			}
 			buf, err := os.ReadFile(filepath.Join(sub, f.Name()))
 			must(e.t, err)
-			h, bm, err := decodeMeta(buf, bs)
+			h, words, err := decodeMeta(buf, ino, bs)
 			if err != nil || h.flags&fData == 0 {
 				continue
 			}
-			for _, by := range bm {
-				for k := 0; k < 4; k++ {
-					switch int(by>>(k*2)) & 3 {
-					case bClean:
-						cached++
-					case bDirty:
-						cached++
-						dirty++
-					}
+			for _, w := range words {
+				switch wordState(w) {
+				case bClean:
+					cached++
+				case bDirty:
+					cached++
+					dirty++
 				}
 			}
 		}
@@ -290,6 +288,7 @@ func (e *env) stableLRU() []lruDumpEnt {
 // what the test wrote is there.
 func (e *env) crash() {
 	e.t.Helper()
+	e.unsummed = true
 	must(e.t, e.srv.Unmount())
 	e.srv.Wait()
 	f := e.fs
@@ -547,8 +546,8 @@ func TestLRUSnapRemovedFirst(t *testing.T) {
 			return
 		}
 		called = true
-		if e.exists("clean") || e.exists("lru.snap") {
-			t.Error("clean or lru.snap not removed first")
+		if e.exists("clean") || e.exists("lru.snap") || e.exists("manifest") {
+			t.Error("clean, lru.snap or manifest not removed first")
 		}
 		if f.j != nil {
 			t.Error("journal opened before the clean marker was removed")
@@ -567,7 +566,7 @@ func TestLRUSnapRemovedFirst(t *testing.T) {
 	// is rewritten (so it is changed after the hook).
 	post := snapshot()
 	for p := range pre {
-		if _, ok := post[p]; !ok && !strings.HasSuffix(p, "/clean") && !strings.HasSuffix(p, "/lru.snap") {
+		if _, ok := post[p]; !ok && !strings.HasSuffix(p, "/clean") && !strings.HasSuffix(p, "/lru.snap") && !strings.HasSuffix(p, "/manifest") {
 			t.Errorf("%s gone at mount", p)
 		}
 	}

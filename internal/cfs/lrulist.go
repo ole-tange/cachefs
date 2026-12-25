@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io/fs"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 	"time"
@@ -42,21 +43,14 @@ func (l *lru) keysOldestFirst() []lruKey {
 
 // lruFile is what the listing needs to know about one cached file.
 type lruFile struct {
-	bitmap []byte
-	size   int64 // size of the data file; -1 if unknown
-	name   string
+	words []uint32
+	size  int64 // size of the data file; -1 if unknown
+	name  string
 }
 
-func (f *lruFile) present(b int64) bool {
-	i := b / 4
-	if i >= int64(len(f.bitmap)) {
-		return false
-	}
-	x := int(f.bitmap[i]>>((b%4)*2)) & 3
-	return x == bClean || x == bDirty
-}
+func (f *lruFile) present(b int64) bool { return isCached(wordAt(f.words, b)) }
 
-// lruFiles collects bitmap, size and path of the files in inos. Loaded
+// lruFiles collects blocks, size and path of the files in inos. Loaded
 // files use their in-memory state; the others their meta file, and
 // their path is found by walking the data directory.
 func (cfs *FS) lruFiles(inos map[uint64]bool) map[uint64]*lruFile {
@@ -74,7 +68,7 @@ func (cfs *FS) lruFiles(inos map[uint64]bool) map[uint64]*lruFile {
 		f := &lruFile{size: -1}
 		st.mu.Lock()
 		if st.hasData() && !st.removed {
-			f.bitmap = append([]byte(nil), st.bitmap...)
+			f.words = slices.Clone(st.words)
 		}
 		st.mu.Unlock()
 		if p, ok := st.rel(); ok && p != "" {
@@ -93,22 +87,22 @@ func (cfs *FS) lruFiles(inos map[uint64]bool) map[uint64]*lruFile {
 			continue
 		}
 		f := &lruFile{size: -1}
-		if h, bm, err := cfs.readMetaFile(ino); err == nil && h.flags&fData != 0 {
-			f.bitmap = bm
+		if _, words, err := cfs.readMetaFile(ino); err == nil {
+			f.words = words
 		}
 		var s syscall.Stat_t
 		if syscall.Lstat(cfs.linkPath(ino), &s) == nil {
 			f.size = s.Size
 		}
 		files[ino] = f
-		if len(f.bitmap) > 0 {
+		if len(f.words) > 0 {
 			missing[ino] = f
 		}
 	}
 	// Files that are loaded but have no path from their fd (rare) are
 	// looked for too.
 	for ino, f := range files {
-		if f.name == "" && len(f.bitmap) > 0 {
+		if f.name == "" && len(f.words) > 0 {
 			missing[ino] = f
 		}
 	}

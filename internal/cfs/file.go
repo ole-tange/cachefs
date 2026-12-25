@@ -51,6 +51,9 @@ func (h *fileHandle) Read(ctx context.Context, dest []byte, off int64) (fuse.Rea
 		}
 		waited, e := st.ensure(off, end)
 		st.fs.demandWaited(waited)
+		if e == 0 {
+			e = st.checkRange(off, end)
+		}
 		if e != 0 {
 			return nil, e
 		}
@@ -76,6 +79,9 @@ func (h *fileHandle) Read(ctx context.Context, dest []byte, off int64) (fuse.Rea
 		if ok || attempt > 10 {
 			st.touch(off, off+int64(n))
 			st.fs.pf.observe(st, off, off+int64(n), waited)
+			if n > 0 {
+				st.checkAhead(off, off+int64(n))
+			}
 			return fuse.ReadResultData(dest[:n]), 0
 		}
 	}
@@ -333,6 +339,13 @@ func (st *fileState) fetch(b0, b1 int64, prefetch bool) syscall.Errno {
 		fs.demandFetchByte.Add(int64(n))
 	}
 
+	crcs := make([]uint32, b1-b0)
+	for i := range crcs {
+		if at := int64(i) * bs; at < int64(len(buf)) {
+			crcs[i] = dataCRC(buf[at:min(at+bs, int64(len(buf)))])
+		}
+	}
+
 	var bst unix.Stat_t
 	bstErr := unix.Fstat(bfd, &bst)
 
@@ -356,19 +369,23 @@ func (st *fileState) fetch(b0, b1 int64, prefetch bool) syscall.Errno {
 			continue
 		}
 		bstart := b * bs
-		bend := bstart + bs
-		if bend > end {
-			bend = end
-		}
-		if bend > size {
-			bend = size
-		}
+		// The file may have been cut meanwhile, and have grown again.
+		have := min(bstart+bs, end)
+		bend := min(have, size, st.backingSize)
 		if bend > bstart {
 			if _, err := unix.Pwrite(st.fd, buf[bstart-start:bend-start], bstart); err != nil {
 				return errnoOf(err)
 			}
 		}
-		st.setBits(b, bClean)
+		n := fs.blockLen(b, size)
+		if bend == have && n == have-bstart {
+			st.setWord(b, bClean|blockSum(crcs[b-b0], st.gen, b, n))
+		} else {
+			// The rest of the block is zeros that are not in backing.
+			st.setWord(b, bClean)
+			st.unsummed[b] = struct{}{}
+		}
+		st.checked.add(b)
 		st.dataDirty = true
 		if prefetch {
 			// Not read yet: further back in the LRU (lru.go).
@@ -504,9 +521,27 @@ func (st *fileState) write(data []byte, off int64) (int, syscall.Errno) {
 			st.mu.Unlock()
 			continue // evicted in between
 		}
+		size := st.sizeLocked()
+		// And that must be right, or the new checksum would hide that it is
+		// not. It covers the length too, so the block with the old end of
+		// the file gets a new one when the file grows.
+		old := size / bs
+		if b := st.uncheckedOfLocked(off, end, size, first, last, old); b >= 0 {
+			st.mu.Unlock()
+			if e := st.checkBlocks(b, b+1, false); e != 0 {
+				return 0, e
+			}
+			continue
+		}
 		if err := st.materializeLocked(); err != nil {
 			st.mu.Unlock()
 			return 0, errnoOf(err)
+		}
+		if !st.queued || st.queueing != nil {
+			if e := st.queueUnlock(); e != 0 {
+				return 0, e
+			}
+			continue
 		}
 		n, err := unix.Pwrite(st.fd, data, off)
 		if err != nil {
@@ -515,22 +550,33 @@ func (st *fileState) write(data []byte, off int64) (int, syscall.Errno) {
 		}
 		end = off + int64(n)
 		for b := first; b*bs < end; b++ {
-			st.setBits(b, bDirty)
-			st.blockVer[b]++
+			st.changedLocked(b)
+		}
+		if end > size && size%bs != 0 && old < first {
+			st.resetSumLocked(old)
 		}
 		st.dataDirty = true
 		st.atime = time.Now().UnixNano()
-		queue := st.markQueuedLocked()
 		st.mu.Unlock()
-		if queue {
-			st.queueData()
-		}
 		eb := st.fs.lru.extBlocks
 		for x := first / eb; x <= (end-1)/bs/eb; x++ {
 			st.fs.lru.touch(st.ino, x*eb)
 		}
 		return n, 0
 	}
+}
+
+// uncheckedOfLocked returns which of the blocks holds data that stays when
+// [off, end) of the file, with the given size, is written, but was not
+// compared with its checksum yet. -1: none. Caller holds st.mu.
+func (st *fileState) uncheckedOfLocked(off, end, size int64, blocks ...int64) int64 {
+	bs := st.fs.bs
+	for _, b := range blocks {
+		if (off > b*bs || end < min((b+1)*bs, size)) && st.uncheckedLocked(b) {
+			return b
+		}
+	}
+	return -1
 }
 
 func (st *fileState) needsFetch(b int64) bool {
@@ -540,22 +586,40 @@ func (st *fileState) needsFetch(b int64) bool {
 	return st.bits(b) == bNone && b*st.fs.bs < st.backingSize
 }
 
-// markQueuedLocked returns true if a data record has to be appended.
-func (st *fileState) markQueuedLocked() bool {
-	if st.queued {
-		return false
+// queueUnlock makes sure that a data record of the file is pending in the
+// journal, and must be called before each change of its data. So whatever
+// happens then, the next mount knows that the file may have changed. If the
+// record cannot be written, nothing may change. Caller holds st.mu, which
+// is released: look again whether st.queued is still set.
+func (st *fileState) queueUnlock() syscall.Errno {
+	if c := st.queueing; c != nil {
+		st.mu.Unlock()
+		<-c
+		return 0
 	}
+	// Before the record is there: its upload clears it.
 	st.queued = true
+	c := make(chan struct{})
+	st.queueing = c
 	// The backing block count no longer describes the file.
 	if st.flags&fBlocks != 0 {
 		st.flags &^= fBlocks
 		st.metaDirty = true
 	}
-	return true
+	st.mu.Unlock()
+	err := st.queueData()
+	st.mu.Lock()
+	if err != nil {
+		st.queued = false
+	}
+	st.queueing = nil
+	close(c)
+	st.mu.Unlock()
+	return errnoOf(err)
 }
 
 // queueData appends a data record for the file at its current path.
-func (st *fileState) queueData() {
+func (st *fileState) queueData() error {
 	fs := st.fs
 	fs.nsMu.Lock()
 	defer fs.nsMu.Unlock()
@@ -568,63 +632,73 @@ func (st *fileState) queueData() {
 		if linked {
 			fs.log.Printf("written to after its last known name was removed (inode %d): not uploaded; it had hard links in backing, and a name in a directory that was never listed keeps the old content", st.ino)
 		}
-		return
+		return nil
 	}
 	st.mu.Lock()
 	gen := st.gen
 	st.mu.Unlock()
-	if err := fs.j.Append(&Record{Op: OpData, P: rel, Ino: st.ino, Gen: gen}); err != nil {
+	err := fs.j.Append(&Record{Op: OpData, P: rel, Ino: st.ino, Gen: gen})
+	if err != nil {
 		fs.log.Printf("journal append: %v", err)
 	}
+	return err
 }
 
 // truncate changes the size of the file.
 func (st *fileState) truncate(size int64) syscall.Errno {
 	bs := st.fs.bs
-	st.mu.Lock()
-	if err := st.materializeLocked(); err != nil {
-		st.mu.Unlock()
-		return errnoOf(err)
+	var old int64
+	for {
+		st.mu.Lock()
+		if err := st.materializeLocked(); err != nil {
+			st.mu.Unlock()
+			return errnoOf(err)
+		}
+		// The block with the old or the new end of the file keeps some
+		// data, but gets another length and so a new checksum.
+		old = st.sizeLocked()
+		if at := min(size, old); size != old && at%bs != 0 && st.uncheckedLocked(at/bs) {
+			st.mu.Unlock()
+			if e := st.checkBlocks(at/bs, at/bs+1, false); e != 0 {
+				return e
+			}
+			continue
+		}
+		if st.queued && st.queueing == nil {
+			break
+		}
+		if e := st.queueUnlock(); e != 0 {
+			return e
+		}
 	}
-	old := st.sizeLocked()
-	if size < st.backingSize {
-		st.backingSize = size
-		st.truncGen++
-	}
+	defer st.mu.Unlock()
 	if err := unix.Ftruncate(st.fd, size); err != nil {
-		st.mu.Unlock()
 		return errnoOf(err)
 	}
+	st.backingSize = min(st.backingSize, size)
+	st.cutTo = min(st.cutTo, size)
 	if size < old {
 		// Blocks entirely beyond the new end are gone.
 		for b := (size + bs - 1) / bs; b*bs < old; b++ {
-			st.setBits(b, bNone)
+			st.setWord(b, 0)
 			delete(st.blockVer, b)
-		}
-		nb := (st.fs.numBlocks(size) + 3) / 4
-		if int64(len(st.bitmap)) > nb {
-			st.bitmap = st.bitmap[:nb]
 		}
 		// A partial last block now has a zero tail that the backing
 		// file does not have yet: it is dirty.
 		if size%bs != 0 && st.bits(size/bs) != bNone {
-			st.setBits(size/bs, bDirty)
-			st.blockVer[size/bs]++
+			st.changedLocked(size / bs)
 		}
+	} else if size > old && old%bs != 0 {
+		st.resetSumLocked(old / bs)
 	}
 	st.metaDirty = true
-	queue := st.markQueuedLocked()
 	// The new backingSize must reach the meta file before anything
 	// else, or a crash could make us fetch stale data beyond it.
-	err := st.persistLocked(true)
-	st.mu.Unlock()
-	if queue {
-		st.queueData()
-	}
-	return errnoOf(err)
+	return errnoOf(st.persistLocked(true))
 }
 
 func (st *fileState) fsync() syscall.Errno {
+	st.makeSums(true)
 	st.mu.Lock()
 	err := unix.Fdatasync(st.fd)
 	if err == nil {

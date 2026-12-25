@@ -6,6 +6,8 @@ package cfs
 
 import (
 	"errors"
+	"fmt"
+	"io"
 	"os"
 	"sort"
 	"unsafe"
@@ -15,6 +17,45 @@ import (
 
 func sortSlice[T any](s []T, less func(a, b T) bool) {
 	sort.SliceStable(s, func(i, j int) bool { return less(s[i], s[j]) })
+}
+
+func allZero(b []byte) bool {
+	for _, x := range b {
+		if x != 0 {
+			return false
+		}
+	}
+	return true
+}
+
+// openRead opens the file or directory at p for reading: not through a
+// link, without waiting for a pipe, and without a new atime if we may.
+func openRead(p string, flags int) (*os.File, error) {
+	flags |= unix.O_RDONLY | unix.O_NOFOLLOW | unix.O_NONBLOCK | unix.O_CLOEXEC
+	fd, err := unix.Open(p, flags|unix.O_NOATIME, 0)
+	if err == unix.EPERM {
+		fd, err = unix.Open(p, flags, 0)
+	}
+	if err != nil {
+		return nil, &os.PathError{Op: "open", Path: p, Err: err}
+	}
+	return os.NewFile(uintptr(fd), p), nil
+}
+
+// readSmall reads a file that is never large. Damage can make it any size.
+func readSmall(p string) ([]byte, error) { return readUpTo(p, 1<<20) }
+
+func readUpTo(p string, limit int64) ([]byte, error) {
+	f, err := openRead(p, 0)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	b, err := io.ReadAll(io.LimitReader(f, limit+1))
+	if int64(len(b)) > limit {
+		return nil, fmt.Errorf("%s: too large", p)
+	}
+	return b, err
 }
 
 func asPathErr(err error, pe **os.PathError) bool { return errors.As(err, pe) }
