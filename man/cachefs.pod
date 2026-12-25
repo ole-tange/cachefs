@@ -31,8 +31,9 @@ B<cachefs --help> lists all options with their defaults.
 
 =head1 FILES
 
-These files are not shown by B<ls> I<MOUNTPOINT>. Reading one of them does
-what it says:
+These files are not shown by B<ls> I<MOUNTPOINT>. Reading them
+changes nothing. The last three do what they say when they are changed, for
+instance by B<touch>, and tell how it went when they are read:
 
 =over 4
 

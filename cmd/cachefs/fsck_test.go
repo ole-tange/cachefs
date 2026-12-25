@@ -266,7 +266,9 @@ func TestFsckRepair(t *testing.T) {
 	if b, _ := os.ReadFile(filepath.Join(mnt, ".cachefs/status")); !strings.Contains(string(b), "lost_changes") {
 		t.Errorf("status:\n%s", b)
 	}
-	os.ReadFile(filepath.Join(mnt, ".cachefs/resume"))
+	if err := os.Chtimes(filepath.Join(mnt, ".cachefs/resume"), time.Now(), time.Now()); err != nil {
+		t.Errorf("resume: %v", err)
+	}
 	d.sync()
 	d.stop()
 	if _, err := os.Stat(filepath.Join(back, "gone")); err == nil {

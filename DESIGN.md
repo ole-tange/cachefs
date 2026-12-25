@@ -844,7 +844,7 @@ damage from reaching backing (`damage.go`, `seal.go`):
   markers have its session and the cache was not moved (see *Moved cache*).
 * **`--force`** saves the journal files in `journal.damaged-<time>/`, uses the
   lines that are sound, and holds the changes (see *Held changes*) until the user
-  reads `resume`.
+  touches `resume`.
 * **Meta files.** One with a wrong checksum in the header is not used. For a file
   without changes that means that it is fetched again. If only the words are
   wrong, those with a checksum are still used, as that tells if they are right.
@@ -972,7 +972,7 @@ only `INFO` was found is not touched: the next mount does what is needed.
    directories, and new files and directories get records again (a birth without a
    snapshot tells that they are new).
 5. If a change was in danger, all pending changes are held (`hold`, final) until the
-   user reads `resume`.
+   user touches `resume`.
 
 A changed block that does not fit its checksum is copied to `lost/`. If backing has
 the block, it is fetched from there again, without the change. If not, the data
@@ -1409,13 +1409,15 @@ stream.
 
 ## The control directory `/.cachefs`
 
-Hidden in listings (the name can be changed with `--ctl-name`). Read the files
-with `cat`:
+Hidden in listings (the name can be changed with `--ctl-name`). Reading a
+file never changes anything. `sync`, `flush`, `pause` and `resume` are action
+files, which act when they are changed (`touch FILE`, `> FILE`, `echo 1 > FILE`);
+reading one tells what it does, and when it was last run and with what answer:
 
 | File | Effect |
 |---|---|
-| `sync` | Blocks until everything is written to backing; also works while paused. Answers `ok` and the time, or an error if the changes are held (see *Held changes*) |
-| `flush` | Starts writing everything journalled so far, in the background; returns at once. An error if the changes are held |
+| `sync` | Blocks until everything is written to backing; also works while paused. Fails if the changes are held (see *Held changes*) |
+| `flush` | Starts writing everything journalled so far, in the background; returns at once. Fails if the changes are held |
 | `pause` | Pauses writing to backing (kept across unmount/mount) |
 | `resume` | Resumes. Without a pause it releases held changes |
 | `status` | Version, pause, why changes are held (only if they are), why the cache was rekeyed at this mount (only if it was), flushing, pending operations and files, age, dirty/cached/fetched/uploaded bytes, prefetch counters, backing bandwidth and latency, active streams (one line each), evicted blocks, errors, blocks that did not fit their checksum, operation in progress with duration and upload progress, done/running/compacted operations, skipped uploads, inode changes in backing, operations per second |
@@ -1426,13 +1428,23 @@ with `cat`:
 | `list-open-files` | `scripts/list-open-files`: without arguments lists what keeps the mount busy (see *Shutdown*) |
 
 The contents are made at `open` and read with direct I/O. Some kernels and
-tools still trust the size, so `status`, `version`, `stacks` and `lru` show their real
-size; the action files show 4096 (an upper bound), so `stat` does not trigger them.
+tools still trust the size, so all files show their real size.
 `tail` takes the size from `fstat` or `lseek(SEEK_END)` after `open` and reads
 only up to it, so the size must be that of the open file's content, not of an
 older one: the kernel may keep the attributes of a control file for one clock
 tick only (not `--ttl`), and `open` drops them, so `stat` of an open control
 file shows the size of its content.
+
+An action file is run by the `setattr` that sets its size (`>`) or its times
+(`touch`), and not by `open`: `touch` of busybox does not open the file, and that
+of coreutils opens it and then sets the times, which must not run it twice. A
+second `resume` would release a hold that the first one only told of. For the
+same reason the data written after `>` does nothing more; the first write to a
+file that was not truncated (`>>`) runs it. If the action fails, the caller gets
+`EIO`, and the reason is in the log and in the file. The time comes before the
+answer, on a line of its own, so a script that still reads `sync` and looks for
+`ok` at the start fails instead of taking an old `ok` for a new one. Everybody
+who can use the mount can use the action files (mode 0666).
 
 Pause only applies to writing. Reading blocks that are not cached still fetches
 from backing, and prefetch goes on; `echo enabled=0 > /.cachefs/prefetch` turns

@@ -11,6 +11,7 @@ import (
 	"log"
 	"math/rand"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"sort"
 	"strconv"
@@ -140,9 +141,8 @@ func (e *env) b(p string) string { return filepath.Join(e.back, p) }
 
 func (e *env) sync() {
 	e.t.Helper()
-	b, err := os.ReadFile(e.m(".cachefs/sync"))
-	if err != nil || !strings.HasPrefix(string(b), "ok") {
-		e.t.Fatalf("sync: %q %v", b, err)
+	if s := e.ctl("sync"); !strings.HasPrefix(s, "ok") {
+		e.t.Fatalf("sync: %q", s)
 	}
 }
 
@@ -665,37 +665,93 @@ func compareTrees(t *testing.T, what, got, want string) {
 	}
 }
 
+// ctl touches an action file and returns its answer, or reads another
+// control file.
 func (e *env) ctl(name string) string {
 	e.t.Helper()
-	b, err := os.ReadFile(e.m(".cachefs/" + name))
+	p := e.m(".cachefs/" + name)
+	var terr error
+	if ctlIsAction(name) {
+		terr = unix.Utimes(p, nil)
+	}
+	b, err := os.ReadFile(p)
 	must(e.t, err)
-	return string(b)
+	if !ctlIsAction(name) {
+		return string(b)
+	}
+	l := strings.SplitN(string(b), "\n", 3)
+	if len(l) != 3 || !strings.HasPrefix(l[1], "last run ") {
+		e.t.Fatalf("%s: %q", name, b)
+	}
+	if strings.HasPrefix(l[2], "error") != (terr == unix.EIO) || terr != nil && terr != unix.EIO {
+		e.t.Fatalf("%s: touch: %v, but the answer is %q", name, terr, l[2])
+	}
+	return l[2]
 }
 
-// TestCtlActionSize: stat of an action file shows a size that holds its
-// answer, since some kernels and tools read at most st_size bytes (cat
-// .cachefs/sync printed nothing), and stat does not trigger it.
-func TestCtlActionSize(t *testing.T) {
+// Reading, stat and opening an action file change nothing. Each way to
+// change it runs it exactly once: a second resume could release a hold.
+func TestCtlActions(t *testing.T) {
 	e := newEnv(t, Config{FlushDelay: time.Hour})
 	e.mount()
 	must(t, os.WriteFile(e.m("a"), []byte("a"), 0644))
 	for _, name := range []string{"pause", "resume", "flush", "sync"} {
-		fi, err := os.Stat(e.m(".cachefs/" + name))
+		p := e.m(".cachefs/" + name)
+		b, err := os.ReadFile(p)
 		must(t, err)
-		if fi.Size() != ctlActionSize {
-			t.Fatalf("%s: size %d, want %d", name, fi.Size(), ctlActionSize)
+		fi, err := os.Stat(p)
+		must(t, err)
+		if !strings.Contains(string(b), "not run since the mount") || fi.Size() != int64(len(b)) {
+			t.Fatalf("%s: size %d, content %q", name, fi.Size(), b)
+		}
+		f, err := os.OpenFile(p, os.O_RDWR, 0)
+		must(t, err)
+		f.Close()
+		if os.Chmod(p, 0600) == nil {
+			t.Fatalf("chmod %s worked", name)
 		}
 	}
+	time.Sleep(200 * time.Millisecond)
 	if _, err := os.Stat(e.b("a")); err == nil {
-		t.Fatal("stat of sync or flush wrote to backing")
+		t.Fatal("reading wrote to backing")
 	}
-	f, err := os.Open(e.m(".cachefs/sync"))
-	must(t, err)
-	defer f.Close()
-	buf := make([]byte, ctlActionSize)
-	n, _ := io.ReadFull(f, buf)
-	if !strings.HasPrefix(string(buf[:n]), "ok ") {
-		t.Fatalf("sync: %q", buf[:n])
+	if s := e.ctl("status"); !strings.Contains(s, "paused               false") {
+		t.Fatalf("reading paused: %s", s)
+	}
+
+	// Each resume of a hold and a pause releases one of them only.
+	p := e.m(".cachefs/resume")
+	for _, cmd := range []string{`touch "$1"`, `touch -c "$1"`, `> "$1"`, `echo 1 > "$1"`, `echo 1 >> "$1"`,
+		`(echo 1 && echo 2) > "$1"`, `(echo 1 && echo 2) >> "$1"`, `truncate -s 0 "$1"`, `echo 1 | tee "$1"`} {
+		must(t, e.fs.SetPaused(true))
+		h := &hold{Final: true, Why: "test"}
+		e.fs.hold.Store(h)
+		if out, err := exec.Command("bash", "-c", cmd, "bash", p).CombinedOutput(); err != nil {
+			t.Fatalf("%s: %v: %s", cmd, err, out)
+		}
+		if e.fs.paused.Load() {
+			t.Fatalf("%s: did not resume", cmd)
+		}
+		if e.fs.hold.Load() != h {
+			t.Fatalf("%s: ran twice and released the hold", cmd)
+		}
+		// Nothing can be written now, and the caller is told.
+		if out, err := exec.Command("bash", "-c", strings.ReplaceAll(cmd, "$1", "$2"), "bash", p, e.m(".cachefs/sync")).CombinedOutput(); err == nil {
+			t.Fatalf("%s: sync of held changes did not fail: %s", cmd, out)
+		}
+		e.fs.hold.Store(nil)
+	}
+	e.fs.ctl.mu.Lock()
+	n := len(e.fs.ctl.writers)
+	e.fs.ctl.mu.Unlock()
+	if n > 1 { // the release of the last one may still come
+		t.Fatalf("%d handles are kept", n)
+	}
+	if _, err := os.Stat(e.b("a")); err == nil {
+		t.Fatal("written while held")
+	}
+	if out, err := exec.Command("touch", e.m(".cachefs/sync")).CombinedOutput(); err != nil {
+		t.Fatalf("touch sync: %v: %s", err, out)
 	}
 	if _, err := os.Stat(e.b("a")); err != nil {
 		t.Fatalf("sync did not write to backing: %v", err)

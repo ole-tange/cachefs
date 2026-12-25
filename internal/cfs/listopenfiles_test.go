@@ -34,8 +34,8 @@ func TestCtlListOpenFiles(t *testing.T) {
 	}
 	// Whole, though longer than the size of the action files.
 	want := ListOpenFilesFor(e.mnt)
-	if st.Size() != int64(len(want)) || len(want) <= ctlActionSize {
-		t.Errorf("size %d, want %d (> %d)", st.Size(), len(want), ctlActionSize)
+	if st.Size() != int64(len(want)) {
+		t.Errorf("size %d, want %d", st.Size(), len(want))
 	}
 	if b, err := os.ReadFile(script); err != nil || string(b) != want {
 		t.Errorf("content: %d bytes, err %v; want %d bytes", len(b), err, len(want))

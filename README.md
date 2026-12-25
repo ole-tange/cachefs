@@ -175,14 +175,14 @@ backup is old, and the files were changed since), nothing is written, not even b
 
 ```
 cat MOUNTPOINT/.cachefs/status   # held: which file does not fit, and how many
-cat MOUNTPOINT/.cachefs/resume   # write the changes anyway, over what is in BACKING
+touch MOUNTPOINT/.cachefs/resume # write the changes anyway, over what is in BACKING
 ```
 
 To drop the held changes instead, unmount and start with an empty CACHE.
 
 An older cachefs refuses a cache that a newer one has used, if the format of the
 cache is newer than it supports. That is so for all versions before 20261258: from
-then on the cache has checksums. To go back to one of them, read `.cachefs/sync`,
+then on the cache has checksums. To go back to one of them, touch `.cachefs/sync`,
 unmount, and start the older one with an empty CACHE. A cache of an older version
 can be used without doing anything.
 
@@ -204,10 +204,10 @@ below 262,144. Running as another user, raise the hard limit first (e.g.
 
 ```
 cat MOUNTPOINT/.cachefs/status   # status
-cat MOUNTPOINT/.cachefs/sync     # write everything to BACKING and wait
-cat MOUNTPOINT/.cachefs/flush    # write everything in the background
-cat MOUNTPOINT/.cachefs/pause    # stop writing to BACKING
-cat MOUNTPOINT/.cachefs/resume   # resume, or write held changes
+touch MOUNTPOINT/.cachefs/sync   # write everything to BACKING and wait
+touch MOUNTPOINT/.cachefs/flush  # write everything in the background
+touch MOUNTPOINT/.cachefs/pause  # stop writing to BACKING
+touch MOUNTPOINT/.cachefs/resume # resume, or write held changes
 cat MOUNTPOINT/.cachefs/version  # version of the running cachefs
 cat MOUNTPOINT/.cachefs/prefetch # prefetch settings, key=value
 cat MOUNTPOINT/.cachefs/lru      # cached data, next to be evicted first: Start Size Name
@@ -227,6 +227,12 @@ scripts/cachefs-ino CACHE INO -m MOUNTPOINT -b BACKING
                                  # file behind an inode number from the log
                                  # (decimal, 0xhex, hex as in meta/, or meta path)
 ```
+
+`sync`, `flush`, `pause` and `resume` act when they are changed: `touch FILE`,
+`> FILE` and `echo 1 > FILE` do the same. `touch` returns when it is done, for
+`sync` when everything is in BACKING, and fails if it could not be done. Reading
+them changes nothing: `cat FILE` tells what the file does, and when it was last
+run and with what answer. (Before version 20261261 reading them triggered them.)
 
 `prefetch` takes one or more `key=value` lines (`enabled`, `stream`,
 `read_ahead`, `lead`, `max_ahead`, `jobs`, `cold_insert`, `rate`,
@@ -251,7 +257,7 @@ BACKING. What happens depends on what is damaged:
 * **Changes that are not in BACKING yet**: reading the damaged block gives an I/O
   error, and no changes are written to BACKING any more, also not those of other
   files. `status` has a line `held` that tells which file it is. If you have a
-  good version of the file, write it again. Then read `.cachefs/resume`: all
+  good version of the file, write it again. Then touch `.cachefs/resume`: all
   changes are written, and a damaged block that was not replaced is written as
   it is.
 * **The journal** (the list of what is to be written to BACKING): cachefs does not
@@ -265,7 +271,7 @@ the cache is damaged: line 2 of the journal: it does not fit its checksum: run f
 repairs it (see below). Or mount with `--force`: cachefs uses the changes that can
 still be read. The damaged files are kept in
 `CACHE/journal.damaged-<time>/`. Nothing is written to BACKING until you have
-looked at the files in the mount and read `.cachefs/resume`. Other damage that
+looked at the files in the mount and touched `.cachefs/resume`. Other damage that
 is found in files with unwritten changes holds the changes in the same way, but
 needs no `--force`.
 
@@ -330,7 +336,7 @@ Give it `--read-data` too, or damage inside the cached data is not found.
   it is, it goes to `CACHE/fsck/<id>/lost/`, and `list.txt` there tells what it was.
   `.cachefs/status` has a line `lost_changes` as long as there is something.
 * If any change was damaged, **no** pending change is written to BACKING before
-  you say so: mount the cache, look at the files, and read `.cachefs/resume`.
+  you say so: mount the cache, look at the files, and touch `.cachefs/resume`.
   Writes to a file while the changes are held are safe, they wait too.
 * If it is not sure that all names are in the cache, the directories are listed
   again. So a file that you removed can come back.
