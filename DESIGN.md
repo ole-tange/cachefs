@@ -19,7 +19,7 @@ cachefs [options] BACKING CACHE MOUNTPOINT
 
 | Requirement | Solution |
 |---|---|
-| Cache parts of files (`tail -n 10` fetches only the tail) | Block bitmap per file, 1 MiB blocks, sparse cache files |
+| Cache parts of files (`tail -n 10` fetches only the tail) | A state per block of a file, 1 MiB blocks, sparse cache files |
 | Renaming directories keeps the cache | The cache mirrors the name tree in `cache/data`; rename is a local rename. Meta is keyed on inode, not path |
 | Write-behind | Journal of operations, replayed after `--flush-delay`. Operations on related paths run in order, independent ones in parallel (`--flush-jobs`) |
 | Only user of backing (v1) | The cache is authoritative while mounted; no invalidation along the way. Outside changes are only detected on first access after a remount (see *Check after remount*) |
@@ -46,6 +46,7 @@ CACHE/
   journal            pending operations (JSON lines)
   journal.pos        sequence number: this and all older operations are done
   journal.done       operations done out of order (see *Parallel flush*)
+  manifest           what the journal was like at the last clean unmount (see *Damage*)
   blocksize          the block size the cache was created with, and the format of the cache
                      (see *Format*)
   cacheid            random id of this cache, created at the first mount
@@ -56,7 +57,8 @@ CACHE/
                      holds the session in identity
   paused             exists when flushing is paused
   rekey/             new files while the cache is rekeyed (see *Rekey*)
-  unplaced/          changed files whose names a rekey could not find
+  unplaced/          changed files whose names a rekey or a mount could not find
+  fsck/<id>/         a repair by cachefs fsck: its plan, what it replaced, lost/
   lock               locked (flock) while the cache is mounted
   journal.damaged-*/ the files of a damaged journal that was mounted with --force
 ```
@@ -161,7 +163,7 @@ whether it is empty.
 
 The meta file is keyed on the inode number in `cache/data` and therefore
 follows the file through renames and is shared by hard links. Header (256
-bytes, little endian, version 2):
+bytes, little endian, version 3):
 
 | Offset | Field |
 |---|---|
@@ -173,16 +175,41 @@ bytes, little endian, version 2):
 | 24 | last access (LRU after restart) |
 | 32 | generation (random id for the cached data) |
 | 40 | birth time (btime) of the entry; together with the inode number its identity |
+| 52 | checksum of all block words |
 | 56 | st_blocks from backing |
-| 64–80 | override: mode incl. type, uid, gid, rdev (when the cache cannot hold them) |
+| 64, 68, 72, 80 | override: mode incl. type, uid, gid, rdev (when the cache cannot hold them) |
+| 76 | CRC32C of the inode number (from the file name) and of the rest of the header |
 | 88 | bino: name in `links/` for a hard link in backing |
 | 192 | number of names of the backing hard link not yet in the cache |
+| 196 | number of block words |
 | 200–224 | snapshot of the backing file/directory: mtime, ctime, size, inode |
 | 232 | mount id for the snapshot (random id for the mount it was taken in) |
 | 240 | backing id for the snapshot (see *Restored backing*); 0: unknown |
-| 256 | bitmap, 2 bits per block |
+| 248 | ctime of the data file when the words were written; 0: unknown |
+| 256 | one 32-bit word per block |
 
-Bitmap: `00` not cached, `01` cached and clean, `11` dirty, `10` reserved.
+The word of block *b* is at 256 + 4 × *b*. Bits 0 and 1 are the state of the
+block, the other 30 are its checksum (see *Checksums*):
+
+| Word | State |
+|---|---|
+| 0 | not cached |
+| sum + 1 | cached and clean |
+| sum + 2 | changed (dirty), not in backing yet |
+| all others | never written: damage |
+
+So no single flipped bit turns a changed block into a clean one.
+
+A file of 1 TiB with 1 MiB blocks has 4 MiB of words. Therefore only the pages
+(4 KiB) with changed words are written. A meta file of one page is written with
+one call, and if cachefs is killed, all of it is written or nothing. In a larger
+one the first page, which has the header, is written last. If cachefs is killed
+before that, the checksum of the words does not fit, and the words count as
+older than the data (see *Meta files older than the data*).
+
+Version 2 (before 20261258) had 2 bits per block at 256 (`11` was dirty) and no
+checksums. Such a meta file is read as one where the sums are not made yet, and
+is written in the new form when it changes.
 
 The birth time protects against reuse of inode numbers: a meta file with the
 wrong btime is ignored. Files with cached data also have `<ino>.d`, a hard link
@@ -207,7 +234,7 @@ Unmount, after the flusher and the checkpointer have stopped and all meta files
 and the journal are fsynced:
 
 1. write `lru.snap.tmp`, fsync it, rename it to `lru.snap`
-2. fsync the cache directory
+2. fsync the cache directory, and write `manifest` (see *Damage*)
 3. create `tmp/clean` and then `clean` with the session of this mount (from
    `identity`), fsync them and the cache directory
 
@@ -216,7 +243,7 @@ writes, the `meta/` migration):
 
 1. if the cache was moved, rekey it (see *Rekey*); otherwise, if `clean` exists
    and holds the session in `identity`, read and check `lru.snap`
-2. remove `clean` and `lru.snap`, fsync the cache directory (if that fails,
+2. remove `clean`, `lru.snap` and `manifest`, fsync the cache directory (if that fails,
    the mount fails: a `clean` left behind would make the mount after a crash
    trust an old snapshot)
 3. write a new `identity` with a new session
@@ -253,7 +280,7 @@ used) to the back, without the marker:
 | `pf << 1 \| cold` | uvarint: prefetched blocks not read yet, cold flag |
 
 There is no count of the cached blocks per extent: the LRU in memory does not
-know it (the bitmaps of files that are not open are only in the meta files,
+know it (the block words of files that are not open are only in the meta files,
 and reading them at unmount would be the seeks the snapshot saves), and the
 LRU does not need it. The block counters are in the header.
 
@@ -297,11 +324,16 @@ The format is in `blocksize`, because all versions read that file, and versions
 before 20261252, which know no format, demand that it holds the number only:
 
 ```
-1048576 (cache format 3: needs cachefs 20261252 or newer)
+1048576 (cache format 4: needs cachefs 20261258 or newer)
 ```
 
-They refuse with "cache directory uses block size 1048576 (cache format 3: needs
-cachefs 20261252 or newer), configured 1048576".
+They refuse with "cache directory uses block size 1048576 (cache format 4: needs
+cachefs 20261258 or newer), configured 1048576".
+
+Format 4 has the checksums. A cache of format 3 or older is used as it is: the
+journal is written anew at the first mount, and a meta file when it changes.
+There is no way back to an older version but to `sync` and start with an empty
+cache.
 
 ## Reading
 
@@ -311,11 +343,13 @@ cachefs 20261252 or newer), configured 1048576".
    in the background (see *Streaming and prefetch*). A block that a prefetch is
    fetching already is waited for (one chunk at most). If the backing file is
    shorter, the rest is filled with zeros.
-3. The data is written to the cache file, and the bitmap is set to `01` – only
-   for blocks that are still `00` (a concurrent write wins).
-4. Read from the cache file. If blocks of the range read were evicted
+3. The data is written to the cache file, and the blocks get their checksum and
+   state `01`, but only those that are still `00` (a concurrent write wins).
+4. Blocks that were cached before this mount are compared with their checksum
+   the first time (see *Checksums*). A wrong one is fetched again.
+5. Read from the cache file. If blocks of the range read were evicted
    meanwhile, try again (evictions elsewhere in the file do not count).
-5. The read is passed to the stream detection, which plans the prefetch.
+6. The read is passed to the stream detection, which plans the prefetch.
 
 The backing path is found by taking the file's current path and rolling
 pending renames in the journal backwards. So a file in a renamed directory can
@@ -467,9 +501,13 @@ most one line per file per minute.
 ## Writing and write-behind
 
 Writes always go to the cache file. Blocks that are only partly overwritten are
-fetched first. Affected blocks are marked `11`, and their version counter is
-incremented. If the file does not already have a pending `data` record, one is
-written to the journal with the file's current path, inode and generation. The
+fetched first, and compared with their checksum if that was not done yet.
+Affected blocks are marked `10` without a checksum, and get a new version number.
+If the file does not already have a pending `data` record, one is
+written to the journal with the file's current path, inode and generation. That
+is done before the data is changed: if cachefs is killed, there is no changed
+data that the journal does not know of, and if the journal cannot be written
+(disk full), the write fails and changes nothing. The
 path is found via `/proc/self/fd` for the cache file. If the name it was opened
 by is gone, but it has other names (hard links in backing), one is taken from the
 FUSE tree, or searched for in `data/`. A name in a directory that was never listed
@@ -486,6 +524,21 @@ Namespace operations (mkdir, create/mknod, symlink, link, unlink, rmdir, rename,
 chmod, chown, utimes, setxattr, removexattr) are done in `cache/data` and
 written to the journal under the same lock, so the journal's order is the
 cache's order.
+
+### Checksums of the journal
+
+The last field of each line is `"ck":"<16 hex digits>"`. The first 8 digits are
+the checksum of the line before (0 in the first line). The others are the CRC32C
+of these 4 bytes (little endian) and of the line without `ck`. So a changed line
+(its own checksum is wrong) is told from lines that are lost or in another order
+(the link is wrong). The chain starts anew when the journal is rewritten or
+emptied. A journal without `ck` is of an older version, and gets it at mount. One
+where only some lines have it is damaged.
+
+`journal.pos` holds `<number> <CRC32C>`, and `journal.done` a line
+`<number>:<CRC32C>` for each record. A wrong checksum in `journal.pos` is damage.
+A wrong line in `journal.done` is ignored: that record is applied again, unless a
+related younger one is done, as then it was done too.
 
 ### Journal compaction
 
@@ -621,9 +674,13 @@ point in the journal:
    logged (`backing_ino_changes`).
 3. If the file is larger than `backingSize` (the lowest size since the last
    upload), the backing file is first truncated to `backingSize`: bytes beyond
-   it were cut away locally at some point and must not remain. The backing
+   it were cut away locally at some point and must not remain. A size that the
+   file got while an upload ran counts for the next one. The backing
    file's own size is not asked for – network file systems can answer stale.
-4. Dirty blocks are written in increasing order in pieces of 64 KiB (so
+4. Each dirty block is read and compared with its checksum before anything of it
+   is written; one that has none yet gets it. If it is wrong, the upload stops
+   and all changes are held (see *Checksums*).
+   Dirty blocks are written in increasing order in pieces of 64 KiB (so
    `status` shows progress, and shutdown is noticed), and *then* the size is
    set. Extending the file first would turn an append into an overwrite, which
    encrypting file systems with a per-block MAC (encfs) serve with
@@ -694,42 +751,255 @@ Each call is a round trip over a network, so the flusher saves where it can:
 * The meta file is also written when a file gets its first cached data (the
   journal names its generation), and after an upload, before the record leaves
   the journal.
+* Checksums are made at the checkpoint, for the blocks that nobody has written to
+  since the one before: a block that is written in many small pieces is read
+  once, not each time. `fsync` and unmount make all that are missing. A file with
+  missing sums stays loaded until they are made.
+
+### Checksums
+
+The checksum of a block is a CRC32C (the CPU does more than 10 GB/s) of the data,
+and then the generation of the file, the block number and the length of the block
+(64 bits each, little endian). So data that ended up in another block or another
+file does not fit either. Bits 0 and 1 are replaced by the state. If the other 30
+are 0, bit 2 is set, because 0 means *not made yet*. That is never an error: it is
+so for blocks written since the last checkpoint, after a crash, and in caches of
+older versions.
+
+A block is compared with its checksum (`sum.go`)
+
+* the first time it is read since the file was loaded, or before a write
+  replaces only a part of it. Blocks that were fetched or written since then
+  are not compared. If a file is read sequentially, up to 4 MiB ahead are
+  compared in the background, so the reader does not wait.
+* each time it is uploaded.
+
+If it does not fit:
+
+* **A clean block** is dropped and fetched again. The log says so, and the client
+  gets the right data.
+* **A changed block** exists nowhere else. Reading it gives EIO, nothing of it is
+  written to backing, its record stays in the journal, and all pending changes
+  are held (see *Held changes*). `resume` accepts the data as it is: the block
+  gets a new checksum, can be read, and is written to backing. If the whole block
+  is written anew before that, it is right again, but the changes stay held
+  until `resume`.
+
+`checksum_errors` in `status` is the number of wrong blocks found in this mount.
+The log has up to 100 of them.
+
+The last block of a file is shorter than the others. When the file grows or
+shrinks, the checksum of that block is made anew, after the old one was compared.
 
 ### Meta files older than the data
 
 If cachefs is killed between two checkpoints, the data and the journal have a
 change that the meta file does not know of. So after an unmount that was not
 clean, each file with a pending data record is looked at (`recoverChanged` in
-`damage.go`). If its meta file was not written after the last change of the data
-file (mtime against ctime), all data in the file counts as changed, and is
+`damage.go`). The meta file is older than the data if it was not written after the
+last change of the data file (mtime against ctime), if the data file has another
+ctime than the one in the header (after a power failure, or if the clock was
+set), or if the words do not fit the checksum in the header (killed while a large
+meta file was written). Then all data in the file counts as changed, and is
 uploaded. A block that is in backing but has a hole here was being written when
 cachefs was killed; it does not count. If the file system does not tell where
 holes are, blocks of zeros do not count either.
 
+If the name in the record was removed meanwhile, but the file has another one (a
+hard link in backing), it is still looked at.
+
+The checksums of such a file are forgotten, also if the meta file seems to be
+new enough. They are made again when the blocks are written or uploaded. Files
+without a pending data record keep theirs, because the record is written before
+the data. Data in blocks that are not cached (cachefs was killed while it fetched
+or evicted them) is removed.
+
+When blocks of a file with a pending data record are evicted, the data gets newer
+than the meta file without a change. If cachefs was killed then, the data that it
+had not removed yet would count as changed: old data, or data that did not fit its
+checksum. So the meta file has a mark meanwhile (`dataCtime` is -1): its words know
+all changes, and the data in other blocks is to be removed. The mark is written
+durably before the first hole is made, and removed durably before anybody can write
+to the file. Older versions see a wrong `dataCtime`, and count all as changed as they
+always did.
+
 ### Damage
 
-Bits can flip, and blocks can get lost or end up in another place. These checks
-at mount keep such damage from reaching backing (`damage.go`):
+Bits can flip, and blocks can get lost or end up in another place. The checksums
+of the data find that when a block is used. These checks at mount keep other
+damage from reaching backing (`damage.go`, `seal.go`):
 
 * **The journal.** Each line must be what cachefs writes, byte for byte: known
-  fields and operations, paths inside the file system, rising numbers. And
-  `journal.pos` must not be beyond the last line. Otherwise the mount is refused
-  with *run fsck, or use --force*, and nothing is changed. Half a line, or zeros,
-  at the end is what a crash leaves, and is ignored.
+  fields and operations, paths inside the file system, rising numbers, the right
+  checksums (see *Checksums of the journal*). And `journal.pos` must not be beyond
+  the last line. Otherwise the mount is refused with *run fsck, or use --force*
+  (see *fsck*), and nothing is changed. Half a line, or zeros, at the end is what a crash
+  leaves, and is ignored.
+* **`manifest`** is written at a clean unmount, just before `clean`: the size and
+  CRC32C of `journal`, `journal.pos` and `journal.done`, whether `paused` existed,
+  and the session. Only it can tell that the last lines or a whole file are gone.
+  If the journal, `journal.pos` or the size of `journal.done` is another, the
+  journal is damaged. If only `paused` is gone, writing is paused again, and the
+  log says so. It is removed at mount, and it is only believed if both clean
+  markers have its session and the cache was not moved (see *Moved cache*).
 * **`--force`** saves the journal files in `journal.damaged-<time>/`, uses the
   lines that are sound, and holds the changes (see *Held changes*) until the user
   touches `resume`.
+* **Meta files.** One with a wrong checksum in the header is not used. For a file
+  without changes that means that it is fetched again. If only the words are
+  wrong, those with a checksum are still used, as that tells if they are right.
 * **Files and names with pending changes**, after a clean unmount: the names must
   be as the journal says, and the meta file and the `.d` link must fit. What is
   lost is made again from the other parts, with all cached data in the file
-  counted as changed, and the changes are held.
+  counted as changed, and the changes are held. The same goes for a changed file
+  where a block word was changed, as the words no longer tell which blocks are
+  changed. The checksums that are left are kept.
 * **Files without changes**: if the sizes of the data file, in the meta file and
   in its snapshot differ, the file is fetched again (`compare`). Not with
   `--offline`.
 * **`lock`**: a second cachefs on the same cache is refused.
 
-Damage inside the data of a block, a flipped bit in a bitmap, and a wrong mode,
-time or attribute in the journal are not noticed. That needs checksums.
+After a crash, a meta file that does not fit the data is no damage, and is
+repaired without a hold.
+
+### fsck
+
+`cachefs fsck CACHE` checks a cache that is not mounted (`fsck.go`,
+`fsckjournal.go` and `fsckfiles.go` in `internal/cfs`, and `cmd/cachefs/fsck.go`).
+Without `--repair` (see *Repair*) it only reads: it opens nothing for writing, makes
+no file, and asks for no new atime (`O_NOATIME`, for the owner and root). It does
+not know or need BACKING. It takes the lock if `lock` is there. As versions before 20261255
+took no lock, it also looks in `/proc/*/fd` for a process that has the journal
+open. A cache of a newer format is refused.
+
+`NewFsck` opens the cache and `Run` checks it. Each finding is a `Finding`: the
+code, the class, the inode, the name, the blocks, the line and number of the
+record, and a text. The phases are:
+
+1. The small files: `identity`, `clean`, `manifest`, `rekey/`, `hold`, `paused`.
+2. The journal, with the reader the mount uses (`scanLines`).
+3. The names in `data/`, noted as 32 bytes per inode, with no names.
+4. Each name that the journal leaves behind must be there, with the right inode.
+   The names are found by replaying the journal in a tree of its own (`nsTree`).
+5. The files, directory by directory of `meta/`: header, words, holes, the `.d`
+   link, and with `--read-data` the data.
+6. `lru.snap`.
+7. A second walk through `data/` finds the names of the inodes that something was
+   found about.
+
+**How strict.** After a clean unmount all must fit. After a crash much does not,
+and the next mount puts it right: that is `INFO`. In a cache that was moved the
+inode numbers mean nothing until the next mount, so only what does not need them
+is checked. The files are not checked (`U-UNCHECKED`) if a rekey was stopped
+halfway or the meta files are in the old layout.
+
+**Untrusted sizes.** What is read can have any size and content. Small files are
+read up to 1 MiB, a line of the journal up to 64 MiB, the words of a meta file only
+as far as the data file has blocks, and the hole of a journal that was extended is
+not read. At most 1,048,576 findings wait for a name, and one has at most 1000 runs
+of blocks. Symlinks are not followed.
+
+| Code | Class | Crash | What is wrong |
+|---|---|---|---|
+| M-DECODE | C/D | yes | the meta file cannot be used (too short, bad magic, version or block size); a crash can leave only an empty one |
+| M-SUM | C/D | yes | the checksum of the header (never by a crash) or of the words is wrong |
+| M-LEN | C/D | yes | the number of words does not fit the size of the file |
+| M-BTIME | C/D | | the meta file is that of another file; INFO if that one is gone |
+| M-TYPE | CLEAN | | a meta file with blocks or a listing for something that has none |
+| M-NAME | CLEAN | | a name in `meta/` that is no inode number, or is in the wrong directory; INFO for temporary files |
+| M-ORPHAN | INFO | | the file is gone |
+| M-STALE | INFO | yes | the meta file is older than the changed data (see *Meta files older than the data*) |
+| M-OLD | INFO | | how many meta files have version 2 |
+| B-RESV | C/D | | an impossible word |
+| B-BEYOND | C/D | yes | a word for a block after the end of the file |
+| B-HOLE | C/D | yes | a cached block is a hole, and its checksum is not that of zeros |
+| B-DATA00 | C/D | yes | data in a block that is not cached |
+| B-COUNT | CLEAN | | the numbers of blocks in `lru.snap` are not those of the meta files; DIRTY if changed blocks are missing |
+| B-NOSUM | INFO | | how many files have blocks without a checksum |
+| S-SIZE | CLEAN | yes | the data file and its meta file differ in size; INFO if only the snapshot of backing differs |
+| S-BSIZE | C/D | yes | more is said to be in backing than can be |
+| S-NOSNAP | INFO | | cached data without a snapshot of backing |
+| D-MISSING | C/D | | cached blocks, but no `.d`; INFO for a `.d` without cached blocks |
+| D-INO | C/D | | `.d` is another file, or no file |
+| D-ORPHAN | C/D | yes | cached data without a name in `data/` |
+| E-NOMETA | C/D | | a file in `data/` without a meta file; INFO if it is empty |
+| E-NLINK | CLEAN | yes | the number of links does not fit the names |
+| L-BINO | CLEAN | yes | the name in `links/` is bad, lost, or another file |
+| R-NOREC | DIRTY | | changed blocks, but no `data` record: they are never uploaded |
+| R-GEN | DIRTY | yes | the `data` record is of another generation of the data |
+| J-PARSE, J-SUM, J-CHAIN, J-PATH, J-SEQ | DIRTY | | a line that is no record, has a wrong checksum, does not follow the one before, has a bad path, or a number that does not rise |
+| J-TAIL | DIRTY | yes | half a line at the end; INFO if `manifest` tells that nothing is lost |
+| J-POS | DIRTY | | `journal.pos` is damaged, or beyond the last record |
+| J-DONE | CLEAN | yes | damaged or unknown lines in `journal.done` |
+| J-REPLAY | DIRTY | yes | the names are not as the journal says |
+| J-MANIFEST | DIRTY | | the journal is not as at the last unmount; CLEAN if `manifest` itself is damaged or lost |
+| C-DATA, C-READ | C/D | yes | the data does not fit its checksum, or cannot be read (never by a crash); only with `--read-data` |
+| U-LRU | CLEAN | | `lru.snap` is damaged or lost; INFO if it has data that is not cached |
+| U-SIZE, U-IDENT, U-CLEAN | CLEAN | | `blocksize`, `identity` or a clean marker is damaged; INFO if the last unmount was not clean |
+| U-MOVED | INFO | | the cache was moved or copied |
+| U-REKEY | DIRTY | | the commit of a rekey is damaged; INFO if the rekey just was not finished |
+| U-HOLD, U-PAUSED | C/D | | `hold` is damaged, `paused` is lost; INFO if the changes are held or paused |
+| U-KEPT, U-EXTRA | INFO | | files kept after damage, or unknown files |
+| U-REPAIR | DIRTY | | a repair or an undo was interrupted; INFO for what is left of one that is done |
+| U-LOCK | INFO | | it is not sure that the cache is not mounted; FATAL if it was mounted meanwhile |
+| U-READ | FATAL | | a file or directory cannot be read |
+| U-UNCHECKED | INFO | | the files were not checked, and why |
+
+C/D is DIRTY if the file has changes that are not in backing, otherwise CLEAN.
+With *yes* a crash can leave it, and it is INFO if the last unmount was not clean.
+
+**What it cannot see:** damage in blocks without a checksum, and in meta files of
+version 2 where all is possible; names that were swapped, and attributes, in files
+without pending changes (only backing can tell); a `hold` that was removed; a
+cache that was put back to an older state as a whole; and whether the data in
+backing is right.
+
+### Repair
+
+`cachefs fsck --repair` (`fsckrepair.go` makes the plan, `fsckplan.go` carries it out)
+checks the cache, plans all of the repair, does it, and checks again. A cache where
+only `INFO` was found is not touched: the next mount does what is needed.
+
+**The rules:**
+
+1. Clean data in doubt is thrown away.
+2. What may be the only copy of a change stays, or goes to `lost/`.
+3. The journal is right about names, as far as its lines are good. A path in it is
+   only corrected in a journal without checksums, if inode and generation are those
+   of a file with one name that no other record is about.
+4. Names that may be missing are looked up in backing again: the directory is not
+   *listed* any more. If lines of the journal are lost, that goes for all
+   directories, and new files and directories get records again (a birth without a
+   snapshot tells that they are new).
+5. If a change was in danger, all pending changes are held (`hold`, final) until the
+   user touches `resume`.
+
+A changed block that does not fit its checksum is copied to `lost/`. If backing has
+the block, it is fetched from there again, without the change. If not, the data
+stays as it is, since that is better than zeros. If it is not known which blocks of a
+changed file were changed, all of its cached data counts as changed, as after a
+crash.
+
+**The plan.** Everything is in `CACHE/fsck/<id>/` before the cache changes: `new/` has
+the new files, `old/` hard links to the ones that are replaced and copies of blocks
+that are removed, and `plan` the steps, sealed like the journal. The plan is tried in
+memory first. It is written last and after a `syncfs`, so without it nothing was
+changed. The steps are done in this order: `hold`; `clean`, `manifest` and `lru.snap`
+go away; the small files; the journal; links and names; holes; meta files;
+directories that are to be listed again. Then `done` is written.
+
+Each step can be done twice, and so can taking it back. After a kill all steps are
+simply done again from the first one, by the next `--repair`. Until then a mount
+refuses the cache, also with `--force`, and a check says `U-REPAIR`. If the cache was
+mounted all the same (by a version that does not know `fsck/`), or was moved, the
+plan is given up, and the cache is checked as it is.
+
+**Undo** (`--undo ID`) takes the steps back, the last one first. It only does so if
+`identity` still has the session of the plan, the cache was not moved, and all is
+as the repair left it. mtimes are restored too, ctimes cannot be.
+
+**Not repaired:** a moved cache, an unfinished rekey, a cache in the old layout of
+`meta/`, one that cannot be read, and too little room. Then nothing is changed.
 
 ### Shutdown
 
@@ -740,8 +1010,8 @@ in a system call against backing (network or disk gone), it waits at most 15
 seconds; the operation is redone at the next mount. Background listings of
 the directories above an opened file are waited for too (within the same 15
 seconds), as their merge with backing may remove cached files. Finally all
-meta files and the journal are written and fsynced, and the LRU snapshot and
-`clean` are written (see *LRU snapshot*). If the flusher had to be abandoned,
+meta files and the journal are written and fsynced, and the LRU snapshot,
+`manifest` and `clean` are written (see *LRU snapshot* and *Damage*). If the flusher had to be abandoned,
 or a meta file or the journal could not be written, `clean` is not written.
 
 If Ctrl-C or SIGTERM cannot unmount because the mount is busy, cachefs runs
@@ -989,6 +1259,12 @@ linked to the names that the journal gives it. A changed file whose name nothing
 as `unplaced/<generation>`. If the meta file of a file with a data record is
 lost, all data in the file that is not zero counts as changed.
 
+**Checksums** are kept where the generation, state and length of the block stay
+the same. The first read or upload compares them, so a copy where data and meta
+file do not fit each other shows. Sums from a meta file with another generation
+are dropped. A file with a block word that cannot be is one whose changes may be
+incomplete (see below).
+
 **Unchanged files in a copy without hard links** (`placeLone`, only if clean data
 can be trusted) are found by comparing: the file in `data/` has the same size and
 mtime as its `.d` file, and the same data in the cached blocks. The first 4 KiB
@@ -1041,6 +1317,10 @@ of two versions. Blocks that are not cached stay as they are in backing, and the
 log says so. The hold is apart from the user's own pause. If both are there, the first `resume`
 ends the pause and tells about the hold, and the second one releases it. The
 option `--resume` only ends a pause.
+
+The changes are also held when damage is found, at mount or when a block is read or
+uploaded (`"damaged"` in `hold`). Then comparing with backing does not help, and
+only `resume` releases them.
 
 `CACHE/hold` keeps the hold across mounts, and moves with the cache. It is
 written (with fsync) before the new `identity`, which no longer shows that
@@ -1140,7 +1420,7 @@ reading one tells what it does, and when it was last run and with what answer:
 | `flush` | Starts writing everything journalled so far, in the background; returns at once. Fails if the changes are held |
 | `pause` | Pauses writing to backing (kept across unmount/mount) |
 | `resume` | Resumes. Without a pause it releases held changes |
-| `status` | Version, pause, why changes are held (only if they are), why the cache was rekeyed at this mount (only if it was), flushing, pending operations and files, age, dirty/cached/fetched/uploaded bytes, prefetch counters, backing bandwidth and latency, active streams (one line each), evicted blocks, errors, operation in progress with duration and upload progress, done/running/compacted operations, skipped uploads, inode changes in backing, operations per second |
+| `status` | Version, pause, why changes are held (only if they are), why the cache was rekeyed at this mount (only if it was), flushing, pending operations and files, age, dirty/cached/fetched/uploaded bytes, prefetch counters, backing bandwidth and latency, active streams (one line each), evicted blocks, errors, blocks that did not fit their checksum, operation in progress with duration and upload progress, done/running/compacted operations, skipped uploads, inode changes in backing, operations per second |
 | `prefetch` | Prefetch settings, `key=value`; writable (see *Streaming and prefetch*) |
 | `version` | Version of the running cachefs |
 | `stacks` | Goroutine dump (for bug reports) |
@@ -1242,6 +1522,30 @@ taking records out of order and restarts in between, and cut the journal at
 every line as a crash would: backing must end up the same. `make test-long`
 runs the random tests with 40 seeds.
 
+The checksum tests (`sum_test.go`, `seal_test.go`) unmount, damage the cache, and
+mount again: each bit of a block word in files with and without changes, each byte
+of a meta header and of a journal, data swapped within and between files, with and
+without the words, lost, swapped and changed lines and files. A clean file must
+then read as in backing, and a damaged change must never get there before
+`resume`. After every clean unmount in every test, all blocks written in the mount
+must have a checksum, and all checksums must fit the data; the random tests also
+compare them while they run. Meta files of more than one page are written up to
+each page, as if cachefs was killed there. `cmd/cachefs/kill_test.go` changes files
+at random and kills the real program at random times: afterwards nothing may be
+called damaged, and nothing that was fsynced may be missing.
+`TestCacheOfOlderVersion` there makes a cache with pending changes with an older
+binary, given in `CFS_TEST_OLD_BINARY`, and mounts it with this one.
+
+The tests of fsck (`fsck_test.go`) go both ways. No false alarms: after every
+clean unmount in every test of `internal/cfs`, and after every `kill -9` in
+`kill_test.go`, fsck may find nothing but `INFO`; a test that spoils the cache says
+which codes it causes. Detection: a table of faults (lost, swapped, cut, extended
+and old files, names, lines and blocks) with the code each must give, and each byte
+of each small file, the journal, the meta files and the data changed in turn. The
+bytes where a change is not seen are listed in the test. Random damage must not
+make it stop, hang or use much memory. All files, with their times and inodes, are
+compared before and after each run.
+
 The prefetch tests replace the reads and opens of backing with a throttled
 version (a latency per call and one token bucket shared by all calls, so
 reading in parallel does not cheat). Unit tests feed the stream detection
@@ -1268,7 +1572,29 @@ read earlier, writes ahead of a stream, the rate cap and the control file.
 
 ## Known limitations and next steps
 
-* **There is no fsck yet**, though the message about a damaged journal names it.
+* **`cachefs fsck --repair`** cannot repair a cache that was moved (a mount must rekey
+  it first), and cannot compare the cache with backing. Lost symbolic links that
+  were made here are only told of, since nothing but the journal knows them.
+* **`lru.snap` after damage:** if damaged words were made again at mount, the numbers
+  of cached and changed blocks can be wrong until a mount reads all meta files. fsck
+  says so (`B-COUNT`).
+* **Damage that the checksums do not find:** memory that goes wrong before the
+  checksum is made (up to 4 seconds after a write), blocks without a checksum
+  (after a crash, or from an older version, until they are written, uploaded or
+  fetched again), attributes and names in `data/` of files without pending
+  changes, and a file that is read after it was compared in the same mount. Of
+  30 bits, one wrong block in 1,000,000,000 gets through.
+* **The first read of a block** reads all of it to compare it. So small reads at
+  random in a large file are slower the first time: with 1 MiB blocks and a cold
+  page cache 500 reads of 4 KiB took 0.5 s, not 0.07 s. A file that is closed and
+  opened again is compared anew.
+* **Damaged words in a file with changes** make all its cached data count as
+  changed, also clean blocks. After `resume` they are written to backing, where
+  they already are.
+* **After a power failure** that loses the last writes of `journal.pos` and
+  `journal.done`, operations are done again. If a file was removed and made anew
+  under the same name meanwhile, blocks that were uploaded before the failure can
+  be zeros in backing.
 * **sshfs and hard links:** sshfs shows each name as its own inode with its own
   page cache. Data written via one name can look stale via another. Backing
   ends up correct, but hard links should be avoided on sshfs.

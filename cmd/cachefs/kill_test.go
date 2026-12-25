@@ -110,6 +110,17 @@ func (d *daemon) sync() {
 	}
 }
 
+// checkCache checks that fsck finds no error in the unmounted cache.
+func checkCache(t *testing.T, cache string) {
+	t.Helper()
+	var out, stderr bytes.Buffer
+	if code := fsckMain([]string{"--read-data", cache}, &out, &stderr); code != 0 {
+		t.Errorf("fsck: exit code %d\n%s%s", code, out.String(), stderr.String())
+	} else if testing.Verbose() {
+		t.Logf("fsck:\n%s", out.String())
+	}
+}
+
 func writeAt(t *testing.T, name string, off int64, b []byte) {
 	t.Helper()
 	f, err := os.OpenFile(name, os.O_WRONLY|os.O_CREATE, 0o644)
@@ -166,6 +177,7 @@ func TestKillAfterWrite(t *testing.T) {
 			}
 			writeAt(t, filepath.Join(mnt, "x"), c.off, c.data)
 			d.kill()
+			checkCache(t, cache)
 			d = start(t, bin, back, cache, mnt, opts...)
 			if b, _ := os.ReadFile(filepath.Join(mnt, "x")); !bytes.Equal(b, want) {
 				t.Error("the mount does not show what was written")
@@ -176,6 +188,48 @@ func TestKillAfterWrite(t *testing.T) {
 				t.Errorf("backing is not what was written\n%s", d.log.String())
 			}
 		})
+	}
+}
+
+// A file with two names is written by one, and that is removed: the change
+// is still there after kill -9.
+func TestKillAfterUnlinkOfLink(t *testing.T) {
+	for _, cached := range []bool{false, true} {
+		_, bin, back, cache, mnt := setup(t)
+		if err := os.WriteFile(filepath.Join(back, "x"), []byte("old data"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Link(filepath.Join(back, "x"), filepath.Join(back, "y")); err != nil {
+			t.Fatal(err)
+		}
+		opts := []string{"--block-size=4K", "--flush-delay=1h", "--read-ahead=0"}
+		d := start(t, bin, back, cache, mnt, opts...)
+		// The record has the name that was looked up last.
+		for _, n := range []string{"y", "x"} {
+			if _, err := os.Stat(filepath.Join(mnt, n)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if cached {
+			os.ReadFile(filepath.Join(mnt, "x"))
+			time.Sleep(3 * time.Second) // until the meta file is written
+		}
+		writeAt(t, filepath.Join(mnt, "x"), 0, []byte("NEW"))
+		if err := os.Remove(filepath.Join(mnt, "x")); err != nil {
+			t.Fatal(err)
+		}
+		d.kill()
+		checkCache(t, cache)
+		d = start(t, bin, back, cache, mnt, opts...)
+		if b, err := os.ReadFile(filepath.Join(mnt, "y")); string(b) != "NEW data" {
+			t.Errorf("cached %v: the mount shows %q %v", cached, b, err)
+		}
+		d.sync()
+		d.stop()
+		checkCache(t, cache)
+		if b, err := os.ReadFile(filepath.Join(back, "y")); string(b) != "NEW data" {
+			t.Errorf("cached %v: backing has %q %v\n%s", cached, b, err, d.log.String())
+		}
 	}
 }
 
@@ -201,12 +255,20 @@ func killRandom(t *testing.T, seed int64) {
 		b := make([]byte, r.Intn(60000))
 		r.Read(b)
 		name := fmt.Sprintf("f%d", i)
+		if i == 0 && seed%2 == 0 {
+			// Its meta file does not fit in one page.
+			b = make([]byte, 1100*4096+r.Intn(9000))
+			r.Read(b)
+		}
 		os.WriteFile(filepath.Join(back, name), b, 0o644)
 		want[name] = b
 	}
 	did := map[string][]string{} // for the message
 	note := func(name, f string, a ...any) { did[name] = append(did[name], fmt.Sprintf(f, a...)) }
 	opts := []string{"--block-size=4K", "--flush-delay=300ms", "--read-ahead=0"}
+	if seed%3 == 0 {
+		opts = append(opts, "--cache-size=300K") // blocks are evicted
+	}
 	for round := range 12 {
 		for name := range want {
 			note(name, "mount %d", round)
@@ -260,20 +322,53 @@ func killRandom(t *testing.T, seed int64) {
 				}
 				copy(n[off:], data)
 				want[name] = n
+				if r.Intn(10) == 0 {
+					fsync(t, p)
+				}
 			}
 			time.Sleep(time.Duration(r.Intn(30)) * time.Millisecond)
 		}
 		d.kill()
-		if s := d.log.String(); strings.Contains(s, "damaged") || strings.Contains(s, "nothing is written") {
-			t.Fatalf("round %d:\n%s", round, s)
+		if s := d.log.String(); healthy(s) != "" || strings.Contains(s, "nothing is written") {
+			t.Fatalf("round %d: %s\n%s", round, healthy(s), s)
+		}
+		checkCache(t, cache)
+		if r.Intn(2) == 0 {
+			// The next mount does what is needed.
+			var out bytes.Buffer
+			if code := fsckMain([]string{"--repair", "--read-data", cache}, &out, &out); code != 0 || !strings.Contains(out.String(), "Nothing to repair.") {
+				t.Errorf("fsck --repair: exit code %d\n%s", code, out.String())
+			}
+		}
+		if round%4 == 3 {
+			// After a clean unmount nothing that the crash left counts.
+			d = start(t, bin, back, cache, mnt, opts...)
+			d.stop()
+			if s := healthy(d.log.String()); s != "" {
+				t.Error(s)
+			}
+			checkCache(t, cache)
 		}
 	}
 	d := start(t, bin, back, cache, mnt, opts...)
 	d.sync()
 	d.stop()
-	if s := d.log.String(); strings.Contains(s, "damaged") {
+	if s := d.log.String(); healthy(s) != "" {
 		t.Error(s)
 	}
+	checkCache(t, cache)
+	// Once more, to compare all that is cached with its checksum.
+	d = start(t, bin, back, cache, mnt, opts...)
+	for name, b := range want {
+		if got, err := os.ReadFile(filepath.Join(mnt, name)); err != nil || !bytes.Equal(got, b) {
+			t.Errorf("%s is wrong after a clean unmount: %v", name, err)
+		}
+	}
+	d.stop()
+	if s := d.log.String(); healthy(s) != "" {
+		t.Error(s)
+	}
+	checkCache(t, cache)
 	ents, _ := os.ReadDir(back)
 	got := map[string]bool{}
 	for _, e := range ents {
@@ -288,6 +383,117 @@ func killRandom(t *testing.T, seed int64) {
 			first, n := diff(g, b)
 			t.Errorf("%s in backing is wrong (%v): differs at %d, %d bytes; sizes %d, want %d; changes: %q", name, err, first, n, len(g), len(b), did[name])
 		}
+	}
+}
+
+// healthy returns what in the log s says that the cache is damaged, or that
+// something does not fit its checksum; "": nothing.
+func healthy(s string) string {
+	for _, l := range strings.Split(s, "\n") {
+		if strings.Contains(l, "damaged") || strings.Contains(l, "checksum") {
+			return l
+		}
+	}
+	return ""
+}
+
+func fsync(t *testing.T, name string) {
+	t.Helper()
+	f, err := os.OpenFile(name, os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if err := f.Sync(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A cache with changes that an older version made (CFS_TEST_OLD_BINARY, for
+// instance that of version 20261256), unmounted or killed: this version
+// shows them and writes them to backing. The older version refuses the
+// cache then.
+func TestCacheOfOlderVersion(t *testing.T) {
+	old := os.Getenv("CFS_TEST_OLD_BINARY")
+	if old == "" {
+		t.Skip("CFS_TEST_OLD_BINARY is not set")
+	}
+	for _, kill := range []bool{false, true} {
+		t.Run(fmt.Sprint("kill=", kill), func(t *testing.T) {
+			_, bin, back, cache, mnt := setup(t)
+			r := rand.New(rand.NewSource(1))
+			want := map[string][]byte{}
+			for i := range 10 {
+				b := make([]byte, r.Intn(300000))
+				r.Read(b)
+				name := fmt.Sprintf("f%d", i)
+				if err := os.WriteFile(filepath.Join(back, name), b, 0o644); err != nil {
+					t.Fatal(err)
+				}
+				want[name] = b
+			}
+			opts := []string{"--block-size=4K", "--flush-delay=1h", "--read-ahead=0"}
+			d := start(t, old, back, cache, mnt, opts...)
+			for name, b := range want {
+				os.ReadFile(filepath.Join(mnt, name))
+				if name >= "f5" {
+					continue // stays as it is
+				}
+				at := r.Intn(len(b))
+				writeAt(t, filepath.Join(mnt, name), int64(at), []byte("changed"))
+				b = append(b[:at:at], append([]byte("changed"), b[min(at+7, len(b)):]...)...)
+				want[name] = b
+			}
+			writeAt(t, filepath.Join(mnt, "new"), 0, []byte("new"))
+			want["new"] = []byte("new")
+			if err := os.Rename(filepath.Join(mnt, "f1"), filepath.Join(mnt, "moved")); err != nil {
+				t.Fatal(err)
+			}
+			want["moved"] = want["f1"]
+			delete(want, "f1")
+			if err := os.Remove(filepath.Join(mnt, "f6")); err != nil {
+				t.Fatal(err)
+			}
+			delete(want, "f6")
+			if kill {
+				d.kill()
+			} else {
+				d.stop()
+			}
+			checkCache(t, cache)
+			check := func(dir string) {
+				t.Helper()
+				for name, b := range want {
+					if got, err := os.ReadFile(filepath.Join(dir, name)); err != nil || !bytes.Equal(got, b) {
+						t.Errorf("%s in %s is wrong: %v", name, dir, err)
+					}
+				}
+				for _, name := range []string{"f1", "f6"} {
+					if _, err := os.Lstat(filepath.Join(dir, name)); err == nil {
+						t.Errorf("%s is still in %s", name, dir)
+					}
+				}
+			}
+			for range 2 {
+				d = start(t, bin, back, cache, mnt, opts...)
+				check(mnt)
+				d.stop()
+				if s := healthy(d.log.String()); s != "" {
+					t.Error(s)
+				}
+				checkCache(t, cache)
+			}
+			d = start(t, bin, back, cache, mnt, opts...)
+			d.sync()
+			check(mnt)
+			d.stop()
+			checkCache(t, cache)
+			check(back)
+			out, err := exec.Command(old, append(opts, back, cache, mnt)...).CombinedOutput()
+			if err == nil || !strings.Contains(string(out), "supports at most format 3") {
+				t.Errorf("the older version: %v: %s", err, out)
+			}
+		})
 	}
 }
 

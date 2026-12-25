@@ -48,15 +48,7 @@ func (fs *FS) validate(st *fileState, rel string) bool {
 		}
 		st.mu.Lock()
 		defer st.mu.Unlock()
-		if st.queued || st.uploading > 0 {
-			return true
-		}
-		for b := int64(0); b < int64(len(st.bitmap))*4; b++ {
-			if st.bits(b) == bDirty {
-				return true
-			}
-		}
-		return false
+		return st.queued || st.uploading > 0 || st.nDirty > 0
 	}
 	if localChanges() {
 		return false
@@ -104,10 +96,10 @@ func (fs *FS) compare(st *fileState, b *unix.Stat_t, rel, brel string) bool {
 	if h.flags&fSnap != 0 {
 		changed = !fs.snapMatches(&h, b, h.snapMount == fs.mountID)
 		why = snapDiff(&h, b, h.snapMount == fs.mountID)
-		if !changed && h.flags&fData != 0 && (h.backingSize != h.snapSize || cst.Size != h.snapSize) {
+		if !changed && (cst.Size != h.snapSize || h.flags&fData != 0 && h.backingSize != h.snapSize) {
 			// Without local changes all three are the same.
 			changed = true
-			why = fmt.Sprintf("the cache is damaged: size %d, %d and %d (data, meta, backing)", cst.Size, h.backingSize, b.Size)
+			why = fmt.Sprintf("the sizes differ: %d, %d and %d (data, meta, backing)", cst.Size, h.backingSize, b.Size)
 		}
 	} else {
 		// Older cache entry without a snapshot: compare with the
@@ -174,10 +166,11 @@ func (st *fileState) invalidate(b *unix.Stat_t) {
 	fs := st.fs
 	st.mu.Lock()
 	defer st.mu.Unlock()
+	size := st.sizeLocked()
 	var clean []int64
-	for blk := int64(0); blk < int64(len(st.bitmap))*4; blk++ {
+	for blk := range int64(len(st.words)) {
 		if st.bits(blk) == bClean {
-			st.setBits(blk, bNone)
+			st.setWord(blk, 0)
 			clean = append(clean, blk)
 		}
 	}
@@ -196,6 +189,11 @@ func (st *fileState) invalidate(b *unix.Stat_t) {
 		unix.Fallocate(st.fd, unix.FALLOC_FL_PUNCH_HOLE|unix.FALLOC_FL_KEEP_SIZE, blk*fs.bs, fs.bs)
 	}
 	unix.Ftruncate(st.fd, b.Size)
+	// The size of the file, and the length of its last block.
+	st.metaDirty = true
+	if at := min(size, b.Size); size != b.Size && at%fs.bs != 0 {
+		st.resetSumLocked(at / fs.bs)
+	}
 	futimens(st.fd, []unix.Timespec{b.Atim, b.Mtim})
 	fs.lru.removeIno(st.ino)
 }
@@ -397,7 +395,7 @@ func (fs *FS) dropEntry(crel string) bool {
 		}
 		var h metaHdr
 		var ok bool
-		if m, _, err := fs.readMetaFile(s.Ino); err == nil {
+		if m, err := fs.readHeader(s.Ino); err == nil {
 			h, ok = *m, true
 		}
 		fs.removed(s, h, ok)
@@ -432,23 +430,10 @@ func (fs *FS) inoDirty(ino uint64) bool {
 	if st != nil {
 		st.mu.Lock()
 		defer st.mu.Unlock()
-		for b := int64(0); b < int64(len(st.bitmap))*4; b++ {
-			if st.bits(b) == bDirty {
-				return true
-			}
-		}
-		return st.queued || st.uploading > 0
+		return st.nDirty > 0 || st.queued || st.uploading > 0
 	}
-	if h, bm, err := fs.readMetaFile(ino); err == nil && h.flags&fData != 0 {
-		for _, by := range bm {
-			for k := 0; k < 4; k++ {
-				if int(by>>(k*2))&3 == bDirty {
-					return true
-				}
-			}
-		}
-	}
-	return false
+	_, words, err := fs.readMetaFile(ino)
+	return err == nil && hasState(words, bDirty)
 }
 
 func fmtNs(ns int64) string { return time.Unix(0, ns).Format("2006-01-02T15:04:05.000000000") }

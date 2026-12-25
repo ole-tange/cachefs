@@ -87,7 +87,7 @@ func (fs *FS) findPlace() (p place, err error) {
 	if p.moved, err = fs.movedReason(p.id); err != nil {
 		return p, err
 	}
-	if b, err := os.ReadFile(fs.cleanPath()); err == nil {
+	if b, err := readSmall(fs.cleanPath()); err == nil {
 		// Versions without an identity file left an empty marker.
 		want := ""
 		if p.id != nil {
@@ -96,7 +96,7 @@ func (fs *FS) findPlace() (p place, err error) {
 		if p.clean = strings.TrimSpace(string(b)) == want; !p.clean {
 			fs.log.Printf("the clean marker is not from the last mount of this cache: not used")
 		}
-		late, _ := os.ReadFile(fs.lateCleanPath())
+		late, _ := readSmall(fs.lateCleanPath())
 		p.whole = p.clean && strings.TrimSpace(string(late)) == want
 	}
 	p.otherBacking, err = fs.identifyBacking(p.id)
@@ -115,22 +115,28 @@ func idOf(path string) (fileID, error) {
 // readIdentity reads CACHE/identity. Without a file that we understand
 // it returns nil.
 func (fs *FS) readIdentity() *identity {
-	b, err := os.ReadFile(fs.identityPath())
+	b, err := readSmall(fs.identityPath())
 	if os.IsNotExist(err) {
 		return nil
 	}
-	var id identity
+	var id *identity
 	if err == nil {
-		err = json.Unmarshal(b, &id)
-	}
-	if err == nil && (id.Version != identityVersion || id.Session == "") {
-		err = fmt.Errorf("version %d, session %q", id.Version, id.Session)
+		id, err = parseIdentity(b)
 	}
 	if err != nil {
 		fs.log.Printf("the identity file of the cache is not used: %v", err)
 		return nil
 	}
-	return &id
+	return id
+}
+
+func parseIdentity(b []byte) (*identity, error) {
+	var id identity
+	err := json.Unmarshal(b, &id)
+	if err == nil && (id.Version != identityVersion || id.Session == "") {
+		err = fmt.Errorf("version %d, session %q", id.Version, id.Session)
+	}
+	return &id, err
 }
 
 // writeIdentity writes CACHE/identity with a new session.
@@ -277,7 +283,7 @@ func (fs *FS) linksMoved(limit int64) string {
 			return false
 		}
 		if n <= linksChecked {
-			h, err := readMetaHdr(strings.TrimSuffix(path, ".d"), fs.bs)
+			h, err := readHeaderAt(strings.TrimSuffix(path, ".d"), ino, fs.bs)
 			if err == nil && h.bt.ns() != now.Born {
 				why.Store(fmt.Sprintf("inode %d is another file than before", ino))
 				return false
@@ -296,7 +302,7 @@ func (fs *FS) linksMoved(limit int64) string {
 	var st unix.Stat_t
 	bt, err := lstatx(fs.dataDir, &st)
 	if err == nil {
-		if h, err := readMetaHdr(fs.metaPath(st.Ino), fs.bs); err == nil && h.bt == bt {
+		if h, err := fs.readHeader(st.Ino); err == nil && h.bt == bt {
 			return ""
 		}
 	}
@@ -315,7 +321,7 @@ func (fs *FS) journalMoved() (string, error) {
 		return "", err
 	}
 	for _, r := range j.dataRecords() {
-		if h, err := readMetaHdr(fs.metaPath(r.Ino), fs.bs); err == nil && h.gen == r.Gen {
+		if h, err := fs.readHeader(r.Ino); err == nil && h.gen == r.Gen {
 			continue
 		}
 		for _, p := range j.NamesNow(r) {

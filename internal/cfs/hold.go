@@ -45,6 +45,8 @@ type hold struct {
 	// in the copy of the cache, DoubtExample one of them.
 	Doubt        int    `json:"doubt,omitempty"`
 	DoubtExample string `json:"doubt_example,omitempty"`
+	// Damaged: changed data does not fit its checksum, or may not.
+	Damaged bool `json:"damaged,omitempty"`
 }
 
 // decided reports whether the hold stays unless something happens: the
@@ -72,7 +74,7 @@ const howToRelease = "touch .cachefs/resume to write the changes anyway"
 func (fs *FS) holdPath() string { return filepath.Join(fs.cfg.CacheDir, "hold") }
 
 func (fs *FS) readHold() *hold {
-	b, err := os.ReadFile(fs.holdPath())
+	b, err := readSmall(fs.holdPath())
 	if os.IsNotExist(err) {
 		return nil
 	}
@@ -173,6 +175,32 @@ func (fs *FS) setHold(was, h *hold) bool {
 	return true
 }
 
+// holdNow holds all pending changes until the user releases them, because
+// changed data turned out to be damaged.
+func (fs *FS) holdNow(what string) {
+	for {
+		was := fs.hold.Load()
+		if was != nil && was.Final && was.Damaged {
+			return
+		}
+		h := &hold{}
+		if was != nil {
+			*h = *was
+		}
+		h.damaged(what)
+		if fs.setHold(was, h) {
+			fs.log.Printf("%v; %s", h, howToRelease)
+			return
+		}
+	}
+}
+
+// damaged makes h a hold for damaged changes.
+func (h *hold) damaged(what string) {
+	h.Final, h.Damaged, h.Changes, h.Example = true, true, 0, ""
+	h.Why = "the cache is damaged: " + what
+}
+
 // Resume is what touching .cachefs/resume does. It returns the answer.
 // The user's own pause and a hold are released one at a time: who ends a
 // pause need not know of the hold.
@@ -190,6 +218,9 @@ func (fs *FS) Resume() (string, error) {
 		return "resumed; the pending changes are compared with backing first", nil
 	case paused:
 		return fmt.Sprintf("resumed, but %v; %s", h, howToRelease), nil
+	}
+	if h.Damaged {
+		fs.acceptDamage()
 	}
 	fs.uploadWhole()
 	if !fs.setHold(h, nil) {
@@ -234,12 +265,18 @@ func (fs *FS) uploadWhole() {
 // as when they were cached. It returns the number of blocks that are not
 // cached but should come from backing.
 func (st *fileState) dirtyAll(b *unix.Stat_t) (missing int) {
-	st.mu.Lock()
-	defer st.mu.Unlock()
 	fs := st.fs
-	if st.flags&fSnap != 0 && fs.snapMatches(&st.metaHdr, b, false) {
+	st.mu.Lock()
+	same := st.flags&fSnap != 0 && fs.snapMatches(&st.metaHdr, b, false)
+	n := int64(len(st.words))
+	st.mu.Unlock()
+	if same {
 		return 0
 	}
+	// The wrong ones of the unchanged blocks are not wanted.
+	st.checkBlocks(0, n, false)
+	st.mu.Lock()
+	defer st.mu.Unlock()
 	for i := range fs.numBlocks(st.sizeLocked()) {
 		switch {
 		case st.bits(i) == bClean:

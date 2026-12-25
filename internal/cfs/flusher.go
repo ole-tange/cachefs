@@ -292,8 +292,8 @@ func (fs *FS) apply(r *Record) error {
 		}
 	}
 	p := r.P
-	if r.Op == OpRename && r.Flags&renameExchange == 0 {
-		p = r.P2
+	if r.Op == OpRename {
+		p = r.P2 // also if it swapped names with another one
 	}
 	// The inode of a create or removal is there for compaction; a new
 	// file gets its snapshot at its upload, a removed object has none.
@@ -353,7 +353,7 @@ func (fs *FS) snapOf(ino uint64) (metaHdr, bool) {
 		defer st.mu.Unlock()
 		return st.metaHdr, st.flags&fSnap != 0 && !st.removed
 	}
-	h, _, err := fs.readMetaFile(ino)
+	h, err := fs.readHeader(ino)
 	if err != nil {
 		return metaHdr{}, false
 	}
@@ -423,12 +423,9 @@ func (fs *FS) refreshSnap(ino uint64, b *unix.Stat_t, p string) {
 // storeSnap does that, and returns the file's hard link index entry.
 func (fs *FS) storeSnap(ino uint64, b *unix.Stat_t) (bino string) {
 	fs.statesMu.Lock()
-	st := fs.states[ino]
-	if st != nil {
+	if st := fs.states[ino]; st != nil {
 		st.refs++ // or it could be written and freed before we change it
-	}
-	fs.statesMu.Unlock()
-	if st != nil {
+		fs.statesMu.Unlock()
 		defer fs.putState(st)
 		st.mu.Lock()
 		defer st.mu.Unlock()
@@ -437,14 +434,18 @@ func (fs *FS) storeSnap(ino uint64, b *unix.Stat_t) (bino string) {
 		st.metaDirty = true
 		return st.bino
 	}
-	h, bm, err := fs.readMetaFile(ino)
+	// Nobody may load the file and write its meta file meanwhile.
+	defer fs.statesMu.Unlock()
+	h, err := fs.readHeader(ino)
 	if err != nil {
 		return ""
 	}
 	fs.adopt(ino, h)
 	fs.setSnap(h, b)
 	fs.mcache.put(ino, h)
-	fs.writeMetaFile(ino, encodeMeta(fs.bs, h, bm), false)
+	if err := fs.writeHeader(ino, h); err != nil {
+		fs.log.Printf("write meta of ino %d: %v", ino, err)
+	}
 	return h.bino
 }
 
@@ -647,7 +648,7 @@ func (fs *FS) uploadLost(r *Record) error {
 			// crash - unless the meta file of the one we look for
 			// is still there: deleting it removes that.
 			_, other := fs.headerNow(s.Ino, bt)
-			h, _, err := fs.readMetaFile(r.Ino)
+			h, err := fs.readHeader(r.Ino)
 			if other && (err != nil || h.gen != r.Gen) {
 				fs.log.Printf("flush: data: another file is there now, skipped: %s", logName(p))
 				continue
@@ -658,6 +659,10 @@ func (fs *FS) uploadLost(r *Record) error {
 	fs.skippedUploads.Add(1)
 	return nil
 }
+
+// testHookUpload, if set (tests), runs when an upload has written the
+// blocks but not finished.
+var testHookUpload func(st *fileState)
 
 // upload writes the dirty blocks and the size of a file to the backing
 // file at r.P, where the file is at this point of the journal.
@@ -690,7 +695,7 @@ func (fs *FS) upload(r *Record) error {
 	}()
 	size := st.sizeLocked()
 	bsize := st.backingSize
-	tgen := st.truncGen
+	st.cutTo = size
 	type dblock struct {
 		b   int64
 		ver uint64
@@ -763,6 +768,9 @@ func (fs *FS) upload(r *Record) error {
 			n = size - off
 		}
 		m, err := unix.Pread(st.fd, buf[:n], off)
+		if err == nil && int64(m) == n {
+			err = st.checkUpload(d.b, d.ver, buf[:n])
+		}
 		if err != nil {
 			return err
 		}
@@ -785,6 +793,9 @@ func (fs *FS) upload(r *Record) error {
 				return errStopping
 			}
 		}
+	}
+	if testHookUpload != nil {
+		testHookUpload(st)
 	}
 	halfway = true
 	if err := unix.Ftruncate(bfd, size); err != nil {
@@ -810,9 +821,8 @@ func (fs *FS) upload(r *Record) error {
 			delete(st.blockVer, d.b)
 		}
 	}
-	if st.truncGen == tgen {
-		st.backingSize = size
-	}
+	// What was cut off meanwhile must not be fetched again.
+	st.backingSize = min(size, st.cutTo)
 	if bstErr == nil {
 		fs.adopt(st.ino, &st.metaHdr)
 		fs.setSnap(&st.metaHdr, &bst)
@@ -838,6 +848,34 @@ func (fs *FS) upload(r *Record) error {
 		fs.reindex(st.ino, fmt.Sprintf("/proc/self/fd/%d", st.fd), &bst, fs.bpath(r.P))
 	}
 	return nil
+}
+
+// checkUpload compares the data of changed block b, just read, with its
+// checksum. ver is what blockVer was before.
+func (st *fileState) checkUpload(b int64, ver uint64, data []byte) error {
+	crc := dataCRC(data)
+	st.mu.Lock()
+	w, n := st.word(b), int64(len(data))
+	if wordState(w) != bDirty || st.blockVer[b] != ver || st.fs.blockLen(b, st.sizeLocked()) != n {
+		st.mu.Unlock()
+		return nil // changed since: another upload follows
+	}
+	sum := blockSum(crc, st.gen, b, n)
+	if !hasSum(w) {
+		st.setWord(b, w|sum)
+		w = st.word(b)
+	}
+	if w&sumMask == sum {
+		st.checked.add(b)
+		delete(st.unsummed, b)
+		st.mu.Unlock()
+		return nil
+	}
+	known := st.bad[b]
+	st.bad[b] = true
+	st.mu.Unlock()
+	st.badChange(b, known)
+	return fmt.Errorf("the changed data at %d does not fit its checksum; %w", b*st.fs.bs, errHeld)
 }
 
 // SyncAll writes everything to the backing directory and waits until

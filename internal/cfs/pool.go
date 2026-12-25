@@ -773,6 +773,17 @@ func (p *prefetcher) close() {
 	p.mu.Unlock()
 }
 
+// addWorker counts one more goroutine that Stop waits for, unless it is
+// stopping already.
+func (p *prefetcher) addWorker() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if !p.closed {
+		p.fs.wg.Add(1)
+	}
+	return !p.closed
+}
+
 // shutdown releases what the prefetcher holds, after the workers have
 // stopped.
 func (p *prefetcher) shutdown() {

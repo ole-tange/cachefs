@@ -35,6 +35,13 @@ type env struct {
 	fs    *FS
 	srv   *fuse.Server
 	cfg   Config
+
+	// spoiled: the test has damaged data or checksums in the cache.
+	// unsummed: not all blocks have a checksum, because they are from an
+	// older version or a crash.
+	spoiled, unsummed bool
+	// mayFind: codes of errors that fsck may find after what the test did.
+	mayFind string
 }
 
 func newEnv(t *testing.T, cfg Config) *env {
@@ -116,7 +123,17 @@ func (e *env) unmount() {
 	}
 	e.srv.Wait()
 	e.fs.Stop()
+	if e.fs.forced {
+		e.mayFind += " R-NOREC J-REPLAY B-COUNT" // records were lost
+	}
+	if n := e.fs.sumErrors.Load(); n != 0 && !e.spoiled {
+		e.t.Errorf("%d blocks did not fit their checksum", n)
+	}
 	e.srv, e.fs = nil, nil
+	if e.exists("clean") && !e.spoiled {
+		e.checkSums()
+		e.noErrors()
+	}
 }
 
 func (e *env) m(p string) string { return filepath.Join(e.mnt, p) }
@@ -464,6 +481,11 @@ func randomOps(t *testing.T, seed int64, remount func(e *env, r *rand.Rand)) {
 		}
 	}
 	for step := 0; step < 400; step++ {
+		if step%20 == 0 {
+			e.liveSums()
+			e.fs.checkpoint(r.Intn(2) == 0)
+			e.liveSums()
+		}
 		files := paths(ref, false)
 		dirs := append([]string{""}, paths(ref, true)...)
 		pickFile := func() string {
@@ -859,6 +881,32 @@ func TestRenameFlags(t *testing.T) {
 	}
 }
 
+// Two files that swapped names, and are written to backing after a remount,
+// are not fetched again: the snapshot of the first one is made anew.
+func TestExchangeKeepsCached(t *testing.T) {
+	e := newEnv(t, Config{})
+	r := rand.New(rand.NewSource(1))
+	x := randBytes(r, 8000)
+	must(t, os.WriteFile(e.b("x"), x, 0644))
+	must(t, os.WriteFile(e.b("y"), randBytes(r, 3000), 0644))
+	e.mount()
+	must(t, e.fs.SetPaused(true))
+	os.ReadFile(e.m("x"))
+	must(t, unix.Renameat2(unix.AT_FDCWD, e.m("x"), unix.AT_FDCWD, e.m("y"), unix.RENAME_EXCHANGE))
+	e.unmount()
+	e.mount()
+	must(t, e.fs.SetPaused(false))
+	e.sync()
+	e.unmount()
+	e.mount()
+	if got, _ := os.ReadFile(e.m("y")); !bytes.Equal(got, x) {
+		t.Error("y differs")
+	}
+	if f := e.fetched(); f != 0 {
+		t.Errorf("fetched %d bytes again", f)
+	}
+}
+
 func readdirNames(t *testing.T, p string) string {
 	t.Helper()
 	es, err := os.ReadDir(p)
@@ -1199,18 +1247,9 @@ func TestNewBackingInodeAcrossMountsKeepsCache(t *testing.T) {
 	if b, _ := os.ReadFile(e.m("vid")); !bytes.Equal(b, data) {
 		t.Fatal("first read differs")
 	}
-	var cst unix.Stat_t
-	must(t, unix.Lstat(filepath.Join(e.cache, "data/vid"), &cst))
-	mp := e.fs.metaPath(cst.Ino)
 	e.unmount()
 	// Pretend the backing had another inode number in the last mount.
-	f, err := os.OpenFile(mp, os.O_RDWR, 0)
-	must(t, err)
-	var buf [8]byte
-	f.ReadAt(buf[:], 224)
-	buf[0] ^= 0x55
-	f.WriteAt(buf[:], 224)
-	f.Close()
+	e.patchMeta("vid", func(buf []byte) { buf[224] ^= 0x55 })
 	e.mount()
 	before := e.fetched()
 	if b, _ := os.ReadFile(e.m("vid")); !bytes.Equal(b, data) {

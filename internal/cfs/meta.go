@@ -8,8 +8,10 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"hash/crc32"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -21,7 +23,7 @@ import (
 // Every entry of cache/data can have a meta file in cache/meta, named
 // after its inode number. The header holds everything we know about
 // the entry beyond what cache/data itself can hold; regular files with
-// cached data also have a block bitmap after the header.
+// cached data also have a word for each block after the header (sum.go).
 //
 // Meta file layout (little endian):
 //
@@ -37,14 +39,17 @@ import (
 //	40  i64  birth time (sec) of the cache entry  } together with the
 //	48  u32  birth time (nsec)                     } inode number the
 //	                                                 identity of the entry
+//	52  u32  checksum of all words (hashWords)
 //	56  i64  st_blocks of the backing file (fBlocks)
 //	64  u32  mode incl. type  }
 //	68  u32  uid              } real attributes when cache/data cannot
 //	72  u32  gid              } carry them (fOverride)
-//	80  u64  rdev             }
+//	76  u32  checksum of the inode number and the header
+//	80  u64  rdev             } (fOverride)
 //	88  u16  length of bino
 //	90  [96] bino: name in cache/links of a backing hard link
 //	192 u32  names of the backing hard link not yet in the cache
+//	196 u32  number of words
 //	200 i64  backing mtime (ns)  }
 //	208 i64  backing ctime (ns)  } what the backing file looked like when
 //	216 i64  backing size        } the cached data was right (fSnap); checked
@@ -52,7 +57,18 @@ import (
 //	232 u64  mount the snapshot was taken in
 //	240 u64  id of the backing it was taken of (0: unknown, written by an
 //	         older version); see identity.go
-//	256      bitmap, 2 bits per block, block b in byte b/4 bits (b%4)*2
+//	248 i64  ctime of the data file (ns) when the words were written; 0:
+//	         unknown; -1: blocks are being removed (ctimePunching)
+//	256      a u32 for each block: state | checksum
+//
+// Version 2 had 2 bits for each block after the header (block b in byte
+// b/4, bits (b%4)*2; 11 was "modified"), no checksums, and zeros at 52, 76,
+// 196 and 248. Such files are read, and written anew when they change.
+//
+// The words can fill more than one page of the file. The first page, with
+// the header, is written last and in one go. So if cachefs is killed in
+// between, the checksum of the words does not fit, and the words count as
+// older than the data.
 //
 // Regular files with cached data (fData) also have "<ino>.d" next to
 // the meta file: a hard link to the data file, so the flusher and the
@@ -61,8 +77,9 @@ import (
 
 const (
 	metaMagic      = "CFSM"
-	metaVersion    = 2
+	metaVersion    = 3
 	metaHeaderSize = 256
+	metaPage       = 4096
 	maxBino        = 96
 )
 
@@ -70,10 +87,15 @@ const (
 	fListed   = 1 << 0 // directory: all entries are in the cache
 	fBlocks   = 1 << 1 // stBlocks is valid
 	fOverride = 1 << 2 // ov* fields are the real attributes
-	fData     = 1 << 3 // bitmap and backingSize are valid
+	fData     = 1 << 3 // the words and backingSize are valid
 	fSnap     = 1 << 4 // snap* describe the backing file
 	fAll      = 1<<5 - 1
 )
+
+// ctimePunching is the dataCtime while blocks are removed from the data of a
+// file with pending changes: the words know of all changes, although the
+// data has another ctime. Data in other blocks is to be removed.
+const ctimePunching = -1
 
 type btime struct {
 	sec  int64
@@ -106,6 +128,18 @@ type metaHdr struct {
 	// snapBack: the id of the backing directory the snapshot was taken
 	// of (identity.go), 0 if unknown.
 	snapBack uint64
+
+	wsum   uint32 // hashWords of the words
+	nwords uint32
+	// dataCtime: the ctime of the data file when the words were written.
+	// If it has another one, they can be older than the data. 0: unknown.
+	dataCtime int64
+
+	// Not written. version: of the file it was read from. whole: not all of
+	// the file is as this version writes it, so it must be written anew.
+	// torn: the words do not fit the header.
+	version     uint32
+	whole, torn bool
 }
 
 // setSnap records in h what the backing file looks like now.
@@ -138,11 +172,18 @@ func (fs *FS) otherBacking(h *metaHdr) bool {
 	return h.snapBack != 0 && h.snapBack != fs.ident.BackingID
 }
 
-func encodeMeta(bs int64, h *metaHdr, bitmap []byte) []byte {
-	if h.flags&fData == 0 {
-		bitmap = nil
-	}
-	buf := make([]byte, metaHeaderSize+len(bitmap))
+// headerSum returns the checksum of the header buf of inode ino.
+func headerSum(buf []byte, ino uint64) uint32 {
+	var n [8]byte
+	binary.LittleEndian.PutUint64(n[:], ino)
+	c := crc32.Checksum(n[:], castagnoli)
+	c = crc32.Update(c, castagnoli, buf[:76])
+	c = crc32.Update(c, castagnoli, buf[80:metaHeaderSize])
+	return max(c, 1) // 0 is what version 2 has there
+}
+
+func encodeHeader(bs int64, ino uint64, h *metaHdr) []byte {
+	buf := make([]byte, metaHeaderSize, metaPage)
 	le := binary.LittleEndian
 	copy(buf[0:4], metaMagic)
 	le.PutUint32(buf[4:], metaVersion)
@@ -153,6 +194,7 @@ func encodeMeta(bs int64, h *metaHdr, bitmap []byte) []byte {
 	le.PutUint64(buf[32:], h.gen)
 	le.PutUint64(buf[40:], uint64(h.bt.sec))
 	le.PutUint32(buf[48:], h.bt.nsec)
+	le.PutUint32(buf[52:], h.wsum)
 	le.PutUint64(buf[56:], uint64(h.stBlocks))
 	le.PutUint32(buf[64:], h.ovMode)
 	le.PutUint32(buf[68:], h.ovUid)
@@ -165,43 +207,94 @@ func encodeMeta(bs int64, h *metaHdr, bitmap []byte) []byte {
 	le.PutUint16(buf[88:], uint16(len(b)))
 	copy(buf[90:], b)
 	le.PutUint32(buf[192:], h.unseen)
+	le.PutUint32(buf[196:], h.nwords)
 	le.PutUint64(buf[200:], uint64(h.snapMtime))
 	le.PutUint64(buf[208:], uint64(h.snapCtime))
 	le.PutUint64(buf[216:], uint64(h.snapSize))
 	le.PutUint64(buf[224:], h.snapIno)
 	le.PutUint64(buf[232:], h.snapMount)
 	le.PutUint64(buf[240:], h.snapBack)
-	copy(buf[metaHeaderSize:], bitmap)
+	le.PutUint64(buf[248:], uint64(h.dataCtime))
+	le.PutUint32(buf[76:], headerSum(buf, ino))
 	return buf
 }
 
-func decodeMeta(buf []byte, bs int64) (*metaHdr, []byte, error) {
+// changeListed sets or clears fListed in the header buf of inode ino. It
+// reports whether that changed it.
+func changeListed(buf []byte, ino uint64, listed bool) bool {
+	le := binary.LittleEndian
+	flags := le.Uint32(buf[12:]) &^ fListed
+	if listed {
+		flags |= fListed
+	}
+	if flags == le.Uint32(buf[12:]) {
+		return false
+	}
+	le.PutUint32(buf[12:], flags)
+	if le.Uint32(buf[4:]) == metaVersion {
+		le.PutUint32(buf[76:], headerSum(buf, ino))
+	}
+	return true
+}
+
+func appendWords(buf []byte, words []uint32) []byte {
+	for _, w := range words {
+		buf = binary.LittleEndian.AppendUint32(buf, w)
+	}
+	return buf
+}
+
+// encodeMeta returns the whole meta file of inode ino.
+func encodeMeta(bs int64, ino uint64, h *metaHdr, words []uint32) []byte {
+	c := *h
+	if c.flags&fData == 0 {
+		words = nil
+	}
+	c.wsum, c.nwords = hashWords(words), uint32(len(words))
+	return appendWords(encodeHeader(bs, ino, &c), words)
+}
+
+// decodeHeader reads the header of the meta file of inode ino from buf.
+func decodeHeader(buf []byte, ino uint64, bs int64) (*metaHdr, error) {
 	le := binary.LittleEndian
 	if len(buf) < metaHeaderSize || string(buf[0:4]) != metaMagic {
-		return nil, nil, errors.New("bad meta magic")
+		return nil, errors.New("bad meta magic")
 	}
-	if v := le.Uint32(buf[4:]); v != metaVersion {
-		return nil, nil, fmt.Errorf("unsupported meta version %d", v)
+	v := le.Uint32(buf[4:])
+	switch v {
+	case 2:
+		for _, f := range [][2]int{{52, 56}, {76, 80}, {186, 192}, {196, 200}, {248, 256}} {
+			if !allZero(buf[f[0]:f[1]]) {
+				return nil, errors.New("bad header")
+			}
+		}
+	case metaVersion:
+		if le.Uint32(buf[76:]) != headerSum(buf, ino) {
+			return nil, errors.New("the header does not fit its checksum")
+		}
+	default:
+		return nil, fmt.Errorf("unsupported meta version %d", v)
 	}
 	if b := le.Uint32(buf[8:]); int64(b) != bs {
-		return nil, nil, fmt.Errorf("meta block size %d differs from configured %d", b, bs)
+		return nil, fmt.Errorf("meta block size %d differs from configured %d", b, bs)
 	}
 	if f := le.Uint32(buf[12:]); f&^fAll != 0 {
-		return nil, nil, fmt.Errorf("unknown meta flags %#x", f)
+		return nil, fmt.Errorf("unknown meta flags %#x", f)
 	}
 	if n := int64(le.Uint64(buf[16:])); n < 0 {
-		return nil, nil, fmt.Errorf("bad backing size %d in meta", n)
+		return nil, fmt.Errorf("bad backing size %d in meta", n)
 	}
 	bl := int(le.Uint16(buf[88:]))
 	if bl > maxBino {
-		return nil, nil, errors.New("bad bino length")
+		return nil, errors.New("bad bino length")
 	}
-	h := &metaHdr{
+	return &metaHdr{
 		flags:       le.Uint32(buf[12:]),
 		backingSize: int64(le.Uint64(buf[16:])),
 		atime:       int64(le.Uint64(buf[24:])),
 		gen:         le.Uint64(buf[32:]),
 		bt:          btime{int64(le.Uint64(buf[40:])), le.Uint32(buf[48:])},
+		wsum:        le.Uint32(buf[52:]),
 		stBlocks:    int64(le.Uint64(buf[56:])),
 		ovMode:      le.Uint32(buf[64:]),
 		ovUid:       le.Uint32(buf[68:]),
@@ -209,18 +302,46 @@ func decodeMeta(buf []byte, bs int64) (*metaHdr, []byte, error) {
 		ovRdev:      le.Uint64(buf[80:]),
 		bino:        string(buf[90 : 90+bl]),
 		unseen:      le.Uint32(buf[192:]),
+		nwords:      le.Uint32(buf[196:]),
 		snapMtime:   int64(le.Uint64(buf[200:])),
 		snapCtime:   int64(le.Uint64(buf[208:])),
 		snapSize:    int64(le.Uint64(buf[216:])),
 		snapIno:     le.Uint64(buf[224:]),
 		snapMount:   le.Uint64(buf[232:]),
 		snapBack:    le.Uint64(buf[240:]),
+		dataCtime:   int64(le.Uint64(buf[248:])),
+		version:     v,
+		whole:       v != metaVersion,
+	}, nil
+}
+
+// decodeMeta reads the whole meta file of inode ino from buf. If the words
+// do not fit the header, it returns them as they are, and h.torn.
+func decodeMeta(buf []byte, ino uint64, bs int64) (*metaHdr, []uint32, error) {
+	h, err := decodeHeader(buf, ino, bs)
+	if err != nil || h.flags&fData == 0 {
+		return h, nil, err
 	}
-	var bm []byte
-	if h.flags&fData != 0 {
-		bm = append([]byte(nil), buf[metaHeaderSize:]...)
+	rest := buf[metaHeaderSize:]
+	if h.version == 2 {
+		words := make([]uint32, 4*len(rest))
+		for b := range words {
+			// 11 was "modified"; 10 was never written.
+			words[b] = [4]uint32{bNone, bClean, bInvalid, bDirty}[rest[b/4]>>(b%4*2)&3]
+		}
+		h.nwords, h.wsum = uint32(len(words)), hashWords(words)
+		return h, words, nil
 	}
-	return h, bm, nil
+	n := int(h.nwords)
+	h.whole = len(rest) != 4*n
+	words := make([]uint32, min(n, len(rest)/4))
+	for b := range words {
+		words[b] = binary.LittleEndian.Uint32(rest[4*b:])
+	}
+	if len(words) != n || hashWords(words) != h.wsum {
+		h.torn, h.whole = true, true
+	}
+	return h, words, nil
 }
 
 func (fs *FS) metaPath(ino uint64) string {
@@ -283,14 +404,15 @@ func (fs *FS) linkIno(ino uint64) uint64 {
 	return s.Ino
 }
 
-func (fs *FS) readMetaFile(ino uint64) (*metaHdr, []byte, error) {
+// readMetaFile returns the header and the words of the meta file of ino.
+func (fs *FS) readMetaFile(ino uint64) (*metaHdr, []uint32, error) {
 	p := fs.metaPath(ino)
 	var st unix.Stat_t
 	if unix.Stat(p, &st) == nil && st.Size > 1<<20 {
 		// Damage can make it any size: do not read more than the data
 		// file has blocks for.
 		var d unix.Stat_t
-		if unix.Lstat(fs.linkPath(ino), &d) != nil || st.Size > metaHeaderSize+2*(fs.numBlocks(d.Size)/4+1)+1<<20 {
+		if unix.Lstat(fs.linkPath(ino), &d) != nil || st.Size > metaHeaderSize+4*(fs.numBlocks(d.Size)+1)+1<<20 {
 			return nil, nil, fmt.Errorf("meta file of %d bytes for a file of %d bytes", st.Size, d.Size)
 		}
 	}
@@ -298,35 +420,15 @@ func (fs *FS) readMetaFile(ino uint64) (*metaHdr, []byte, error) {
 	if err != nil {
 		return nil, nil, err
 	}
-	return decodeMeta(buf, fs.bs)
+	return decodeMeta(buf, ino, fs.bs)
 }
 
-func (fs *FS) writeMetaFile(ino uint64, buf []byte, sync bool) error {
-	defer fs.metaWrites.Add(1)
-	p := fs.metaPath(ino)
-	f, err := os.OpenFile(p, os.O_CREATE|os.O_WRONLY, 0600)
-	if os.IsNotExist(err) {
-		os.MkdirAll(filepath.Dir(p), 0700)
-		f, err = os.OpenFile(p, os.O_CREATE|os.O_WRONLY, 0600)
-	}
-	if err != nil {
-		return err
-	}
-	defer f.Close()
-	if _, err := f.WriteAt(buf, 0); err != nil {
-		return err
-	}
-	if err := f.Truncate(int64(len(buf))); err != nil {
-		return err
-	}
-	if sync {
-		return f.Sync()
-	}
-	return nil
+// readHeader is readMetaFile without the words.
+func (fs *FS) readHeader(ino uint64) (*metaHdr, error) {
+	return readHeaderAt(fs.metaPath(ino), ino, fs.bs)
 }
 
-// readMetaHdr reads only the header of the meta file at path p.
-func readMetaHdr(p string, bs int64) (*metaHdr, error) {
+func readHeaderAt(p string, ino uint64, bs int64) (*metaHdr, error) {
 	f, err := os.Open(p)
 	if err != nil {
 		return nil, err
@@ -336,8 +438,123 @@ func readMetaHdr(p string, bs int64) (*metaHdr, error) {
 	if _, err := f.ReadAt(buf, 0); err != nil {
 		return nil, err
 	}
-	h, _, err := decodeMeta(buf, bs)
-	return h, err
+	return decodeHeader(buf, ino, bs)
+}
+
+// testHookMetaWrite, if set (tests), runs before each write to a meta file
+// that takes more than one. An error stops it there.
+var testHookMetaWrite func(p string) error
+
+// writeMeta writes the meta file of ino. pages are the pages of it with
+// words that changed since it was written, nil: write all of it. The
+// caller keeps h.wsum right if pages is not nil.
+func (fs *FS) writeMeta(ino uint64, h *metaHdr, words []uint32, pages bitset, sync bool) error {
+	defer fs.metaWrites.Add(1)
+	if h.flags&fData == 0 {
+		words = nil
+	}
+	size := metaHeaderSize + 4*int64(len(words))
+	p := fs.metaPath(ino)
+	var f *os.File
+	var err error
+	if pages != nil {
+		if f, err = os.OpenFile(p, os.O_WRONLY, 0600); os.IsNotExist(err) {
+			pages = nil
+		} else if err != nil {
+			return err
+		}
+	}
+	if pages == nil {
+		h.wsum = hashWords(words)
+	}
+	h.nwords, h.version = uint32(len(words)), metaVersion
+	first := encodeHeader(fs.bs, ino, h)
+	first = appendWords(first, words[:min(len(words), (metaPage-metaHeaderSize)/4)])
+	if pages == nil {
+		if size > metaPage {
+			// Not in place: until it is complete, the file must be what
+			// it was.
+			buf := appendWords(slices.Grow(first, int(size)), words[(metaPage-metaHeaderSize)/4:])
+			os.MkdirAll(filepath.Dir(p), 0700)
+			return writeFileSync(p, buf)
+		}
+		f, err = os.OpenFile(p, os.O_CREATE|os.O_WRONLY, 0600)
+		if os.IsNotExist(err) {
+			os.MkdirAll(filepath.Dir(p), 0700)
+			f, err = os.OpenFile(p, os.O_CREATE|os.O_WRONLY, 0600)
+		}
+		if err != nil {
+			return err
+		}
+	}
+	defer f.Close()
+	hook := func() error {
+		if testHookMetaWrite != nil {
+			return testHookMetaWrite(p)
+		}
+		return nil
+	}
+	word := func(page int64) int64 { return min((page*metaPage-metaHeaderSize)/4, int64(len(words))) }
+	last := (size - 1) / metaPage
+	for n := int64(1); n <= last; n++ {
+		if !pages.has(n) {
+			continue
+		}
+		end := n + 1
+		for end <= last && pages.has(end) && end-n < 256 {
+			end++
+		}
+		if err := hook(); err != nil {
+			return err
+		}
+		if _, err := f.WriteAt(appendWords(nil, words[word(n):word(end)]), n*metaPage); err != nil {
+			return err
+		}
+		n = end - 1
+	}
+	if size > metaPage {
+		if err := hook(); err != nil {
+			return err
+		}
+		if err := f.Truncate(size); err != nil {
+			return err
+		}
+		if err := hook(); err != nil {
+			return err
+		}
+	}
+	if _, err := f.WriteAt(first, 0); err != nil {
+		return err
+	}
+	if size <= metaPage {
+		if err := f.Truncate(size); err != nil {
+			return err
+		}
+	}
+	if sync {
+		return f.Sync()
+	}
+	return nil
+}
+
+// writeHeader writes h to the meta file of ino, whose words stay as they
+// are. Caller holds statesMu, and the file is not loaded.
+func (fs *FS) writeHeader(ino uint64, h *metaHdr) error {
+	if h.version == 2 {
+		_, words, err := fs.readMetaFile(ino)
+		if err != nil {
+			return err
+		}
+		return fs.writeMeta(ino, h, words, nil, false)
+	}
+	defer fs.metaWrites.Add(1)
+	f, err := os.OpenFile(fs.metaPath(ino), os.O_WRONLY, 0600)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	_, err = f.WriteAt(encodeHeader(fs.bs, ino, h), 0)
+	return err
 }
 
 // lstatx stats a cache entry and returns its birth time too.
@@ -452,7 +669,7 @@ func (fs *FS) metaFor(ino uint64, bt btime) (metaHdr, bool) {
 			return h, true
 		}
 	}
-	h, _, err := fs.readMetaFile(ino)
+	h, err := fs.readHeader(ino)
 	if err != nil || h.bt != bt {
 		fs.mcache.putNeg(ino, bt)
 		return metaHdr{}, false
@@ -475,18 +692,20 @@ func (fs *FS) updateMeta(ino uint64, bt btime, fn func(h *metaHdr)) error {
 			return st.persistLocked(false)
 		}
 	}
-	h, bm, err := fs.readMetaFile(ino)
+	h, err := fs.readHeader(ino)
 	if err != nil || h.bt != bt {
-		h = &metaHdr{bt: bt}
-		bm = nil
 		if err == nil {
 			// Stale meta of an older entry with this inode number.
 			os.Remove(fs.linkPath(ino))
 		}
+		h = &metaHdr{bt: bt}
+		fn(h)
+		fs.mcache.put(ino, h)
+		return fs.writeMeta(ino, h, nil, nil, false)
 	}
 	fn(h)
 	fs.mcache.put(ino, h)
-	return fs.writeMetaFile(ino, encodeMeta(fs.bs, h, bm), false)
+	return fs.writeHeader(ino, h)
 }
 
 // updateMetaPath is updateMeta for a cache path.
