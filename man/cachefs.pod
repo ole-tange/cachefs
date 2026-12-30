@@ -29,6 +29,10 @@ to I<BACKING> yet stay in I<CACHE> and are written at the next mount.
 
 B<cachefs --help> lists all options with their defaults.
 
+A mount is refused if I<BACKING> does not look like the directory that I<CACHE>
+belongs to: at least half of a sample of the files that the cache knows must be
+there, and at least one of them unchanged. B<--force> mounts it anyway.
+
 =head1 FILES
 
 These files are not shown by B<ls> I<MOUNTPOINT>. Reading them

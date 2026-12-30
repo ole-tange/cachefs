@@ -93,7 +93,8 @@ type Config struct {
 	// last touched (default 1 minute).
 	NearlineAwake time.Duration
 	NoCopyXattrs  bool
-	// Force: mount although the journal is damaged (damage.go).
+	// Force: mount although the journal is damaged (damage.go), or backing
+	// does not look like the directory of this cache (here.go).
 	Force  bool
 	Logger *log.Logger
 }
@@ -232,6 +233,12 @@ type FS struct {
 	// forced: the journal was damaged and --force was given.
 	forced bool
 
+	// Where backing was when it was compared with the cache, and why what
+	// is there now is not that (nil: it is). See here.go.
+	backingAt atomic.Pointer[mountOf]
+	away      atomic.Pointer[awayWhy]
+	awayMu    sync.Mutex
+
 	// Blocks that did not fit their checksum, and the changed files among
 	// them (badMu).
 	sumErrors atomic.Int64
@@ -340,6 +347,17 @@ func New(cfg Config) (*FS, error) {
 	if err := fs.checkJournal(m); err != nil {
 		return nil, err
 	}
+	// Before anything in the cache changes. What is mounted there is noted
+	// first: it may change meanwhile.
+	at, err := fs.backingMount()
+	if err != nil {
+		return nil, fmt.Errorf("backing: %w", err)
+	}
+	fs.backingAt.Store(&at)
+	otherDir, unsure, err := fs.checkBackingAtMount()
+	if err != nil {
+		return nil, err
+	}
 	for _, d := range []string{fs.dataDir, fs.metaDir, fs.linksDir} {
 		if err := os.MkdirAll(d, 0700); err != nil {
 			return nil, err
@@ -357,6 +375,12 @@ func New(cfg Config) (*FS, error) {
 		return nil, fmt.Errorf("identity: %w", err)
 	}
 	fs.moved = place.moved
+	if otherDir {
+		// As if its birth time had told.
+		place.otherBacking = true
+		fs.ident.BackingID = newGen()
+		fs.ident.IndexDev = fs.backingDev
+	}
 	if !rekeyed && fs.moved != "" && !testHookNoRekey {
 		fs.log.Printf("the cache was moved, copied or restored (%s): its files are rekeyed to their new inode numbers", fs.moved)
 		if err := fs.rekey(place); err != nil {
@@ -364,8 +388,8 @@ func New(cfg Config) (*FS, error) {
 		}
 		rekeyed = true
 	}
-	if place.otherBacking {
-		if err := fs.holdPending(true, 0, ""); err != nil {
+	if place.otherBacking || unsure {
+		if err := fs.holdPending(place.otherBacking, 0, ""); err != nil {
 			return nil, fmt.Errorf("hold: %w", err)
 		}
 	}
@@ -695,7 +719,12 @@ func (fs *FS) cpath(rel string) string {
 	return fs.dataDir + "/" + rel
 }
 
+// bpath returns the path of rel in backing. While something else is mounted
+// there, it is a path that gives an error (here.go).
 func (fs *FS) bpath(rel string) string {
+	if !fs.backingHere() {
+		return awayPath
+	}
 	if rel == "" {
 		return fs.backing
 	}

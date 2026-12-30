@@ -471,7 +471,7 @@ func (st *fileState) backingFdLog(logErr bool) (int, syscall.Errno) {
 			fs.log.Printf("open backing (ino %d, backing size %d, meta %v, %d ops pending): %v: %s (now %s)",
 				st.ino, bsize, data, fs.j.PendingCount(), err, logName(brel), logName(rel))
 		}
-		return -1, errnoOf(err)
+		return -1, fs.backingErrno(err)
 	}
 	st.mu.Lock()
 	defer st.mu.Unlock()

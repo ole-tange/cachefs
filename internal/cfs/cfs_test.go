@@ -807,10 +807,12 @@ func TestValidateAfterRemount(t *testing.T) {
 		t.Run(fmt.Sprint("offline=", offline), func(t *testing.T) {
 			e := newEnv(t, Config{Offline: offline})
 			must(t, os.WriteFile(e.b("f"), []byte("version 1"), 0644))
+			e.others()
 			e.mount()
 			if b, _ := os.ReadFile(e.m("f")); string(b) != "version 1" {
 				t.Fatalf("got %q", b)
 			}
+			readdirNames(t, e.m(""))
 			e.unmount()
 			time.Sleep(10 * time.Millisecond)
 			must(t, os.WriteFile(e.b("f"), []byte("version 2, longer"), 0644))
@@ -930,7 +932,9 @@ func TestValidateDirAfterRemount(t *testing.T) {
 			must(t, os.WriteFile(e.b("d/b"), []byte("b"), 0644))
 			must(t, os.Mkdir(e.b("d/sub"), 0755))
 			must(t, os.WriteFile(e.b("d/sub/x"), []byte("x"), 0644))
+			e.others()
 			e.mount()
+			readdirNames(t, e.m(""))
 			if got := readdirNames(t, e.m("d")); got != "a b sub" {
 				t.Fatalf("first listing %q", got)
 			}
@@ -1105,7 +1109,9 @@ func grepLine(s, k string) string {
 func TestAppendAfterBackingChange(t *testing.T) {
 	e := newEnv(t, Config{BlockSize: 16 << 10})
 	must(t, os.WriteFile(e.b("f"), bytes.Repeat([]byte("a"), 50000), 0644))
+	e.others()
 	e.mount()
+	readdirNames(t, e.m(""))
 	if b, _ := os.ReadFile(e.m("f")); len(b) != 50000 {
 		t.Fatalf("got %d bytes", len(b))
 	}

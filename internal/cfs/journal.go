@@ -1294,6 +1294,51 @@ func (j *Journal) toBackingLocked(p string) (string, bool) {
 	return p, true
 }
 
+// untouched is ToBacking that also tells whether pending records change the
+// data or times of the file at p.
+func (j *Journal) untouched(p string) (brel string, touched, ok bool) {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	if brel, ok = j.toBackingLocked(p); !ok {
+		return "", false, false
+	}
+	for i := len(j.pending) - 1; i >= 0; i-- {
+		r := j.pending[i]
+		switch r.Op {
+		case OpData, OpUtimes:
+			if r.P == p {
+				return brel, true, true
+			}
+		case OpRename:
+			if q, ok := replacePrefix(p, r.P2, r.P); ok {
+				p = q
+			} else if q, ok := replacePrefix(p, r.P, r.P2); ok && r.Flags&renameExchange != 0 {
+				p = q
+			}
+		case OpLink:
+			if p == r.P {
+				p = r.P2
+			}
+		}
+	}
+	return brel, false, true
+}
+
+// topNames returns the names in the root that pending records are about, or
+// about something below.
+func (j *Journal) topNames() map[string]bool {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	names := map[string]bool{}
+	for _, r := range j.pending {
+		for _, p := range []string{r.P, r.P2} {
+			top, _, _ := strings.Cut(p, "/")
+			names[top] = true
+		}
+	}
+	return names
+}
+
 // Survives follows a backing path forward through the pending records.
 // It returns the path the object will have once they are applied, or
 // false if a pending record removes it.

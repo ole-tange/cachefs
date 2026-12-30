@@ -418,7 +418,12 @@ func (e *env) staleBackup(change, later func(t *testing.T, m func(string) string
 		must(t, os.WriteFile(e.b(n), []byte("old "+n), 0644))
 	}
 	must(t, os.Symlink("old", e.b("l")))
+	e.others()
 	e.mount()
+	for i := range 3 {
+		// With cached data they are kept when the cache is rekeyed.
+		e.readsAs(fmt.Sprint("other", i+1), []byte("the same"))
+	}
 	readdirNames(t, e.m("d"))
 	e.readsAs("f", []byte("old f"))
 	change(t, e.m)
@@ -651,9 +656,12 @@ func TestHoldBackingNotMounted(t *testing.T) {
 				e.move(goCopy)
 			}
 			e.cfg.FlushDelay = time.Millisecond
+			e.wrongBacking("mounted?")
+			e.cfg.Force = true
 			e.mount()
 			e.isHeld("is it mounted?")
 			e.unmount()
+			e.cfg.Force = false
 			must(t, os.Remove(e.back))
 			must(t, os.Rename(e.back+".disk", e.back))
 			e.mount()
@@ -854,7 +862,9 @@ func (e *env) mustNew() *FS {
 func TestHoldChangedWhileHeld(t *testing.T) {
 	e := newEnv(t, Config{})
 	must(t, os.WriteFile(e.b("f"), []byte("old"), 0644))
+	e.others()
 	e.mount()
+	readdirNames(t, e.m(""))
 	e.readsAs("f", []byte("old"))
 	must(t, os.Chmod(e.m("f"), 0600))
 	e.unmount()
