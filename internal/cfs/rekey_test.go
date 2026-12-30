@@ -713,7 +713,9 @@ func TestRekeyLiveCopy(t *testing.T) {
 			r := rand.New(rand.NewSource(1))
 			must(t, os.WriteFile(e.b("clean"), randBytes(r, 300<<10), 0644))
 			must(t, os.WriteFile(e.b("edit"), randBytes(r, 300<<10), 0644))
+			e.others()
 			e.mount()
+			readdirNames(t, e.m(""))
 			for _, n := range []string{"clean", "edit"} {
 				_, err := os.ReadFile(e.m(n))
 				must(t, err)
@@ -825,14 +827,16 @@ func TestRekeyBackingChanged(t *testing.T) {
 func TestRekeyParentGone(t *testing.T) {
 	e := newEnv(t, Config{})
 	must(t, os.MkdirAll(e.b("a/b"), 0755))
+	e.others()
 	e.mount()
+	readdirNames(t, e.m(""))
 	must(t, os.Mkdir(e.m("a/b/new"), 0755))
 	must(t, os.Symlink("x", e.m("a/b/new/link")))
 	e.unmount()
 	e.move(goCopy)
 	must(t, os.RemoveAll(e.b("a")))
 	e.mount()
-	if got := readdirNames(t, e.m("")); got != "a" {
+	if got := readdirNames(t, e.m("")); got != "a other1 other2 other3" {
 		t.Fatalf("root: %q", got)
 	}
 	if got := readdirNames(t, e.m("a/b/new")); got != "link" {
@@ -849,6 +853,7 @@ func TestRekeyUnplaced(t *testing.T) {
 	e.unmount()
 	e.move(copyCmd("cp", "-r", "--preserve=mode,ownership,timestamps"))
 	e.setJournal("")
+	e.cfg.Force = true // the cache has only files that backing does not
 	e.mount()
 	es, err := os.ReadDir(filepath.Join(e.cache, "unplaced"))
 	must(t, err)

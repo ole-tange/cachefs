@@ -385,7 +385,7 @@ const maxLogged = 100
 func (fs *FS) compareHeld(h *hold) error {
 	if h.OtherBacking {
 		// New files in the root would fit any directory.
-		names, err := os.ReadDir(fs.backing)
+		names, err := os.ReadDir(fs.bpath(""))
 		if err == nil && len(names) == 0 {
 			err = errors.New("it is another directory than before, and empty: is it mounted?")
 		}

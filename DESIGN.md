@@ -1100,6 +1100,44 @@ second as the cache last saw the file or directory, if the size is the same.
 
 `--offline` turns the check off, so the cache is used without asking backing.
 
+### Wrong backing
+
+Mounting a cache on another directory would empty it, and could write pending
+changes over files of the same name. On file systems without birth times (sshfs)
+nothing in backing tells which directory it is, and nothing is written there to
+mark it. So the cache itself is the witness (`here.go`). Before a mount changes
+anything in the cache, except to finish a rekey that was cut off, it looks up a
+sample of `cache/data` in backing:
+
+* The sample is up to 64 entries, from the first 20,000 found from the root down,
+  in random order and spread over the directories. Files with content and symlinks
+  come first. Paths go through `ToBacking`; what is only in the cache yet is left
+  out. The first 16 are mostly enough, so it costs few round trips.
+* At least half must be there, and at least one file or symlink must be unchanged:
+  same size and mtime (whole seconds), as in the cache file or as in its snapshot,
+  or the same target. Inode numbers, ctime and the path of backing do not count.
+* Empty files and directories only count as being there. If there is nothing else,
+  that is enough. The same goes for files with pending changes that are neither as
+  before nor as now (an upload may have been cut off); then the changes are held
+  (*Held changes*) until they are compared.
+* If backing has nothing the cache knows of, because it was empty, but there are
+  pending changes, it is refused when it now has only unknown names.
+* An error other than a missing file refuses the mount.
+
+With `--force` a backing that fails counts as another one (*Restored backing*), so
+the pending changes are held.
+
+While mounted, `bpath`, which makes every path in backing, asks for the mount
+number and device of backing first (`statx` with `AT_STATX_DONT_SYNC`, so no
+server is asked). If they differ from those at the check, the check is made
+again. If it fails, `bpath` returns a path that gives `ENAMETOOLONG`: a path below
+the wrong directory would give `ENOENT`, which means that a file was deleted. A
+failed check is repeated after 5 s at the earliest. An unmount between `bpath` and
+the system call is not seen, except that an upload to a missing file looks again.
+
+Not noticed: a copy with the same times, and another directory where at least half
+of the names are the same and one file is.
+
 ### Near-line
 
 `--nearline` puts cachefs in front of disks that spin down. Backing counts as
@@ -1119,7 +1157,7 @@ unless paused, every record in the journal is made due at once (as by
 `flush`), so all changes are written while the disks spin. While awake,
 records follow `--flush-delay` as usual, and each record the flusher finishes
 keeps backing awake. `sync` writes at once, as always. Not avoided: the
-`stat` of the backing root at mount and `statfs` (at most every 30 s), which
+check at mount (*Wrong backing*) and `statfs` (at most every 30 s), which
 normally need no disk access. `status` shows `nearline` (asleep, or how long
 it is still awake) and `nearline_wakes`.
 

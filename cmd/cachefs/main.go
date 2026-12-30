@@ -57,7 +57,7 @@ func main() {
 		paused     = flag.Bool("paused", false, "start with writing to BACKING paused (also: touch MOUNT/.cachefs/pause)")
 		version    = flag.Bool("version", false, "print the version and exit")
 		slowFlush  = flag.Bool("debug-slow-flush", false, "debug: apply at most ~30 operations per second to BACKING")
-		force      = flag.Bool("force", false, "mount although the journal in CACHE is damaged: what can be read of it is used, and nothing is written to BACKING before touch MOUNT/.cachefs/resume")
+		force      = flag.Bool("force", false, "mount although BACKING does not look like the directory that CACHE belongs to (then changes from before are only written if they fit), or the journal in CACHE is damaged (what can be read of it is used, and nothing is written to BACKING before touch MOUNT/.cachefs/resume)")
 		resume     = flag.Bool("resume", false, "clear a pause kept from an earlier mount")
 	)
 	flag.Usage = func() {

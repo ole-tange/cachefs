@@ -409,7 +409,7 @@ func (cfs *FS) Status() string {
 	}
 	head := cfs.j.Head()
 	held := cfs.hold.Load()
-	flushing := n > 0 && held == nil && (cfs.forceFlush.Load() > 0 || head != nil && head.Seq <= cfs.flushUntil.Load() ||
+	flushing := n > 0 && held == nil && cfs.backingHere() && (cfs.forceFlush.Load() > 0 || head != nil && head.Seq <= cfs.flushUntil.Load() ||
 		!cfs.paused.Load() && cfs.backingAwake() && age >= cfs.cfg.FlushDelay.Seconds())
 	var b strings.Builder
 	p := func(k string, v any) { fmt.Fprintf(&b, "%-20s %v\n", k, v) }
@@ -421,6 +421,9 @@ func (cfs *FS) Status() string {
 			s += "; " + howToRelease
 		}
 		p("held", s)
+	}
+	if a := cfs.away.Load(); a != nil {
+		p("backing_gone", a.why)
 	}
 	if lost := lostFiles(cfs.cfg.CacheDir); len(lost) > 0 {
 		p("lost_changes", fmt.Sprintf("set aside by cachefs fsck: see list.txt in %s, and remove it when it is not needed", strings.Join(lost, " and ")))

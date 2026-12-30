@@ -62,8 +62,11 @@ func (fs *FS) flushLoop() {
 				return
 			default:
 			}
-			fs.checkHeld()
-			r = fs.j.Next(jobs*64, eligible)
+			r = nil
+			if fs.j.PendingCount() == 0 || fs.backingHere() {
+				fs.checkHeld()
+				r = fs.j.Next(jobs*64, eligible)
+			}
 			if r != nil {
 				break
 			}
@@ -711,6 +714,10 @@ func (fs *FS) upload(r *Record) error {
 	bfd, err := unix.Open(fs.bpath(r.P), unix.O_WRONLY|unix.O_CLOEXEC|unix.O_NOFOLLOW, 0)
 	if err != nil {
 		if errnoOf(err) == unix.ENOENT {
+			if !fs.backingHere() {
+				// It went away just now.
+				return fmt.Errorf("backing is gone; %w", errHeld)
+			}
 			fs.log.Printf("flush: data: backing file missing, skipped: %s", logName(r.P))
 			return nil
 		}
@@ -894,12 +901,15 @@ func (fs *FS) SyncAll(timeout time.Duration) error {
 		if h := fs.hold.Load(); h.decided() {
 			return fmt.Errorf("%v; %s", h, howToRelease)
 		}
+		if a := fs.away.Load(); a != nil {
+			return fmt.Errorf("nothing is written to backing: %s", a.why)
+		}
 		if time.Now().After(deadline) {
 			return fmt.Errorf("timeout, %d operations pending", fs.j.PendingCount())
 		}
 		fs.j.WaitChange(200 * time.Millisecond)
 	}
-	fd, err := unix.Open(fs.backing, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	fd, err := unix.Open(fs.bpath(""), unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
 	if err != nil {
 		return err
 	}

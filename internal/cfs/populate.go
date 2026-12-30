@@ -163,7 +163,7 @@ func (fs *FS) listDir(j *listJob, ino uint64, rel string) syscall.Errno {
 			defer l.Unlock()
 			return errnoOf(fs.setListed(rel))
 		}
-		return errnoOf(err)
+		return fs.backingErrno(err)
 	}
 	defer d.Close()
 	missing := func(name string) bool {
@@ -211,7 +211,7 @@ func (fs *FS) listDir(j *listJob, ino uint64, rel string) syscall.Errno {
 			for i, name := range batch {
 				j.seen.Add(1)
 				if errs[i] != nil {
-					if e := errnoOf(errs[i]); e != syscall.ENOENT {
+					if e := fs.backingErrno(errs[i]); e != syscall.ENOENT {
 						l.Unlock()
 						return e
 					}
@@ -302,7 +302,7 @@ func (fs *FS) lookupEntry(dirIno uint64, rel, name string) syscall.Errno {
 func (fs *FS) placeholder(rel, brel, name string) syscall.Errno {
 	var st unix.Stat_t
 	if err := unix.Lstat(fs.bpath(joinPath(brel, name)), &st); err != nil {
-		return errnoOf(err)
+		return fs.backingErrno(err)
 	}
 	return fs.placeholderStat(rel, brel, name, &st)
 }

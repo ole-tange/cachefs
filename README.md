@@ -102,7 +102,7 @@ A boolean option is turned on with `--name` and off with `--name=false`
 | `--flush-jobs` | `8` | how many independent operations are written to BACKING at a time |
 | `--debug-slow-flush` | `false` | debug: sleep 1/30 s before each operation, so the flusher lags behind |
 | `--paused` / `--resume` | | start paused / clear a saved pause (not held changes, see *Moving the cache*) |
-| `--force` | `false` | mount although the journal in CACHE is damaged (see *Damaged cache*) |
+| `--force` | `false` | mount although BACKING looks like another directory than before (see *Wrong backing*), or the journal in CACHE is damaged (see *Damaged cache*) |
 | `--offline` | `false` | do not check cached files against BACKING after mount |
 | `--nearline` | `false` | for disks that spin down: touch BACKING only for what is not cached, and then write all pending changes (see below) |
 | `--nearline-awake` | `1m` | near-line: how long BACKING counts as awake after it was touched |
@@ -128,6 +128,38 @@ The default block of 1 MiB takes about 2 s on a BACKING at 500 KB/s
 (e.g. sshfs over a long link), which works well. On a much slower
 BACKING (say 500 kbit/s, where 1 MiB takes about 17 s) a smaller block
 size, e.g. `--block-size 128K`, makes reads that are not cached wait less.
+
+## Wrong backing
+
+A cache belongs to one BACKING. Before cachefs mounts, it looks up at most 64 of
+the files and directories that the cache knows in BACKING, and mounts only if
+
+* at least half of them are there, and
+* at least one file is unchanged (size and mtime; the target of a symlink).
+
+So a wrong directory is refused, and so is the empty directory that is left when
+sshfs, NFS or a disk is not mounted. Neither the cache nor BACKING is changed:
+
+```
+"/mnt/srv" does not look like the directory that this cache belongs to: 16 of 16 files and directories that the cache knows are gone (one: "doc/a.txt"). Is it the right one, and mounted?
+```
+
+It does not matter what path BACKING has or what file system it is on, and
+nothing is written to BACKING to recognize it. A copy with the same times
+(`rsync -a`) therefore counts as the same directory. If the cache knows no files
+with content, only the names count, and an empty cache fits any directory.
+
+If it is right although so much has changed, use `--force`. Then cached data that
+does not fit is dropped. Changes that were not written yet are compared with
+BACKING one by one, and if any does not fit, nothing is written before you touch
+`.cachefs/resume`. Do not make `--force` a habit: it turns the check off.
+
+The same check is made if something else is mounted on BACKING, or it is
+unmounted, while cachefs runs. Until the right directory is back, what is not
+cached gives an I/O error, changes are kept in the cache, and `.cachefs/status`
+has a line `backing_gone`. When it is mounted again, cachefs goes on by itself.
+
+With `--offline` there is no check, and with `--nearline` it may spin up the disk.
 
 ## Near-line: disks that spin down
 
