@@ -271,8 +271,8 @@ run and with what answer. (Before version 20261261 reading them triggered them.)
 ### Which files are completely in the cache
 
 `.cachefs/full/` has the same directories as the mount, but only the files that
-can be read to the end without BACKING, and only the directories that have such
-files:
+can be read to the end without BACKING. A directory without such files is empty,
+and one that was never looked at in the mount may be missing:
 
 ```
 ls MOUNTPOINT/.cachefs/full/films/           # what can be seen without the network
@@ -281,10 +281,8 @@ mpv MOUNTPOINT/.cachefs/full/films/foo.mov   # the files can be read there, too
 ```
 
 Nothing in it can be changed. It takes no space, and is always up to date: each
-listing looks at what is cached at that moment. Only if it takes long to find out
-which directories have full files (many files), that is remembered for ten times as
-long, at most a minute. Listing it never reads from BACKING. Files without cached
-data, such as empty files, are not in it.
+listing looks at what is cached at that moment. Listing it never reads from
+BACKING. Files without cached data, such as empty files, are not in it.
 
 It is no promise for later: a file in it can be evicted when the space is needed.
 
