@@ -84,7 +84,6 @@ func TestJournalEachByte(t *testing.T) {
 	e := pendingCache(t)
 	manifest, err := os.ReadFile(e.file("manifest"))
 	must(t, err)
-	must(t, os.WriteFile(e.file("journal.pos"), []byte(sealNum(0, " ")+"\n"), 0600))
 	for _, clean := range []bool{true, false} {
 		for _, name := range []string{"journal", "journal.pos"} {
 			good, err := os.ReadFile(e.file(name))
@@ -117,7 +116,6 @@ func (e *env) unspoiled(manifest []byte) {
 	t := e.t
 	t.Helper()
 	must(t, os.WriteFile(e.file("manifest"), manifest, 0600))
-	os.Remove(e.file("journal.pos"))
 	e.mount()
 	if h := e.fs.hold.Load(); h != nil {
 		t.Fatal(h)

@@ -523,7 +523,12 @@ cache fetch stale data beyond the new size. A partial last block becomes dirty
 Namespace operations (mkdir, create/mknod, symlink, link, unlink, rmdir, rename,
 chmod, chown, utimes, setxattr, removexattr) are done in `cache/data` and
 written to the journal under the same lock, so the journal's order is the
-cache's order.
+cache's order. The space for the record is allocated before the cache is changed.
+If there is none (disk full), the operation fails and changes nothing. It is
+allocated 128 KiB at a time beyond the end of the journal, which keeps its size:
+so files can still be removed on a full disk. If writing the line fails all the
+same, the record is kept in memory and flushed, the line is written before the
+next one, and until then `fsync` and `sync` are errors.
 
 ### Checksums of the journal
 
@@ -642,6 +647,14 @@ done, and `journal.pos` is updated. A record done out of order is noted in
 `journal.done`, so it is not run again after a restart, and the path
 translation skips it (it is already in backing). When everything is done,
 `journal` and `journal.done` are emptied.
+
+Until one of these files has it that a record is done, the records after it about
+the same names or file wait. Else a crash could make the record run again on what
+they made: `log` → `log.1` would move the new `log` over `log.1`. `journal.pos`
+is replaced by a new file. If the disk has no space or inode for that, it is
+written in place (one write of about 20 bytes). If that fails too, it is tried
+again, and `sync` is an error after 5 s. `sync` ends with an fsync of
+`journal.pos`: a power failure after it makes nothing run again.
 
 A record that fails in backing (e.g. the network is gone) is retried after a
 backoff (shared by the workers: doubles from 1 s up to just over a minute,
@@ -1653,7 +1666,7 @@ read earlier, writes ahead of a stream, the rate cap and the control file.
   changed, also clean blocks. After `resume` they are written to backing, where
   they already are.
 * **After a power failure** that loses the last writes of `journal.pos` and
-  `journal.done`, operations are done again. If a file was removed and made anew
+  `journal.done`, operations since the last `sync` are done again. If a file was removed and made anew
   under the same name meanwhile, blocks that were uploaded before the failure can
   be zeros in backing.
 * **sshfs and hard links:** sshfs shows each name as its own inode with its own

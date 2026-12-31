@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"golang.org/x/sys/unix"
 )
@@ -289,4 +290,102 @@ func TestJournalWriteError(t *testing.T) {
 	journalWrite = (*os.File).Write
 	e.sync()
 	same(t, "backing", describe(t, e.back), describe(t, e.mnt))
+}
+
+// A log is moved away and made anew, and that gets to backing on a full
+// disk. After a crash it is not done again: that would move the new log
+// over the old one.
+func TestNothingReplayedAfterFullDisk(t *testing.T) {
+	e := newSmallEnv(t, Config{}, "size=2m")
+	e.mount()
+	must(t, os.WriteFile(e.m("log"), []byte("the old log"), 0644))
+	e.sync()
+	must(t, os.Rename(e.m("log"), e.m("log.1")))
+	must(t, os.WriteFile(e.m("log"), []byte("the new log"), 0644))
+	e.fillDisk()
+	e.sync()
+	e.backingIs("log", []byte("the new log"))
+	e.killed()
+	e.emptyDisk()
+	e.mount()
+	e.sync()
+	e.backingIs("log", []byte("the new log"))
+	e.backingIs("log.1", []byte("the old log"))
+}
+
+// While it cannot be written down that a record is applied, no other about
+// the same names starts, and a sync is an error.
+func TestAppliedRecordNotNoted(t *testing.T) {
+	d := t.TempDir()
+	j := openTestJournal(t, d)
+	block := func(d string) {
+		for _, n := range []string{"journal.pos", "journal.done"} {
+			os.Remove(filepath.Join(d, n))
+			must(t, os.MkdirAll(filepath.Join(d, n, "x"), 0700))
+		}
+	}
+	unblock := func(d string) {
+		for _, n := range []string{"journal.pos", "journal.done"} {
+			must(t, os.RemoveAll(filepath.Join(d, n)))
+		}
+	}
+	next := func(want string) *Record {
+		t.Helper()
+		r := j.Next(64, func(*Record) bool { return true })
+		got := "none"
+		if r != nil {
+			got = r.Op + " " + r.P
+		}
+		if got != want {
+			t.Fatalf("next is %s, want %s", got, want)
+		}
+		return r
+	}
+	// Two names swap the file: no compaction.
+	appendAll(t, j, unlink("a", 1), rename("b", "a", 2), mknod("b", 3), unlink("c", 4), unlink("d", 5))
+	block(d)
+	if j.Done(next("unlink a"), nil, 0) == nil {
+		t.Error("no error")
+	}
+	r := next("unlink c") // the rename must wait
+	if err := j.Done(r, nil, 0); err != nil {
+		t.Errorf("a second message: %v", err)
+	}
+	if j.PosError(0) == nil || j.PosError(time.Hour) != nil {
+		t.Errorf("%v %v", j.PosError(0), j.PosError(time.Hour))
+	}
+	r = next("unlink d")
+	next("none")
+	unblock(d)
+	time.Sleep(110 * time.Millisecond)
+	must(t, j.Done(next("rename b"), nil, 0))
+	if err := j.PosError(0); err != nil {
+		t.Error(err)
+	}
+	next("mknod b")
+	l, err := loadJournal(d)
+	must(t, err)
+	wantOps(t, l, "mknod b", "unlink d")
+	must(t, j.Done(r, nil, 0))
+	l, err = loadJournal(d)
+	must(t, err)
+	wantOps(t, l, "mknod b")
+
+	// And in a mount.
+	defer func(d time.Duration) { posWait = d }(posWait)
+	posWait = 100 * time.Millisecond
+	e := newEnv(t, Config{})
+	must(t, os.WriteFile(e.b("log"), []byte("the old log"), 0644))
+	e.mount()
+	os.ReadDir(e.mnt)
+	block(e.cache)
+	must(t, os.Rename(e.m("log"), e.m("log.1")))
+	must(t, os.WriteFile(e.m("log"), []byte("the new log"), 0644))
+	if s := e.ctl("sync"); !strings.Contains(s, "cannot be written down") {
+		t.Errorf("sync: %q", s)
+	}
+	unblock(e.cache)
+	e.sync()
+	e.backingIs("log", []byte("the new log"))
+	e.backingIs("log.1", []byte("the old log"))
 }

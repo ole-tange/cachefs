@@ -182,6 +182,13 @@ type Journal struct {
 	torn  bool
 	late  [][]byte
 	room  int64
+
+	// unnoted: applied records of which the disk does not have that yet. It
+	// was last tried at noteTry. posErr: why journal.pos cannot be written,
+	// since posFailed.
+	unnoted            []*Record
+	posErr             error
+	posFailed, noteTry time.Time
 }
 
 // OpenJournal loads the journal in dir and makes it ready for appending.
@@ -206,6 +213,10 @@ func OpenJournal(dir string) (*Journal, error) {
 	j.f, err = os.OpenFile(j.path, os.O_WRONLY|os.O_APPEND, 0600)
 	if err != nil {
 		return nil, err
+	}
+	if !pathExists(j.posPath) {
+		// So that it has its place on a disk that gets full.
+		j.writePos(j.applied)
 	}
 	j.allocate(journalRoom)
 	return j, nil
@@ -1055,11 +1066,15 @@ var journalWrite = (*os.File).Write
 // not waiting for a retry, eligible (flush delay, pause), and touches
 // no path that an older record not yet applied touches, nor one a
 // reader uses. It is marked running. Only the first window records are
-// considered. nil if there is none.
+// considered. nil if there is none. A record that is applied, but not on
+// disk as such, counts as one that is not (Done).
 func (j *Journal) Next(window int, eligible func(*Record) bool) *Record {
 	j.mu.Lock()
 	defer j.mu.Unlock()
 	now := time.Now()
+	if (j.posErr != nil || len(j.unnoted) > 0) && now.Sub(j.noteTry) > 100*time.Millisecond {
+		j.note()
+	}
 	var blockers []string
 	// Records about one object go in journal order even under
 	// different names (hard links): two uploads of one file must not
@@ -1083,6 +1098,9 @@ func (j *Journal) Next(window int, eligible func(*Record) bool) *Record {
 		}
 		switch r.state {
 		case recApplied:
+			if slices.Contains(j.unnoted, r) {
+				block(r)
+			}
 			continue
 		case recRunning:
 			block(r)
@@ -1127,6 +1145,11 @@ func (j *Journal) Next(window int, eligible func(*Record) bool) *Record {
 // Done ends a Next. On success the record counts as applied; records
 // are popped from the head as soon as all older ones are applied. On
 // failure it becomes idle again and is retried after backoff.
+//
+// Until the disk has it that a record is applied, no other about the same
+// names or file may start: after a crash it is applied again, and must not
+// find what the other one made. An error says that this waits now; Next tries
+// again.
 func (j *Journal) Done(r *Record, err error, backoff time.Duration) error {
 	j.mu.Lock()
 	defer j.mu.Unlock()
@@ -1138,26 +1161,84 @@ func (j *Journal) Done(r *Record, err error, backoff time.Duration) error {
 		return nil
 	}
 	r.state = recApplied
+	j.unnoted = append(j.unnoted, r)
 	defer j.writes.Add(1)
-	if len(j.pending) == 0 || j.pending[0] != r {
-		// Out of order: remember it in case we restart before the
-		// older records are done.
-		if j.doneF == nil {
-			f, err := os.OpenFile(j.donePath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
-			if err != nil {
-				return err
+	failing := j.posErr != nil || len(j.unnoted) > 1
+	if err := j.note(); !failing {
+		return err
+	}
+	return nil
+}
+
+// note notes on disk which records are applied, and pops those from the head.
+// Caller holds j.mu.
+func (j *Journal) note() error {
+	j.noteTry = time.Now()
+	err := j.noteHead()
+	if err != nil && j.posErr == nil {
+		j.posFailed = j.noteTry
+	}
+	j.posErr = err
+	// Out of order, or journal.pos cannot be written: remember them in case
+	// we restart before the older records are done.
+	for len(j.unnoted) > 0 {
+		if r := j.unnoted[0]; r.Seq > j.applied {
+			if e := j.noteDone(r); e != nil {
+				err = errors.Join(err, e)
+				break
 			}
-			j.doneF = f
 		}
-		if _, err := fmt.Fprintln(j.doneF, sealNum(r.Seq, ":")); err != nil {
+		j.unnoted = j.unnoted[1:]
+	}
+	return err
+}
+
+// PosError returns why journal.pos cannot be written, if that has been so
+// for at least d. The journal does not get empty then.
+func (j *Journal) PosError(d time.Duration) error {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	if j.posErr == nil || time.Since(j.posFailed) < d {
+		return nil
+	}
+	defer j.cond.Broadcast()
+	j.note() // it may be fine by now
+	return j.posErr
+}
+
+func (j *Journal) noteDone(r *Record) error {
+	if j.doneF == nil {
+		f, err := os.OpenFile(j.donePath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
+		if err != nil {
 			return err
 		}
+		j.doneF = f
 	}
-	popped := false
-	for len(j.pending) > 0 && j.pending[0].state == recApplied {
-		h := j.pending[0]
-		j.pending[0] = nil
-		j.pending = j.pending[1:]
+	st, err := j.doneF.Stat()
+	if err != nil {
+		return err
+	}
+	if _, err := fmt.Fprintln(j.doneF, sealNum(r.Seq, ":")); err != nil {
+		j.doneF.Truncate(st.Size()) // no half lines
+		return err
+	}
+	return nil
+}
+
+// noteHead pops the applied records at the head, after it has written the
+// number of the last one to journal.pos.
+func (j *Journal) noteHead() error {
+	n := 0
+	for n < len(j.pending) && j.pending[n].state == recApplied {
+		n++
+	}
+	if n == 0 {
+		return nil
+	}
+	if err := j.writePos(j.pending[n-1].Seq); err != nil {
+		return err
+	}
+	for _, h := range j.pending[:n] {
 		if h.Op == OpRename {
 			j.renames--
 		}
@@ -1167,17 +1248,12 @@ func (j *Journal) Done(r *Record, err error, backoff time.Duration) error {
 			}
 		}
 		j.applied = h.Seq
-		popped = true
 	}
-	if !popped {
-		return nil
-	}
-	if err := writeFileAtomic(j.posPath, []byte(sealNum(j.applied, " ")+"\n")); err != nil {
-		return err
-	}
+	clear(j.pending[:n])
+	j.pending = j.pending[n:]
 	if len(j.pending) == 0 {
 		// Everything is applied; start over with empty files.
-		j.late = nil
+		j.late, j.unnoted = nil, nil
 		if err := j.f.Truncate(0); err != nil {
 			return err
 		}
@@ -1190,6 +1266,43 @@ func (j *Journal) Done(r *Record, err error, backoff time.Duration) error {
 		j.pending = nil
 	}
 	return nil
+}
+
+// writePos writes journal.pos: all records up to seq are applied.
+func (j *Journal) writePos(seq uint64) error {
+	b := []byte(sealNum(seq, " ") + "\n")
+	err := writeFileAtomic(j.posPath, b)
+	if err == nil {
+		return nil
+	}
+	// There is no space, or no inode, for a new file. The old one has its
+	// block, and one write of so few bytes is not torn.
+	f, e := os.OpenFile(j.posPath, os.O_WRONLY, 0600)
+	if e != nil {
+		return err
+	}
+	defer f.Close()
+	if _, err := f.WriteAt(b, 0); err != nil {
+		return err
+	}
+	return f.Truncate(int64(len(b)))
+}
+
+// SyncDone makes journal.pos durable. Until then, a power failure can make
+// cachefs apply records again.
+func (j *Journal) SyncDone() error {
+	f, err := os.Open(j.posPath)
+	if os.IsNotExist(err) {
+		return nil // no record was ever applied
+	} else if err != nil {
+		return err
+	}
+	err = f.Sync()
+	f.Close()
+	if err != nil {
+		return err
+	}
+	return syncDir(filepath.Dir(j.posPath))
 }
 
 // Running returns the number of records being applied.
