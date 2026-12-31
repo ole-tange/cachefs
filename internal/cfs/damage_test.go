@@ -321,6 +321,12 @@ func (e *env) killed() {
 	e.fs.wg.Wait()
 	e.fs.pf.shutdown()
 	e.fs.j.Close()
+	for _, st := range e.fs.states {
+		unix.Close(st.fd)
+		if st.bfd >= 0 {
+			unix.Close(st.bfd)
+		}
+	}
 	e.srv, e.fs = nil, nil
 }
 

@@ -145,14 +145,51 @@ func (fs *FS) writeIdentity() error {
 	id.Version = identityVersion
 	id.Session = fmt.Sprintf("%016x", newGen())
 	p := fs.identityPath()
+	// Later than that of the file it replaces, see touchIdentity.
+	if fi, err := os.Stat(p); err == nil {
+		fs.idStamp = max(fs.idStamp, fi.ModTime().UnixNano())
+	}
 	tmp := p + ".tmp"
 	os.Remove(tmp)
 	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
-	if err != nil {
+	if err == nil {
+		defer f.Close()
+		err = fs.putIdentity(f)
+	}
+	switch {
+	case err == nil:
+		if err := os.Rename(tmp, p); err != nil {
+			return err
+		}
+	case isFull(err):
+		// The old file has its block. If the power fails here, the next mount
+		// finds no good identity file, and looks at the links instead.
+		os.Remove(tmp)
+		var e error
+		if f, e = os.OpenFile(p, os.O_WRONLY, 0600); e != nil {
+			return err
+		}
+		defer f.Close()
+		if err := fs.putIdentity(f); err != nil {
+			return err
+		}
+	default:
 		return err
 	}
-	defer f.Close()
-	if id.Self, err = idOf(tmp); err != nil {
+	if err := fs.stampIdentity(); err != nil {
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		return err
+	}
+	return syncDir(fs.cfg.CacheDir)
+}
+
+// putIdentity makes fs.ident the content of f, which is or gets to be
+// CACHE/identity.
+func (fs *FS) putIdentity(f *os.File) (err error) {
+	id := &fs.ident
+	if id.Self, err = idOf(f.Name()); err != nil {
 		return err
 	}
 	if id.Data, err = idOf(fs.dataDir); err != nil {
@@ -165,26 +202,14 @@ func (fs *FS) writeIdentity() error {
 	if err != nil {
 		return err
 	}
-	if _, err := f.Write(append(b, '\n')); err != nil {
+	b = append(b, '\n')
+	if _, err := f.WriteAt(b, 0); err != nil {
 		return err
 	}
-	if err := f.Sync(); err != nil {
+	if err := f.Truncate(int64(len(b))); err != nil {
 		return err
 	}
-	// Later than that of the file it replaces, see touchIdentity.
-	if fi, err := os.Stat(p); err == nil {
-		fs.idStamp = max(fs.idStamp, fi.ModTime().UnixNano())
-	}
-	if err := os.Rename(tmp, p); err != nil {
-		return err
-	}
-	if err := fs.stampIdentity(); err != nil {
-		return err
-	}
-	if err := f.Sync(); err != nil {
-		return err
-	}
-	return syncDir(fs.cfg.CacheDir)
+	return f.Sync()
 }
 
 // stampIdentity gives the identity file the time now as mtime, or the

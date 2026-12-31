@@ -445,7 +445,8 @@ chunks, not single blocks, and a read never goes beyond the window.
 * Client reads go first: they never wait for a worker, and while one fetches,
   workers hold back chunks whose deadline is more than 2 chunk times away.
 * Workers are started as needed, up to `jobs`, and exit after 5 s without
-  work. While the cache is over its capacity, prefetch waits for the evicter.
+  work. While the cache is over its capacity, or its disk has little space,
+  prefetch waits for the evicter.
 * `rate` caps all prefetch (not client reads): each prefetch read reserves its
   transfer time at the cap before it starts, and the window and chunks are
   planned with the cap as the bandwidth.
@@ -515,6 +516,15 @@ is not known: then nothing is uploaded, and the log says so. Writes to an `O_APP
 offset, as the kernel's idea of the size may be stale if the file was changed
 in backing before `open`.
 
+The space for blocks that are not cached is allocated before data is written to
+them, both for a write and for a fetch. So a full disk does not stop the write
+halfway, and if cachefs is killed there, the space counts as a hole. If data
+still cannot be written, or only a part of it (a short write), what is in blocks
+that were not cached is removed again. Such a block never counts as cached or
+changed with only a part of its data: the rest would be uploaded as zeros. The
+client gets the number of bytes that are kept, or the error. Cached blocks stay
+as they are.
+
 `truncate` lowers `backingSize` if the file becomes shorter than it, and the
 meta file is written and fsynced right away, so a crash can never make the
 cache fetch stale data beyond the new size. A partial last block becomes dirty
@@ -523,7 +533,12 @@ cache fetch stale data beyond the new size. A partial last block becomes dirty
 Namespace operations (mkdir, create/mknod, symlink, link, unlink, rmdir, rename,
 chmod, chown, utimes, setxattr, removexattr) are done in `cache/data` and
 written to the journal under the same lock, so the journal's order is the
-cache's order.
+cache's order. The space for the record is allocated before the cache is changed.
+If there is none (disk full), the operation fails and changes nothing. It is
+allocated 128 KiB at a time beyond the end of the journal, which keeps its size:
+so files can still be removed on a full disk. If writing the line fails all the
+same, the record is kept in memory and flushed, the line is written before the
+next one, and until then `fsync` and `sync` are errors.
 
 ### Checksums of the journal
 
@@ -643,6 +658,14 @@ done, and `journal.pos` is updated. A record done out of order is noted in
 translation skips it (it is already in backing). When everything is done,
 `journal` and `journal.done` are emptied.
 
+Until one of these files has it that a record is done, the records after it about
+the same names or file wait. Else a crash could make the record run again on what
+they made: `log` → `log.1` would move the new `log` over `log.1`. `journal.pos`
+is replaced by a new file. If the disk has no space or inode for that, it is
+written in place (one write of about 20 bytes). If that fails too, it is tried
+again, and `sync` is an error after 5 s. `sync` ends with an fsync of
+`journal.pos`: a power failure after it makes nothing run again.
+
 A record that fails in backing (e.g. the network is gone) is retried after a
 backoff (shared by the workers: doubles from 1 s up to just over a minute,
 reset on success). The error is logged and shown in `status`. Records tolerate
@@ -741,6 +764,11 @@ Each call is a round trip over a network, so the flusher saves where it can:
 * `fsync` on a file: data and meta file are fsynced, and the journal is
   fsynced. The data is then safe locally – not in backing. `fsync` on a
   directory fsyncs the journal.
+* If the cache disk does not take the data (`EIO`, a thin volume that is full), the
+  kernel says so once, and calls it written from then on. The checkpoint may be the
+  one that is told. So the error stays with the file, and each `fsync` of it is an
+  error until backing has all its changes. If the journal is hit, the next `fsync`
+  writes it to a new file first.
 * Checkpoint every 2 seconds: meta files are written after the corresponding
   data has been `fdatasync`ed, and the journal is fsynced. So a meta file never
   claims a block is cached if its data could be lost.
@@ -1415,8 +1443,8 @@ them as they are. With `--nearline` it waits until backing is awake, or until a
 ## Eviction
 
 The cache is kept below `--cache-size`. That is a size (`1M`, `0.1G`, `0.01T`)
-or a percentage (default `50%`) of the free space in CACHE plus what is
-already cached. So an empty cache gets half the free space, and on a full disk
+or a percentage (default `50%`) of the free space in CACHE, without what is kept
+free (see *Space on the disk of the cache*), plus what is already cached. So an empty cache gets half the free space, and on a full disk
 the cache shrinks to half of what it holds. A percentage is recomputed every
 minute; when it falls, the evicter runs at once. It is checked every half second, and at
 once when a fetch takes the cache over the limit; then data is removed until
@@ -1445,6 +1473,64 @@ stream reads its prefetch before it would be evicted. Prefetched blocks evicted
 unread are counted in `prefetch_wasted_bytes` and halve the window cap of their
 stream.
 
+## Space on the disk of the cache
+
+Without space on its disk cachefs cannot write the journal, `journal.pos` and the
+meta files. Then no change gets safely to backing, so no block becomes clean, and
+nothing can be evicted. Therefore some space is kept free, the reserve R
+(`--keep-free`, `space.go`). A percentage p of what is cached gives
+
+    R = min(max(p × cached, 64 MiB), 1 GiB, size of the disk / 16)
+
+and a size is taken as it is given. Others may fill the disk as well, so the limits
+are about the space that is free now (`statfs`), not about what cachefs uses:
+
+| Free | |
+|---|---|
+| less than 2R (R + 1 GiB if R is larger) | prefetch stops. The evicter removes clean blocks, whatever `--cache-size` says, until there is 1/16 more than that |
+| less than R | what is read is not stored: the client gets it from backing. A write to blocks that are not cached waits for space, or fails with `ENOSPC` |
+| less than R/2, or fewer than 100 inodes | names cannot be made (create, mkdir, mknod, symlink, link), and xattrs not set |
+
+Removing, renaming, truncating, listing, fsync, the flusher and all that cachefs
+writes for itself may use the rest. Writes to cached blocks need no space and go on.
+On a file system that copies on write (btrfs, xfs with reflinks) they may need
+some, and then the error of the write counts.
+
+Nothing is allocated for the reserve, so others can use it. An `ENOSPC` or
+`EDQUOT` that is seen counts as less than R/2 for 5 s, or until space was made: quotas
+are not in what `statfs` says. It also makes the evicter remove R, or at least one
+extent. That is all that happens with `--keep-free 0`.
+
+`statfs` is asked again when its answer is older than 100 times what the call took
+(1 ms to 1 s), and always before something fails. What was written since then, and
+what is being written, is taken from it, so many clients at the same time do not
+pass R together.
+
+**Waiting** (`waitSpace`). The client holds no locks of cachefs. It waits for the
+evicter, and has the flusher write all changes at once, without the flush delay and
+also in near-line mode: when they are in backing, their blocks are clean and can go.
+It gets `ENOSPC` at once if nothing can help: no clean blocks, and no changes that
+may be written (none, paused, held, or something else mounted on backing). It gets it
+after 10 s in which no space was made, or 10 min in all; the kernel holds the lock of
+the directory while a name is made, so there it is 10 s in all. When one client has
+waited in vain, the others do not wait for the next 5 s unless space is made. A
+signal ends the wait.
+
+**Another program fills the disk.** All clean data can go, but no changes, and then
+the evicter stops until there are new clean blocks. If 256 MiB (and four times what
+is missing) are evicted and no more is free than before (a snapshot has the blocks,
+or the other program is as fast), it stops for a minute, and says so in the log.
+
+**On a full disk** nothing that was accepted is lost (see also *Writing and
+write-behind* and *Durability*):
+
+* The space for the record of an operation is allocated before the cache is changed,
+  and the space for data before it is written. If there is none, the operation fails.
+* A new meta file that cannot be written is removed. An empty one (from a power
+  failure or an older version) counts as one that was not written, not as damage.
+* A mount needs no space: if there is none for new files, the identity is written in
+  place, and the journal is continued as it is.
+
 ## The control directory `/.cachefs`
 
 Hidden in listings (the name can be changed with `--ctl-name`). Reading a
@@ -1458,7 +1544,7 @@ reading one tells what it does, and when it was last run and with what answer:
 | `flush` | Starts writing everything journalled so far, in the background; returns at once. Fails if the changes are held |
 | `pause` | Pauses writing to backing (kept across unmount/mount) |
 | `resume` | Resumes. Without a pause it releases held changes |
-| `status` | Version, pause, why changes are held (only if they are), why the cache was rekeyed at this mount (only if it was), flushing, pending operations and files, age, dirty/cached/fetched/uploaded bytes, prefetch counters, backing bandwidth and latency, active streams (one line each), evicted blocks, errors, blocks that did not fit their checksum, operation in progress with duration and upload progress, done/running/compacted operations, skipped uploads, inode changes in backing, operations per second |
+| `status` | Version, pause, why changes are held (only if they are), why the cache was rekeyed at this mount (only if it was), flushing, pending operations and files, age, dirty/cached/fetched/uploaded bytes, the free space, the reserve and whether space is `ok`, `low` (less than 2R) or `full` (no block fits above R), reads that were not stored, clients that got `ENOSPC`, prefetch counters, backing bandwidth and latency, active streams (one line each), evicted blocks, errors, blocks that did not fit their checksum, operation in progress with duration and upload progress, done/running/compacted operations, skipped uploads, inode changes in backing, operations per second |
 | `prefetch` | Prefetch settings, `key=value`; writable (see *Streaming and prefetch*) |
 | `version` | Version of the running cachefs |
 | `stacks` | Goroutine dump (for bug reports) |
@@ -1607,6 +1693,14 @@ bytes where a change is not seen are listed in the test. Random damage must not
 make it stop, hang or use much memory. All files, with their times and inodes, are
 compared before and after each run.
 
+The tests of a full disk (`enospc_test.go`, `space_test.go`) have the cache on a small
+tmpfs, or ext4 on a loop device, so they need root. They fill it, in the random test
+again and again, also with a file system that writes only a part or leaves zeros, and
+compare the mount, backing and what is there after a kill with a model. Others make
+the writes of the journal, `journal.pos` or the data fail. With a reserve they read and
+write more than the disk holds, check that what must be free always was, let another
+program fill it, and check that what cannot work fails at once.
+
 The prefetch tests replace the reads and opens of backing with a throttled
 version (a latency per call and one token bucket shared by all calls, so
 reading in parallel does not cheat). Unit tests feed the stream detection
@@ -1653,7 +1747,7 @@ read earlier, writes ahead of a stream, the rate cap and the control file.
   changed, also clean blocks. After `resume` they are written to backing, where
   they already are.
 * **After a power failure** that loses the last writes of `journal.pos` and
-  `journal.done`, operations are done again. If a file was removed and made anew
+  `journal.done`, operations since the last `sync` are done again. If a file was removed and made anew
   under the same name meanwhile, blocks that were uploaded before the failure can
   be zeros in backing.
 * **sshfs and hard links:** sshfs shows each name as its own inode with its own
@@ -1692,6 +1786,11 @@ read earlier, writes ahead of a stream, the rate cap and the control file.
   trees stay.
 * **Without hole punching** eviction cannot free space (logged). A fallback
   that throws out whole files is missing.
+* **The disk of the cache is completely full** (others have used the reserve too): a
+  directory that is not in the cache yet cannot be listed. A file can be removed until
+  the 128 KiB that the journal has allocated are used. The meta file of a file larger
+  than about 1 GiB is sometimes replaced as a whole, which needs space for a second
+  one; until there is, an upload of the file is not noted, and is done again.
 * **Namespace operations** are durable after the journal's fsync (at `fsync`
   and every 2 seconds), just as POSIX promises no more without fsync of the
   directory.

@@ -41,16 +41,31 @@ func (h *fileHandle) Read(ctx context.Context, dest []byte, off int64) (fuse.Rea
 		st.mu.Lock()
 		size := st.sizeLocked()
 		gen := st.evictGen
+		end := min(off+int64(len(dest)), size)
+		missing := st.missingLocked(off, end)
 		st.mu.Unlock()
 		if off >= size {
 			return fuse.ReadResultData(nil), 0
 		}
-		end := off + int64(len(dest))
-		if end > size {
-			end = size
+		space := &st.fs.space
+		room := missing == 0 || space.take(missing, spaceFull)
+		var waited time.Duration
+		var e syscall.Errno
+		if room {
+			waited, e = st.ensure(off, end)
+			st.fs.demandWaited(waited)
+			if missing > 0 {
+				space.drop(missing)
+			}
 		}
-		waited, e := st.ensure(off, end)
-		st.fs.demandWaited(waited)
+		if !room || space.sawFull(e) {
+			// No space to store it.
+			n, e := st.readDirect(dest, off)
+			if e != 0 {
+				return nil, e
+			}
+			return fuse.ReadResultData(dest[:n]), 0
+		}
 		if e == 0 {
 			e = st.checkRange(off, end)
 		}
@@ -111,13 +126,29 @@ func (st *fileState) evictedSinceLocked(gen uint64, off, end int64) bool {
 }
 
 func (h *fileHandle) Write(ctx context.Context, data []byte, off int64) (uint32, syscall.Errno) {
-	if h.appendMode {
-		h.st.mu.Lock()
-		off = h.st.sizeLocked()
-		h.st.mu.Unlock()
+	st := h.st
+	space := &st.fs.space
+	var w spaceWait
+	for {
+		st.mu.Lock()
+		if h.appendMode {
+			off = st.sizeLocked()
+		}
+		more := st.growthLocked(off, off+int64(len(data)))
+		st.mu.Unlock()
+		if more == 0 || space.take(more, spaceFull) {
+			n, e := st.write(data, off)
+			if more > 0 {
+				space.drop(more)
+			}
+			if n > 0 || !space.sawFull(e) {
+				return uint32(n), e
+			}
+		}
+		if e := st.fs.waitSpace(ctx, &w, more, spaceFull, spaceMax); e != 0 {
+			return 0, e
+		}
 	}
-	n, e := h.st.write(data, off)
-	return uint32(n), e
 }
 
 func (h *fileHandle) Flush(ctx context.Context) syscall.Errno { return 0 }
@@ -296,6 +327,78 @@ func (st *fileState) fetch(b0, b1 int64, prefetch bool) syscall.Errno {
 		return e
 	}
 	buf := make([]byte, end-start)
+	if e := st.readBacking(bfd, buf, start, prefetch); e != 0 {
+		return e
+	}
+
+	crcs := make([]uint32, b1-b0)
+	for i := range crcs {
+		if at := int64(i) * bs; at < int64(len(buf)) {
+			crcs[i] = dataCRC(buf[at:min(at+bs, int64(len(buf)))])
+		}
+	}
+
+	var bst unix.Stat_t
+	bstErr := unix.Fstat(bfd, &bst)
+
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if st.removed {
+		return 0
+	}
+	if err := st.materializeLocked(); err != nil {
+		return errnoOf(err)
+	}
+	// Not while changes are held: those of a file without a snapshot would
+	// seem to fit (hold.go).
+	if st.flags&fSnap == 0 && bstErr == nil && fs.hold.Load() == nil {
+		fs.setSnap(&st.metaHdr, &bst)
+	}
+	defer st.keepMtimeLocked()()
+	size := st.sizeLocked()
+	if err := st.allocLocked(start, min(end, size, st.backingSize)); err != nil {
+		return errnoOf(err)
+	}
+	for b := b0; b < b1; b++ {
+		if st.bits(b) != bNone || b*bs >= st.backingSize {
+			continue
+		}
+		bstart := b * bs
+		// The file may have been cut meanwhile, and have grown again.
+		have := min(bstart+bs, end)
+		bend := min(have, size, st.backingSize)
+		if bend > bstart {
+			if _, err := pwriteFull(st.fd, buf[bstart-start:bend-start], bstart); err != nil {
+				st.clearLocked(bstart, bend)
+				return errnoOf(err)
+			}
+		}
+		n := fs.blockLen(b, size)
+		if bend == have && n == have-bstart {
+			st.setWord(b, bClean|blockSum(crcs[b-b0], st.gen, b, n))
+		} else {
+			// The rest of the block is zeros that are not in backing.
+			st.setWord(b, bClean)
+			st.unsummed[b] = struct{}{}
+		}
+		st.checked.add(b)
+		st.dataDirty = true
+		if prefetch {
+			// Not read yet: further back in the LRU (lru.go).
+			fs.lru.insertCold(st.ino, b)
+		} else {
+			fs.lru.touch(st.ino, b)
+		}
+	}
+	fs.kickEvict()
+	return 0
+}
+
+// readBacking reads buf from the backing file, open as bfd, at start. What is
+// behind its end is zeros. prefetch: see fetch.
+func (st *fileState) readBacking(bfd int, buf []byte, start int64, prefetch bool) syscall.Errno {
+	fs := st.fs
+	end := start + int64(len(buf))
 	n := 0
 	tries := 0
 	for n < len(buf) {
@@ -329,72 +432,13 @@ func (st *fileState) fetch(b0, b1 int64, prefetch bool) syscall.Errno {
 		}
 		n += m
 	}
-	for i := n; i < len(buf); i++ {
-		buf[i] = 0
-	}
+	clear(buf[n:])
 	fs.fetchedByte.Add(int64(n))
 	if prefetch {
 		fs.prefetchByte.Add(int64(n))
 	} else {
 		fs.demandFetchByte.Add(int64(n))
 	}
-
-	crcs := make([]uint32, b1-b0)
-	for i := range crcs {
-		if at := int64(i) * bs; at < int64(len(buf)) {
-			crcs[i] = dataCRC(buf[at:min(at+bs, int64(len(buf)))])
-		}
-	}
-
-	var bst unix.Stat_t
-	bstErr := unix.Fstat(bfd, &bst)
-
-	st.mu.Lock()
-	defer st.mu.Unlock()
-	if st.removed {
-		return 0
-	}
-	if err := st.materializeLocked(); err != nil {
-		return errnoOf(err)
-	}
-	// Not while changes are held: those of a file without a snapshot would
-	// seem to fit (hold.go).
-	if st.flags&fSnap == 0 && bstErr == nil && fs.hold.Load() == nil {
-		fs.setSnap(&st.metaHdr, &bst)
-	}
-	defer st.keepMtimeLocked()()
-	size := st.sizeLocked()
-	for b := b0; b < b1; b++ {
-		if st.bits(b) != bNone || b*bs >= st.backingSize {
-			continue
-		}
-		bstart := b * bs
-		// The file may have been cut meanwhile, and have grown again.
-		have := min(bstart+bs, end)
-		bend := min(have, size, st.backingSize)
-		if bend > bstart {
-			if _, err := unix.Pwrite(st.fd, buf[bstart-start:bend-start], bstart); err != nil {
-				return errnoOf(err)
-			}
-		}
-		n := fs.blockLen(b, size)
-		if bend == have && n == have-bstart {
-			st.setWord(b, bClean|blockSum(crcs[b-b0], st.gen, b, n))
-		} else {
-			// The rest of the block is zeros that are not in backing.
-			st.setWord(b, bClean)
-			st.unsummed[b] = struct{}{}
-		}
-		st.checked.add(b)
-		st.dataDirty = true
-		if prefetch {
-			// Not read yet: further back in the LRU (lru.go).
-			fs.lru.insertCold(st.ino, b)
-		} else {
-			fs.lru.touch(st.ino, b)
-		}
-	}
-	fs.kickEvict()
 	return 0
 }
 
@@ -543,10 +587,10 @@ func (st *fileState) write(data []byte, off int64) (int, syscall.Errno) {
 			}
 			continue
 		}
-		n, err := unix.Pwrite(st.fd, data, off)
-		if err != nil {
+		n, e := st.storeLocked(data, off)
+		if n == 0 {
 			st.mu.Unlock()
-			return 0, errnoOf(err)
+			return 0, e
 		}
 		end = off + int64(n)
 		for b := first; b*bs < end; b++ {
@@ -564,6 +608,27 @@ func (st *fileState) write(data []byte, off int64) (int, syscall.Errno) {
 		}
 		return n, 0
 	}
+}
+
+// storeLocked writes data at off to the cache file, and returns how much of it
+// is there. If that is nothing, the file is as it was. Caller holds st.mu.
+func (st *fileState) storeLocked(data []byte, off int64) (int, syscall.Errno) {
+	end := off + int64(len(data))
+	mtime := st.keepMtimeLocked()
+	if err := st.allocLocked(off, end); err != nil {
+		mtime()
+		return 0, errnoOf(err)
+	}
+	n, err := pwriteFull(st.fd, data, off)
+	if err == nil {
+		return n, 0
+	}
+	good := st.keptLocked(off, off+int64(n))
+	st.clearLocked(good, end)
+	if good == off {
+		mtime()
+	}
+	return int(good - off), errnoOf(err)
 }
 
 // uncheckedOfLocked returns which of the blocks holds data that stays when
@@ -700,10 +765,12 @@ func (st *fileState) truncate(size int64) syscall.Errno {
 func (st *fileState) fsync() syscall.Errno {
 	st.makeSums(true)
 	st.mu.Lock()
-	err := unix.Fdatasync(st.fd)
+	err := st.syncDataLocked()
 	if err == nil {
-		st.dataDirty = false
 		err = st.persistLocked(true)
+	}
+	if err == nil {
+		err = st.syncErr
 	}
 	st.mu.Unlock()
 	if err != nil {

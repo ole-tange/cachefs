@@ -834,7 +834,7 @@ func copyRuns(from, to int, runs []BlockRun, bs, size int64) error {
 			if n == 0 {
 				return io.ErrUnexpectedEOF
 			}
-			if _, err := unix.Pwrite(to, buf[:n], off); err != nil {
+			if _, err := pwriteFull(to, buf[:n], off); err != nil {
 				return err
 			}
 			off += int64(n)

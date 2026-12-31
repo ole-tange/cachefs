@@ -190,7 +190,7 @@ func (c *Fsck) checkDone(pos uint64, badPos bool) {
 		if c.redone {
 			c.addUploaded(seqs)
 		}
-		c.j.loaded(seqs)
+		c.j.loaded(seqs, true)
 	}()
 	f, err := openRead(c.j.donePath, 0)
 	if os.IsNotExist(err) {

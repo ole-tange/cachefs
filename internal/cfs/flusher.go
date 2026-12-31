@@ -107,7 +107,7 @@ func (fs *FS) flushLoop() {
 			}
 			backoffMu.Unlock()
 			if derr := fs.j.Done(r, err, b); derr != nil {
-				fs.log.Printf("journal: %v", derr)
+				fs.log.Printf("journal: %v; it is tried again, until then some operations wait", derr)
 			}
 			if err != nil {
 				msg := fmt.Sprintf("%s %q: %v", r.Op, r.P, err)
@@ -907,6 +907,9 @@ func (fs *FS) SyncAll(timeout time.Duration) error {
 		if time.Now().After(deadline) {
 			return fmt.Errorf("timeout, %d operations pending", fs.j.PendingCount())
 		}
+		if err := fs.j.PosError(posWait); err != nil {
+			return fmt.Errorf("it cannot be written down which operations are done: %w", err)
+		}
 		fs.j.WaitChange(200 * time.Millisecond)
 	}
 	fd, err := unix.Open(fs.bpath(""), unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
@@ -919,5 +922,8 @@ func (fs *FS) SyncAll(timeout time.Duration) error {
 	}
 	fs.flushSnaps()
 	fs.checkpoint(true)
-	return nil
+	return fs.j.SyncDone()
 }
+
+// posWait is how long a sync waits for a journal.pos that cannot be written.
+var posWait = 5 * time.Second

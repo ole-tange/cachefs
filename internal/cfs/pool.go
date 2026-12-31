@@ -971,6 +971,11 @@ func (p *prefetcher) claimLocked(now time.Time) (pfJob, bool, time.Duration) {
 		fs.kickEvict()
 		return pfJob{}, false, 20 * time.Millisecond
 	}
+	if !p.fs.space.fits(0, spaceLow) {
+		// The same for the space on the disk.
+		p.fs.kickEvict()
+		return pfJob{}, false, 200 * time.Millisecond
+	}
 	if p.set.rate > 0 && now.Before(p.rateAt) {
 		// The rate cap: the next read waits for its turn.
 		return pfJob{}, false, min(p.rateAt.Sub(now), time.Second)
@@ -1117,7 +1122,15 @@ func (st *fileState) prefetchBlocks(b0, b1 int64) ([]span, syscall.Errno) {
 	var e syscall.Errno
 	var got []span
 	for _, r := range runs {
-		if e = st.fetch(r[0], r[1], true); e != 0 {
+		n := (r[1] - r[0]) * bs
+		if !st.fs.space.take(n, spaceFull) {
+			e = syscall.ENOSPC
+			break
+		}
+		e = st.fetch(r[0], r[1], true)
+		st.fs.space.drop(n)
+		if e != 0 {
+			st.fs.space.sawFull(e)
 			break
 		}
 		got = append(got, span{r[0] * bs, r[1] * bs})

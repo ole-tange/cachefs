@@ -6,11 +6,13 @@ package cfs
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -18,6 +20,8 @@ import (
 	"sync/atomic"
 	"time"
 	"unicode/utf8"
+
+	"golang.org/x/sys/unix"
 )
 
 // Journal operations. Namespace ops are replayed against the backing
@@ -171,12 +175,24 @@ type Journal struct {
 	donePath string
 
 	// chain is the checksum of the last line, size that of the file. torn:
-	// there is half a line after it, from a write that failed. late: new
-	// versions of records that could not be written yet (seal.go).
+	// there is half a line after it, from a write that failed. late: lines
+	// that could not be written yet (seal.go). room: there is space on the
+	// disk for the file up to here (Reserve).
 	chain uint32
 	size  int64
 	torn  bool
 	late  [][]byte
+	room  int64
+	// lost: the disk did not take some of the lines. The kernel tells that
+	// once. The next Sync writes all of them to a new file.
+	lost bool
+
+	// unnoted: applied records of which the disk does not have that yet. It
+	// was last tried at noteTry. posErr: why journal.pos cannot be written,
+	// since posFailed.
+	unnoted            []*Record
+	posErr             error
+	posFailed, noteTry time.Time
 }
 
 // OpenJournal loads the journal in dir and makes it ready for appending.
@@ -187,22 +203,70 @@ func OpenJournal(dir string) (*Journal, error) {
 	}
 	// Rewrite the journal with only the pending records so a torn
 	// tail is removed before we start appending.
-	tmp := j.path + ".tmp"
-	if err := j.writeTo(tmp); err != nil {
+	if err := j.openNew(); isFull(err) {
+		// Not with what compaction made of the records in memory.
+		j = newJournal(dir)
+		if e := j.read(false); e != nil {
+			return nil, e
+		}
+		if e := j.openOld(); e != nil {
+			return nil, err
+		}
+	} else if err != nil {
 		return nil, err
 	}
-	if err := os.Rename(tmp, j.path); err != nil {
-		return nil, err
+	if !pathExists(j.posPath) {
+		// So that it has its place on a disk that gets full.
+		j.writePos(j.applied)
+	}
+	j.allocate(journalRoom)
+	return j, nil
+}
+
+// openNew writes the pending records to a new file and opens that.
+func (j *Journal) openNew() (err error) {
+	tmp := j.path + ".tmp"
+	if j.chain, j.size, err = j.writeTo(tmp); err == nil {
+		err = os.Rename(tmp, j.path)
+	}
+	if err != nil {
+		os.Remove(tmp)
+		return err
 	}
 	// The records it listed are gone from the rewritten journal.
 	if err := os.Truncate(j.donePath, 0); err != nil && !os.IsNotExist(err) {
-		return nil, err
+		return err
 	}
 	j.f, err = os.OpenFile(j.path, os.O_WRONLY|os.O_APPEND, 0600)
+	return err
+}
+
+// openOld opens the file as it is, for a disk without space for a new one. It
+// removes half a line at the end. The lines must have checksums.
+func (j *Journal) openOld() error {
+	b, err := os.ReadFile(j.path)
 	if err != nil {
-		return nil, err
+		return err
 	}
-	return j, nil
+	for {
+		line, rest, whole := bytes.Cut(b, []byte("\n"))
+		if !whole {
+			break
+		}
+		_, ck := openLine(line)
+		if !ck.good || ck.link != j.chain {
+			return errors.New("a line without a good checksum")
+		}
+		j.chain, j.size, b = ck.own, j.size+int64(len(line))+1, rest
+	}
+	if j.f, err = os.OpenFile(j.path, os.O_WRONLY|os.O_APPEND, 0600); err != nil {
+		return err
+	}
+	if err := j.f.Truncate(j.size); err != nil {
+		j.f.Close()
+		return err
+	}
+	return nil
 }
 
 // newJournal returns a journal without records.
@@ -221,14 +285,22 @@ func newJournal(dir string) *Journal {
 // changes nothing on disk.
 func loadJournal(dir string) (*Journal, error) {
 	j := newJournal(dir)
+	if err := j.read(true); err != nil {
+		return nil, err
+	}
+	return j, nil
+}
+
+// read reads the records. compact: they are compacted.
+func (j *Journal) read(compact bool) error {
 	if b, err := readSmall(j.posPath); err == nil {
 		v, _, err := openNum(strings.TrimSpace(string(b)), " ")
 		if err != nil {
-			return nil, fmt.Errorf("bad journal.pos: %v", err)
+			return fmt.Errorf("bad journal.pos: %v", err)
 		}
 		j.applied = v
 	} else if !os.IsNotExist(err) {
-		return nil, err
+		return err
 	}
 	j.nextSeq = j.applied + 1
 
@@ -254,8 +326,8 @@ func loadJournal(dir string) (*Journal, error) {
 	if err != nil {
 		b = nil
 	}
-	j.loaded(doneSeqs(b, sealed))
-	return j, nil
+	j.loaded(doneSeqs(b, sealed), compact)
+	return nil
 }
 
 // load adds record r, the next one in the file, while the journal is
@@ -291,7 +363,7 @@ func (j *Journal) load(r *Record, bySeq map[uint64]int) {
 
 // loaded ends the loading of the journal: seqs are the records in
 // journal.done.
-func (j *Journal) loaded(seqs map[uint64]bool) {
+func (j *Journal) loaded(seqs map[uint64]bool, compact bool) {
 	done := j.whichDone(seqs)
 	// Compact what is left from the last run.
 	recs := j.pending
@@ -300,7 +372,7 @@ func (j *Journal) loaded(seqs map[uint64]bool) {
 		if r.Op == OpNoop || done[i] {
 			continue
 		}
-		if !j.compact(r) {
+		if !compact || !j.compact(r) {
 			j.pending = append(j.pending, r)
 		}
 	}
@@ -378,52 +450,150 @@ func (j *Journal) whichDone(seqs map[uint64]bool) []bool {
 	return done
 }
 
-// writeTo writes the pending records to a new file at path and fsyncs
-// it.
-func (j *Journal) writeTo(path string) error {
+// writeTo writes the records that are not applied to a new file at path and
+// fsyncs it. It returns the checksum of the last line, and the size.
+func (j *Journal) writeTo(path string) (chain uint32, size int64, err error) {
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0600)
 	if err != nil {
-		return err
+		return 0, 0, err
 	}
 	defer f.Close()
 	w := bufio.NewWriter(f)
-	j.chain, j.size = 0, 0
 	for _, r := range j.pending {
+		if r.state == recApplied {
+			continue
+		}
 		// What compaction at load cancelled is not written at all.
 		r.Cancel, r.X = nil, nil
 		b, _ := json.Marshal(r)
-		b, j.chain = sealLine(b, j.chain)
+		b, chain = sealLine(b, chain)
 		w.Write(b)
-		j.size += int64(len(b))
+		size += int64(len(b))
 	}
 	if err := w.Flush(); err != nil {
+		return 0, 0, err
+	}
+	return chain, size, f.Sync()
+}
+
+// renew replaces the file by a new one with the records that are not applied,
+// and makes it durable. Caller holds j.mu.
+func (j *Journal) renew() error {
+	tmp := j.path + ".tmp"
+	chain, size, err := j.writeTo(tmp)
+	if err != nil {
+		os.Remove(tmp)
 		return err
 	}
-	return f.Sync()
+	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_APPEND, 0600)
+	if err != nil {
+		os.Remove(tmp)
+		return err
+	}
+	if err := os.Rename(tmp, j.path); err != nil {
+		f.Close()
+		os.Remove(tmp)
+		return err
+	}
+	j.f.Close()
+	j.f, j.chain, j.size, j.torn, j.room = f, chain, size, false, 0
+	// The applied records are not in it, and it has all the others.
+	j.late, j.unnoted = nil, nil
+	if j.doneF != nil {
+		j.doneF.Truncate(0)
+	}
+	j.allocate(journalRoom)
+	return syncDir(filepath.Dir(j.path))
+}
+
+// journalRoom is how much space is allocated for the journal at a time, ahead
+// of its end.
+const journalRoom = 128 << 10
+
+// Reserve makes sure that there is space on the disk for the records rs. It
+// comes before an operation changes the cache: a change that cannot be
+// written down would never reach backing. After an error nothing may change.
+// Only the caller may append before it has appended rs (it holds nsMu). Only
+// the paths and values in rs matter.
+func (j *Journal) Reserve(rs ...*Record) error {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	return j.reserve(rs...)
+}
+
+func (j *Journal) reserve(rs ...*Record) error {
+	if err := j.writeLate(); err != nil {
+		return err
+	}
+	n := int64(0)
+	for _, r := range rs {
+		n += r.maxLine()
+	}
+	if j.size+n <= j.room {
+		return nil
+	}
+	if n < journalRoom && j.allocate(journalRoom) == nil {
+		return nil
+	}
+	return j.allocate(n)
+}
+
+// allocate allocates the space for the next n bytes of the journal. The file
+// keeps its size. Without an error there still may be none, if the file system
+// cannot do that. Caller holds j.mu.
+func (j *Journal) allocate(n int64) error {
+	switch err := fallocate(int(j.f.Fd()), unix.FALLOC_FL_KEEP_SIZE, j.size, n); err {
+	case nil:
+		j.room = j.size + n
+		return nil
+	case unix.ENOTSUP, unix.ENOSYS, unix.EINVAL:
+		return nil
+	default:
+		return err
+	}
+}
+
+// maxLine is more than the line of r can take in the journal.
+func (r *Record) maxLine() int64 {
+	// A byte takes up to 6 in JSON, and a name that is not UTF-8 is in the
+	// line twice.
+	return 1024 + 8*int64(len(r.P)+len(r.P2)+len(r.Name)) + 2*int64(len(r.Val))
 }
 
 // Append adds a record. The record is written to the OS page cache
-// immediately; Sync makes it durable.
-func (j *Journal) Append(r *Record) error {
+// immediately; Sync makes it durable. After an error nothing has changed.
+func (j *Journal) Append(r *Record) error { return j.append(r, false) }
+
+// AppendDone is Append for an operation that the cache has done already. The
+// record is kept in any case, so the flusher does it in backing. An error says
+// that it is only in memory. Then writing it is tried again before the next
+// line, and Sync fails until that is done.
+func (j *Journal) AppendDone(r *Record) error { return j.append(r, true) }
+
+func (j *Journal) append(r *Record, done bool) error {
 	j.mu.Lock()
 	defer j.mu.Unlock()
+	// Before compaction, which forgets records that r makes needless.
+	if err := j.reserve(r); err != nil && !done {
+		return err
+	}
 	r.Time = time.Now().UnixNano()
 	if !noCompactOnAppend && j.compact(r) {
 		// The merged record was rewritten instead.
 		j.cond.Broadcast()
-		return nil
+		return j.keepLate(done)
 	}
 	r.Seq = j.nextSeq
 	j.nextSeq++
 	b, err := json.Marshal(r)
-	r.Cancel, r.X = nil, nil // written; a later rewrite need not repeat them
 	if err != nil {
 		return err
 	}
-	if err := j.writeLate(); err != nil {
-		return err
-	}
-	if err := j.writeLine(b); err != nil {
+	keep := done || r.Cancel != nil
+	r.Cancel, r.X = nil, nil // written; a later rewrite need not repeat them
+	j.late = append(j.late, b)
+	if err := j.writeLate(); err != nil && !keep {
+		j.late = j.late[:len(j.late)-1]
 		return err
 	}
 	j.pending = append(j.pending, r)
@@ -437,7 +607,24 @@ func (j *Journal) Append(r *Record) error {
 		j.renames++
 	}
 	j.cond.Broadcast()
-	return nil
+	return j.keepLate(done)
+}
+
+// keepLate returns an error if lines are only in memory and the caller wants
+// to know. Caller holds j.mu.
+func (j *Journal) keepLate(want bool) error {
+	if !want || len(j.late) == 0 {
+		return nil
+	}
+	return j.writeLate()
+}
+
+// Unwritten returns how many lines are only in memory, because they could not
+// be written.
+func (j *Journal) Unwritten() int {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	return len(j.late)
 }
 
 // related reports whether paths a and b are the same or one is inside
@@ -947,8 +1134,9 @@ func (j *Journal) writeLine(b []byte) error {
 		j.torn = false
 	}
 	b, own := sealLine(b, j.chain)
-	if _, err := j.f.Write(b); err != nil {
-		j.torn = j.f.Truncate(j.size) != nil
+	if _, err := journalWrite(j.f, b); err != nil {
+		// That frees the space beyond the end, too.
+		j.torn, j.room = j.f.Truncate(j.size) != nil, 0
 		return err
 	}
 	j.chain = own
@@ -958,15 +1146,22 @@ func (j *Journal) writeLine(b []byte) error {
 	return nil
 }
 
+// journalWrite writes a line to the journal. Tests let it fail.
+var journalWrite = (*os.File).Write
+
 // Next picks the oldest record that can be applied now: it is idle,
 // not waiting for a retry, eligible (flush delay, pause), and touches
 // no path that an older record not yet applied touches, nor one a
 // reader uses. It is marked running. Only the first window records are
-// considered. nil if there is none.
+// considered. nil if there is none. A record that is applied, but not on
+// disk as such, counts as one that is not (Done).
 func (j *Journal) Next(window int, eligible func(*Record) bool) *Record {
 	j.mu.Lock()
 	defer j.mu.Unlock()
 	now := time.Now()
+	if (j.posErr != nil || len(j.unnoted) > 0) && now.Sub(j.noteTry) > 100*time.Millisecond {
+		j.note()
+	}
 	var blockers []string
 	// Records about one object go in journal order even under
 	// different names (hard links): two uploads of one file must not
@@ -990,6 +1185,9 @@ func (j *Journal) Next(window int, eligible func(*Record) bool) *Record {
 		}
 		switch r.state {
 		case recApplied:
+			if slices.Contains(j.unnoted, r) {
+				block(r)
+			}
 			continue
 		case recRunning:
 			block(r)
@@ -1034,6 +1232,11 @@ func (j *Journal) Next(window int, eligible func(*Record) bool) *Record {
 // Done ends a Next. On success the record counts as applied; records
 // are popped from the head as soon as all older ones are applied. On
 // failure it becomes idle again and is retried after backoff.
+//
+// Until the disk has it that a record is applied, no other about the same
+// names or file may start: after a crash it is applied again, and must not
+// find what the other one made. An error says that this waits now; Next tries
+// again.
 func (j *Journal) Done(r *Record, err error, backoff time.Duration) error {
 	j.mu.Lock()
 	defer j.mu.Unlock()
@@ -1045,26 +1248,84 @@ func (j *Journal) Done(r *Record, err error, backoff time.Duration) error {
 		return nil
 	}
 	r.state = recApplied
+	j.unnoted = append(j.unnoted, r)
 	defer j.writes.Add(1)
-	if len(j.pending) == 0 || j.pending[0] != r {
-		// Out of order: remember it in case we restart before the
-		// older records are done.
-		if j.doneF == nil {
-			f, err := os.OpenFile(j.donePath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
-			if err != nil {
-				return err
+	failing := j.posErr != nil || len(j.unnoted) > 1
+	if err := j.note(); !failing {
+		return err
+	}
+	return nil
+}
+
+// note notes on disk which records are applied, and pops those from the head.
+// Caller holds j.mu.
+func (j *Journal) note() error {
+	j.noteTry = time.Now()
+	err := j.noteHead()
+	if err != nil && j.posErr == nil {
+		j.posFailed = j.noteTry
+	}
+	j.posErr = err
+	// Out of order, or journal.pos cannot be written: remember them in case
+	// we restart before the older records are done.
+	for len(j.unnoted) > 0 {
+		if r := j.unnoted[0]; r.Seq > j.applied {
+			if e := j.noteDone(r); e != nil {
+				err = errors.Join(err, e)
+				break
 			}
-			j.doneF = f
 		}
-		if _, err := fmt.Fprintln(j.doneF, sealNum(r.Seq, ":")); err != nil {
+		j.unnoted = j.unnoted[1:]
+	}
+	return err
+}
+
+// PosError returns why journal.pos cannot be written, if that has been so
+// for at least d. The journal does not get empty then.
+func (j *Journal) PosError(d time.Duration) error {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	if j.posErr == nil || time.Since(j.posFailed) < d {
+		return nil
+	}
+	defer j.cond.Broadcast()
+	j.note() // it may be fine by now
+	return j.posErr
+}
+
+func (j *Journal) noteDone(r *Record) error {
+	if j.doneF == nil {
+		f, err := os.OpenFile(j.donePath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
+		if err != nil {
 			return err
 		}
+		j.doneF = f
 	}
-	popped := false
-	for len(j.pending) > 0 && j.pending[0].state == recApplied {
-		h := j.pending[0]
-		j.pending[0] = nil
-		j.pending = j.pending[1:]
+	st, err := j.doneF.Stat()
+	if err != nil {
+		return err
+	}
+	if _, err := fmt.Fprintln(j.doneF, sealNum(r.Seq, ":")); err != nil {
+		j.doneF.Truncate(st.Size()) // no half lines
+		return err
+	}
+	return nil
+}
+
+// noteHead pops the applied records at the head, after it has written the
+// number of the last one to journal.pos.
+func (j *Journal) noteHead() error {
+	n := 0
+	for n < len(j.pending) && j.pending[n].state == recApplied {
+		n++
+	}
+	if n == 0 {
+		return nil
+	}
+	if err := j.writePos(j.pending[n-1].Seq); err != nil {
+		return err
+	}
+	for _, h := range j.pending[:n] {
 		if h.Op == OpRename {
 			j.renames--
 		}
@@ -1074,27 +1335,61 @@ func (j *Journal) Done(r *Record, err error, backoff time.Duration) error {
 			}
 		}
 		j.applied = h.Seq
-		popped = true
 	}
-	if !popped {
-		return nil
-	}
-	if err := writeFileAtomic(j.posPath, []byte(sealNum(j.applied, " ")+"\n")); err != nil {
-		return err
-	}
+	clear(j.pending[:n])
+	j.pending = j.pending[n:]
 	if len(j.pending) == 0 {
 		// Everything is applied; start over with empty files.
-		j.late = nil
+		j.late, j.unnoted = nil, nil
 		if err := j.f.Truncate(0); err != nil {
 			return err
 		}
-		j.chain, j.size, j.torn = 0, 0, false
+		j.chain, j.size, j.torn, j.room = 0, 0, false, 0
+		// Before others take the space.
+		j.allocate(journalRoom)
 		if j.doneF != nil {
 			j.doneF.Truncate(0)
 		}
 		j.pending = nil
 	}
 	return nil
+}
+
+// writePos writes journal.pos: all records up to seq are applied.
+func (j *Journal) writePos(seq uint64) error {
+	b := []byte(sealNum(seq, " ") + "\n")
+	err := writeFileAtomic(j.posPath, b)
+	if err == nil {
+		return nil
+	}
+	// There is no space, or no inode, for a new file. The old one has its
+	// block, and one write of so few bytes is not torn.
+	f, e := os.OpenFile(j.posPath, os.O_WRONLY, 0600)
+	if e != nil {
+		return err
+	}
+	defer f.Close()
+	if _, err := f.WriteAt(b, 0); err != nil {
+		return err
+	}
+	return f.Truncate(int64(len(b)))
+}
+
+// SyncDone makes journal.pos durable. Until then, a power failure can make
+// cachefs apply records again.
+func (j *Journal) SyncDone() error {
+	f, err := os.Open(j.posPath)
+	if os.IsNotExist(err) {
+		return nil // no record was ever applied
+	} else if err != nil {
+		return err
+	}
+	err = f.Sync()
+	f.Close()
+	if err != nil {
+		return err
+	}
+	return syncDir(filepath.Dir(j.posPath))
 }
 
 // Running returns the number of records being applied.
@@ -1121,18 +1416,29 @@ func (j *Journal) Merged() int64 {
 func (j *Journal) Sync() error {
 	j.mu.Lock()
 	defer j.mu.Unlock()
+	if j.lost {
+		if err := j.renew(); err != nil {
+			return err
+		}
+		j.lost, j.dirtyW = false, false
+		return nil
+	}
 	if err := j.writeLate(); err != nil {
 		return err
 	}
 	if !j.dirtyW {
 		return nil
 	}
-	if err := j.f.Sync(); err != nil {
+	if err := journalSync(j.f); err != nil {
+		j.lost = true
 		return err
 	}
 	j.dirtyW = false
 	return nil
 }
+
+// journalSync makes the journal durable. Tests let it fail.
+var journalSync = (*os.File).Sync
 
 // Head returns the oldest pending record, or nil.
 func (j *Journal) Head() *Record {
@@ -1486,14 +1792,17 @@ func writeFileAtomic(path string, data []byte) error {
 	if err != nil {
 		return err
 	}
-	if _, err := f.Write(data); err != nil {
-		f.Close()
-		return err
+	_, err = f.Write(data)
+	if cerr := f.Close(); err == nil {
+		err = cerr
 	}
-	if err := f.Close(); err != nil {
-		return err
+	if err == nil {
+		err = os.Rename(tmp, path)
 	}
-	return os.Rename(tmp, path)
+	if err != nil {
+		os.Remove(tmp) // it takes space
+	}
+	return err
 }
 
 // Readers lists the backing paths readers hold right now (at most 5).
@@ -1516,6 +1825,15 @@ func (j *Journal) HasData(ino uint64) bool {
 	j.mu.Lock()
 	defer j.mu.Unlock()
 	return j.dataPend[ino] > 0
+}
+
+// HasMknod reports whether the file with inode ino is not made in backing yet.
+func (j *Journal) HasMknod(ino uint64) bool {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	return slices.ContainsFunc(j.pending, func(r *Record) bool {
+		return r.Op == OpMknod && r.Ino == ino && r.state != recApplied
+	})
 }
 
 // dataRecords returns the pending data records. Only their Ino and Gen

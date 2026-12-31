@@ -35,6 +35,13 @@ A mount is refused if I<BACKING> does not look like the directory that I<CACHE>
 belongs to: at least half of a sample of the files that the cache knows must be
 there, and at least one of them unchanged. B<--force> mounts it anyway.
 
+Some space is kept free on the disk of I<CACHE>, because without any no change
+can be written to I<BACKING>: B<--keep-free> is a size, or a percentage of what
+is cached (default 1%, but at least 64 MiB, and at most 1 GiB and 1/16 of the
+disk), or 0 for none. When it is reached, cached data is removed, whatever
+B<--cache-size> says, and writes wait until older changes are in I<BACKING>, or
+fail with ENOSPC if that cannot help.
+
 B<cachefs ls --full> I<CACHE> lists the files that are completely in a cache that
 is not mounted, one on each line, or with B<-0> with a NUL after each.
 

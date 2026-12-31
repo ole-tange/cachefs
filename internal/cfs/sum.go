@@ -414,10 +414,10 @@ func (st *fileState) dropLocked(blocks []int64) {
 // not fetched again. Caller holds st.mu.
 func (st *fileState) zeroLocked(b int64) {
 	bs := st.fs.bs
-	if unix.Fallocate(st.fd, unix.FALLOC_FL_PUNCH_HOLE|unix.FALLOC_FL_KEEP_SIZE, b*bs, bs) == nil {
+	if fallocate(st.fd, unix.FALLOC_FL_PUNCH_HOLE|unix.FALLOC_FL_KEEP_SIZE, b*bs, bs) == nil {
 		return
 	}
-	if _, err := unix.Pwrite(st.fd, make([]byte, st.fs.blockLen(b, st.sizeLocked())), b*bs); err != nil {
+	if _, err := pwriteFull(st.fd, make([]byte, st.fs.blockLen(b, st.sizeLocked())), b*bs); err != nil {
 		st.fs.log.Printf("clear ino %d block %d: %v", st.ino, b, err)
 	}
 }

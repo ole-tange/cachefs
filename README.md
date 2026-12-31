@@ -90,7 +90,8 @@ A boolean option is turned on with `--name` and off with `--name=false`
 | Option | Default | Meaning |
 |---|---|---|
 | `--block-size` | `1M` | block size (cannot be changed for an existing cache) |
-| `--cache-size` | `50%` | max cached data: a size (`1M`, `0.1G`, `0.01T`) or a percentage (`25%`) of the free space in CACHE plus what the cache already holds, recomputed every minute; `0` = `50%` |
+| `--cache-size` | `50%` | max cached data: a size (`1M`, `0.1G`, `0.01T`) or a percentage (`25%`) of the free space in CACHE (without what `--keep-free` keeps free) plus what the cache already holds, recomputed every minute; `0` = `50%` |
+| `--keep-free` | `1%` | space kept free on the disk of CACHE (see *Full disk*): a size (`2G`), or a percentage of what the cache holds, then at least 64 MiB, and at most 1 GiB and 1/16 of the disk; `0` = none |
 | `--read-ahead` | `2` | blocks prefetched in the background after a sequential read; also the smallest stream window |
 | `--stream` | `true` | detect streaming readers (players, copies) and prefetch ahead of them |
 | `--stream-lead` | `65s` | wanted lead in time for a stream that reads at a tempo of its own (a player) |
@@ -174,6 +175,31 @@ touch (or the last write) cachefs works as online. A shorter value than the
 disks' spin-down time is the safe side. `.cachefs/sync` and `.cachefs/flush`
 still write at once, and `pause` also holds the writes after a wake.
 `status` shows `nearline asleep` or `awake Ns more`, and `nearline_wakes`.
+
+## Full disk
+
+cachefs needs a little space on the disk of CACHE to note a change before it can
+write it to BACKING. So it keeps some free (`--keep-free`, by default 64 MiB to
+1 GiB). It goes by what is free now, as other programs may fill the disk too:
+
+* When less than twice as much is free, nothing is prefetched, and data that is
+  also in BACKING is removed from the cache, the least recently used first,
+  whatever `--cache-size` says.
+* When less than that is free, what is read comes from BACKING and is not stored.
+  A write that needs space waits until older changes are in BACKING and can be
+  removed from the cache; `--flush-delay` is not waited for. It fails with *No
+  space left on device* if that cannot help: writing is paused, the changes are
+  held, BACKING is away, or no space was made for 10 seconds.
+* When less than half of it is free, or fewer than 100 inodes, no files,
+  directories or links can be made. They can still be removed, renamed and
+  truncated.
+
+Changes are never removed from the cache before they are in BACKING. `status`
+shows `free_bytes`, `keep_free_bytes`, and `space`: `ok`, `low` (the first of
+these) or `full` (the others).
+
+With `--keep-free 0` cachefs goes on until the disk is full. Then an operation
+that cannot be noted fails and changes nothing.
 
 ## Backup, moving and restoring the cache
 

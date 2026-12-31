@@ -1400,9 +1400,7 @@ func TestCachePercent(t *testing.T) {
 	readAt(t, rf, data, 0, len(data))
 	rf.Close()
 	want := func() int64 {
-		c, err := e.fs.percentCapacity()
-		must(t, err)
-		return c
+		return e.fs.percentCapacity()
 	}
 	near := func(a, b int64) bool { d := a - b; return d < 64<<20 && -d < 64<<20 }
 	time.Sleep(200 * time.Millisecond)
