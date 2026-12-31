@@ -420,8 +420,15 @@ func (fs *FS) readMetaFile(ino uint64) (*metaHdr, []uint32, error) {
 	if err != nil {
 		return nil, nil, err
 	}
+	if len(buf) == 0 {
+		return nil, nil, errEmptyMeta
+	}
 	return decodeMeta(buf, ino, fs.bs)
 }
+
+// errEmptyMeta: a meta file was made, but nothing was written to it. A power
+// failure can do that, and so did older versions when the disk was full.
+var errEmptyMeta = errors.New("the meta file is empty")
 
 // readHeader is readMetaFile without the words.
 func (fs *FS) readHeader(ino uint64) (*metaHdr, error) {
@@ -448,7 +455,7 @@ var testHookMetaWrite func(p string) error
 // writeMeta writes the meta file of ino. pages are the pages of it with
 // words that changed since it was written, nil: write all of it. The
 // caller keeps h.wsum right if pages is not nil.
-func (fs *FS) writeMeta(ino uint64, h *metaHdr, words []uint32, pages bitset, sync bool) error {
+func (fs *FS) writeMeta(ino uint64, h *metaHdr, words []uint32, pages bitset, sync bool) (err error) {
 	defer fs.metaWrites.Add(1)
 	if h.flags&fData == 0 {
 		words = nil
@@ -456,7 +463,6 @@ func (fs *FS) writeMeta(ino uint64, h *metaHdr, words []uint32, pages bitset, sy
 	size := metaHeaderSize + 4*int64(len(words))
 	p := fs.metaPath(ino)
 	var f *os.File
-	var err error
 	if pages != nil {
 		if f, err = os.OpenFile(p, os.O_WRONLY, 0600); os.IsNotExist(err) {
 			pages = nil
@@ -475,13 +481,21 @@ func (fs *FS) writeMeta(ino uint64, h *metaHdr, words []uint32, pages bitset, sy
 			// Not in place: until it is complete, the file must be what
 			// it was.
 			buf := appendWords(slices.Grow(first, int(size)), words[(metaPage-metaHeaderSize)/4:])
-			os.MkdirAll(filepath.Dir(p), 0700)
+			if err := os.MkdirAll(filepath.Dir(p), 0700); err != nil {
+				return err
+			}
 			return writeFileSync(p, buf)
 		}
-		f, err = os.OpenFile(p, os.O_CREATE|os.O_WRONLY, 0600)
-		if os.IsNotExist(err) {
-			os.MkdirAll(filepath.Dir(p), 0700)
+		if f, err = os.OpenFile(p, os.O_WRONLY, 0600); os.IsNotExist(err) {
+			if err := os.MkdirAll(filepath.Dir(p), 0700); err != nil {
+				return err
+			}
 			f, err = os.OpenFile(p, os.O_CREATE|os.O_WRONLY, 0600)
+			defer func() {
+				if err != nil {
+					os.Remove(p) // a new file with nothing in it
+				}
+			}()
 		}
 		if err != nil {
 			return err

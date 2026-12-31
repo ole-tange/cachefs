@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -1486,14 +1487,17 @@ func writeFileAtomic(path string, data []byte) error {
 	if err != nil {
 		return err
 	}
-	if _, err := f.Write(data); err != nil {
-		f.Close()
-		return err
+	_, err = f.Write(data)
+	if cerr := f.Close(); err == nil {
+		err = cerr
 	}
-	if err := f.Close(); err != nil {
-		return err
+	if err == nil {
+		err = os.Rename(tmp, path)
 	}
-	return os.Rename(tmp, path)
+	if err != nil {
+		os.Remove(tmp) // it takes space
+	}
+	return err
 }
 
 // Readers lists the backing paths readers hold right now (at most 5).
@@ -1516,6 +1520,15 @@ func (j *Journal) HasData(ino uint64) bool {
 	j.mu.Lock()
 	defer j.mu.Unlock()
 	return j.dataPend[ino] > 0
+}
+
+// HasMknod reports whether the file with inode ino is not made in backing yet.
+func (j *Journal) HasMknod(ino uint64) bool {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	return slices.ContainsFunc(j.pending, func(r *Record) bool {
+		return r.Op == OpMknod && r.Ino == ino && r.state != recApplied
+	})
 }
 
 // dataRecords returns the pending data records. Only their Ino and Gen

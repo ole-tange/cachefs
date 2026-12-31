@@ -442,14 +442,18 @@ func writeFileSync(p string, data []byte) error {
 	if err != nil {
 		return err
 	}
-	defer f.Close()
-	if _, err := f.Write(data); err != nil {
-		return err
+	_, err = f.Write(data)
+	if err == nil {
+		err = f.Sync()
 	}
-	if err := f.Sync(); err != nil {
-		return err
+	if cerr := f.Close(); err == nil {
+		err = cerr
 	}
-	if err := os.Rename(p+".tmp", p); err != nil {
+	if err == nil {
+		err = os.Rename(p+".tmp", p)
+	}
+	if err != nil {
+		os.Remove(p + ".tmp") // it takes space
 		return err
 	}
 	return syncDir(filepath.Dir(p))
@@ -632,6 +636,9 @@ func (fs *FS) recoverFile(recs []*Record, paths []string, clean bool) (damage, o
 	gen := recs[len(recs)-1].Gen
 	h, words, err := fs.readMetaFile(ino)
 	j := fs.judgeMeta(name, h, words, err, bt, gen, st.Size, clean)
+	if h == nil && fs.j.HasMknod(ino) {
+		j.h.backingSize = 0 // it is not there yet
+	}
 	h, words = j.h, j.words
 	all, sums := j.all, j.sums
 	damage = j.damage
@@ -727,6 +734,7 @@ type judged struct {
 func (fs *FS) judgeMeta(name string, h *metaHdr, words []uint32, err error, bt btime, gen uint64, size int64, clean bool) judged {
 	j := judged{h: h, words: words, sums: true}
 	switch {
+	case err == errEmptyMeta && !clean: // a crash can do that
 	case err != nil && !errors.Is(err, os.ErrNotExist):
 		j.damage = fmt.Sprintf("the meta file of the changed file %q: %v", name, err)
 	case err != nil:
