@@ -398,8 +398,13 @@ func New(cfg Config) (*FS, error) {
 	if err != nil {
 		return nil, fmt.Errorf("clean marker: %w", err)
 	}
-	// Also placeholders left half made by a crash.
-	os.RemoveAll(fs.tmpDir)
+	// Also placeholders left half made by a crash. Not the directory: on a
+	// full disk it could not be made again.
+	if ents, err := os.ReadDir(fs.tmpDir); err == nil {
+		for _, e := range ents {
+			os.RemoveAll(filepath.Join(fs.tmpDir, e.Name()))
+		}
+	}
 	if err := os.MkdirAll(fs.tmpDir, 0700); err != nil {
 		return nil, err
 	}

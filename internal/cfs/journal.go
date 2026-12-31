@@ -6,6 +6,7 @@ package cfs
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -202,19 +203,16 @@ func OpenJournal(dir string) (*Journal, error) {
 	}
 	// Rewrite the journal with only the pending records so a torn
 	// tail is removed before we start appending.
-	tmp := j.path + ".tmp"
-	if j.chain, j.size, err = j.writeTo(tmp); err != nil {
-		return nil, err
-	}
-	if err := os.Rename(tmp, j.path); err != nil {
-		return nil, err
-	}
-	// The records it listed are gone from the rewritten journal.
-	if err := os.Truncate(j.donePath, 0); err != nil && !os.IsNotExist(err) {
-		return nil, err
-	}
-	j.f, err = os.OpenFile(j.path, os.O_WRONLY|os.O_APPEND, 0600)
-	if err != nil {
+	if err := j.openNew(); isFull(err) {
+		// Not with what compaction made of the records in memory.
+		j = newJournal(dir)
+		if e := j.read(false); e != nil {
+			return nil, e
+		}
+		if e := j.openOld(); e != nil {
+			return nil, err
+		}
+	} else if err != nil {
 		return nil, err
 	}
 	if !pathExists(j.posPath) {
@@ -223,6 +221,52 @@ func OpenJournal(dir string) (*Journal, error) {
 	}
 	j.allocate(journalRoom)
 	return j, nil
+}
+
+// openNew writes the pending records to a new file and opens that.
+func (j *Journal) openNew() (err error) {
+	tmp := j.path + ".tmp"
+	if j.chain, j.size, err = j.writeTo(tmp); err == nil {
+		err = os.Rename(tmp, j.path)
+	}
+	if err != nil {
+		os.Remove(tmp)
+		return err
+	}
+	// The records it listed are gone from the rewritten journal.
+	if err := os.Truncate(j.donePath, 0); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	j.f, err = os.OpenFile(j.path, os.O_WRONLY|os.O_APPEND, 0600)
+	return err
+}
+
+// openOld opens the file as it is, for a disk without space for a new one. It
+// removes half a line at the end. The lines must have checksums.
+func (j *Journal) openOld() error {
+	b, err := os.ReadFile(j.path)
+	if err != nil {
+		return err
+	}
+	for {
+		line, rest, whole := bytes.Cut(b, []byte("\n"))
+		if !whole {
+			break
+		}
+		_, ck := openLine(line)
+		if !ck.good || ck.link != j.chain {
+			return errors.New("a line without a good checksum")
+		}
+		j.chain, j.size, b = ck.own, j.size+int64(len(line))+1, rest
+	}
+	if j.f, err = os.OpenFile(j.path, os.O_WRONLY|os.O_APPEND, 0600); err != nil {
+		return err
+	}
+	if err := j.f.Truncate(j.size); err != nil {
+		j.f.Close()
+		return err
+	}
+	return nil
 }
 
 // newJournal returns a journal without records.
@@ -241,14 +285,22 @@ func newJournal(dir string) *Journal {
 // changes nothing on disk.
 func loadJournal(dir string) (*Journal, error) {
 	j := newJournal(dir)
+	if err := j.read(true); err != nil {
+		return nil, err
+	}
+	return j, nil
+}
+
+// read reads the records. compact: they are compacted.
+func (j *Journal) read(compact bool) error {
 	if b, err := readSmall(j.posPath); err == nil {
 		v, _, err := openNum(strings.TrimSpace(string(b)), " ")
 		if err != nil {
-			return nil, fmt.Errorf("bad journal.pos: %v", err)
+			return fmt.Errorf("bad journal.pos: %v", err)
 		}
 		j.applied = v
 	} else if !os.IsNotExist(err) {
-		return nil, err
+		return err
 	}
 	j.nextSeq = j.applied + 1
 
@@ -274,8 +326,8 @@ func loadJournal(dir string) (*Journal, error) {
 	if err != nil {
 		b = nil
 	}
-	j.loaded(doneSeqs(b, sealed))
-	return j, nil
+	j.loaded(doneSeqs(b, sealed), compact)
+	return nil
 }
 
 // load adds record r, the next one in the file, while the journal is
@@ -311,7 +363,7 @@ func (j *Journal) load(r *Record, bySeq map[uint64]int) {
 
 // loaded ends the loading of the journal: seqs are the records in
 // journal.done.
-func (j *Journal) loaded(seqs map[uint64]bool) {
+func (j *Journal) loaded(seqs map[uint64]bool, compact bool) {
 	done := j.whichDone(seqs)
 	// Compact what is left from the last run.
 	recs := j.pending
@@ -320,7 +372,7 @@ func (j *Journal) loaded(seqs map[uint64]bool) {
 		if r.Op == OpNoop || done[i] {
 			continue
 		}
-		if !j.compact(r) {
+		if !compact || !j.compact(r) {
 			j.pending = append(j.pending, r)
 		}
 	}

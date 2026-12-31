@@ -61,6 +61,10 @@ func readUpTo(p string, limit int64) ([]byte, error) {
 func asPathErr(err error, pe **os.PathError) bool { return errors.As(err, pe) }
 func asLinkErr(err error, le **os.LinkError) bool { return errors.As(err, le) }
 
+// isFull reports whether err says that there is no space or no inode left on
+// the disk, or in the quota.
+func isFull(err error) bool { return errors.Is(err, unix.ENOSPC) || errors.Is(err, unix.EDQUOT) }
+
 // fallocate allocates or removes the space of a part of an open file.
 func fallocate(fd int, mode uint32, off, n int64) error {
 	for {

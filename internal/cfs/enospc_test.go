@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -78,16 +79,7 @@ func (e *env) noEmptyMeta() {
 func TestCreateOnFullDisk(t *testing.T) {
 	for _, fs := range []string{"tmpfs", "ext4"} {
 		t.Run(fs, func(t *testing.T) {
-			var e *env
-			if fs == "tmpfs" {
-				e = newSmallEnv(t, Config{}, "size=2m")
-			} else {
-				d := filepath.Join(t.TempDir(), "disk")
-				extMount(t, d)
-				e = newEnv(t, Config{})
-				e.cache = filepath.Join(d, "cache")
-				must(t, os.Mkdir(e.cache, 0755))
-			}
+			e := newDiskEnv(t, Config{}, fs)
 			must(t, os.WriteFile(e.b("old"), []byte("old"), 0644))
 			e.mount()
 			must(t, os.WriteFile(e.m("before"), []byte("before"), 0644))
@@ -638,4 +630,119 @@ func TestJournalAfterLostLines(t *testing.T) {
 	must(t, err)
 	wantOps(t, l, "rename c d", "unlink e")
 	checkCounters(t, j)
+}
+
+// newDiskEnv is newEnv with the cache on a small file system of this type.
+func newDiskEnv(t *testing.T, cfg Config, fs string) *env {
+	t.Helper()
+	if fs == "tmpfs" {
+		return newSmallEnv(t, cfg, "size=2m")
+	}
+	d := filepath.Join(t.TempDir(), "disk")
+	extMount(t, d)
+	e := newEnv(t, cfg)
+	e.cache = filepath.Join(d, "cache")
+	must(t, os.Mkdir(e.cache, 0755))
+	return e
+}
+
+// A cache on a full disk can be mounted, and its changes are written to
+// backing.
+func TestMountOnFullDisk(t *testing.T) {
+	for _, fs := range []string{"tmpfs", "ext4", "no inodes"} {
+		for _, killed := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s, killed %v", fs, killed), func(t *testing.T) {
+				var e *env
+				if fs == "no inodes" {
+					e = newSmallEnv(t, Config{}, "size=2m,nr_inodes=200")
+				} else {
+					e = newDiskEnv(t, Config{}, fs)
+				}
+				e.unsummed = killed
+				must(t, os.WriteFile(e.b("changed"), pattern(1, 200<<10), 0644))
+				must(t, os.WriteFile(e.b("old name"), []byte("a"), 0644))
+				e.mount()
+				os.ReadFile(e.m("changed"))
+				e.edit("changed", 70<<10, []byte("a change"))
+				must(t, os.WriteFile(e.m("new"), pattern(2, 100<<10), 0644))
+				// Compaction merges some of these.
+				must(t, os.Rename(e.m("old name"), e.m("second name")))
+				must(t, os.Rename(e.m("second name"), e.m("last name")))
+				must(t, os.WriteFile(e.m("old name"), []byte("b"), 0644))
+				want := describe(t, e.mnt)
+				if killed {
+					e.killed()
+				} else {
+					e.unmount()
+				}
+				e.fillDisk()
+				if fs == "no inodes" {
+					e.emptyDisk()
+					for i := 0; ; i++ {
+						if os.WriteFile(filepath.Join(filepath.Dir(e.cache), fmt.Sprint("used", i)), nil, 0600) != nil {
+							break
+						}
+					}
+				}
+				e.mount()
+				if h := e.fs.hold.Load(); h != nil {
+					t.Fatal(h)
+				}
+				must(t, os.Remove(e.m("last name")))
+				e.sync()
+				if fs != "no inodes" {
+					e.emptyDisk()
+				} else {
+					must(t, os.Remove(filepath.Join(filepath.Dir(e.cache), "used0")))
+					must(t, os.Remove(filepath.Join(filepath.Dir(e.cache), "used1")))
+				}
+				want = strings.Join(slices.DeleteFunc(strings.Split(want, "\n"), func(l string) bool { return strings.HasPrefix(l, "last name") }), "\n")
+				same(t, "backing", describe(t, e.back), want)
+				e.unmount()
+				e.mount()
+				same(t, "the next mount", describe(t, e.mnt), want)
+				e.unmount()
+			})
+		}
+	}
+}
+
+// Without space for a new journal, the old one is used as it is, but for half a
+// line at its end.
+func TestJournalOpenedOnFullDisk(t *testing.T) {
+	defer func() { noCompactOnAppend = false }()
+	d := smallDisk(t, "size=1m")
+	j := openTestJournal(t, d)
+	noCompactOnAppend = true
+	appendAll(t, j, mknod("x", 9), rename("a", "b", 1), rename("b", "c", 1), mknod("a", 2), unlink("y", 8))
+	all := func(*Record) bool { return true }
+	x := j.Next(64, all)
+	j.Next(64, all)
+	y := j.Next(64, all)
+	must(t, j.Done(y, nil, 0)) // unlink y, out of order
+	must(t, j.Done(x, nil, 0))
+	noCompactOnAppend = false
+	must(t, j.Close())
+	f, err := os.OpenFile(j.path, os.O_WRONLY|os.O_APPEND, 0)
+	must(t, err)
+	_, err = f.WriteString(`{"s":9,"o":"mkn`)
+	must(t, err)
+	must(t, f.Close())
+	fillDisk(t, d)
+	was := statOf(t, j.path).Ino
+	j = openTestJournal(t, d)
+	if statOf(t, j.path).Ino != was {
+		t.Fatal("it is a new file: the disk is not full")
+	}
+	wantOps(t, j, "rename a b", "rename b c", "mknod a")
+	must(t, os.Remove(filepath.Join(d, "fill")))
+	appendAll(t, j, unlink("z", 7))
+	s, err := scanJournal(j.path)
+	must(t, err)
+	if len(s.bad) > 0 || len(s.good) != 6 {
+		t.Errorf("%d lines, %q", len(s.good), s.bad)
+	}
+	must(t, j.Close())
+	j = openTestJournal(t, d)
+	wantOps(t, j, "rename a c", "mknod a", "unlink z")
 }
