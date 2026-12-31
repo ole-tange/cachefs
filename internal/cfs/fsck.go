@@ -365,10 +365,13 @@ func (c *Fsck) Close() {
 	c.lockFd = -1
 }
 
+// ErrInUse: the cache is mounted, or checked by another process.
+var ErrInUse = errors.New("unmount it first")
+
 // lock takes the lock of the cache, if there is one: it makes no file.
 func (c *Fsck) lock() error {
 	inUse := func(how string) error {
-		return fmt.Errorf("the cache %s is in use by another cachefs%s: unmount it first", logName(c.cfg.CacheDir), how)
+		return fmt.Errorf("the cache %s is in use by another cachefs%s: %w", logName(c.cfg.CacheDir), how, ErrInUse)
 	}
 	c.hadLock = pathExists(filepath.Join(c.cfg.CacheDir, "lock"))
 	for _, mode := range []int{unix.O_RDONLY, unix.O_RDWR} { // NFS wants O_RDWR

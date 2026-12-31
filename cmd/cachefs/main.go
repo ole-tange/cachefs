@@ -7,6 +7,7 @@
 //
 //	cachefs [options] BACKING CACHE MOUNTPOINT
 //	cachefs fsck [options] CACHE
+//	cachefs ls --full CACHE
 //
 // Options are written --name (or -name), and may also come after the
 // positional arguments.
@@ -30,6 +31,9 @@ import (
 func main() {
 	if len(os.Args) > 1 && os.Args[1] == "fsck" {
 		os.Exit(fsckMain(os.Args[2:], os.Stdout, os.Stderr))
+	}
+	if len(os.Args) > 1 && os.Args[1] == "ls" {
+		os.Exit(lsMain(os.Args[2:], os.Stdout, os.Stderr))
 	}
 	log.SetFlags(0)
 	log.SetOutput(cfs.NewLogger(os.Stderr).Writer())
@@ -62,7 +66,8 @@ func main() {
 	)
 	flag.Usage = func() {
 		fmt.Fprintf(os.Stderr, "usage: %s [options] BACKING CACHE MOUNTPOINT\n", os.Args[0])
-		fmt.Fprintf(os.Stderr, "       %s fsck [options] CACHE    (check CACHE while it is not mounted)\n\n", os.Args[0])
+		fmt.Fprintf(os.Stderr, "       %s fsck [options] CACHE    (check CACHE while it is not mounted)\n", os.Args[0])
+		fmt.Fprintf(os.Stderr, "       %s ls --full CACHE         (list what is completely in it)\n\n", os.Args[0])
 		fmt.Fprintf(os.Stderr, "Options are written --name VALUE or --name=VALUE (-name works too);\n")
 		fmt.Fprintf(os.Stderr, "switch a default-on option off with --name=false.\n\n")
 		printDefaults(flag.CommandLine, os.Stderr)

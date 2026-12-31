@@ -79,6 +79,7 @@ backports), and a 64-bit machine.
 ```
 cachefs [options] BACKING CACHE MOUNTPOINT
 cachefs fsck [options] CACHE                 # check a cache that is not mounted
+cachefs ls --full [-0] CACHE                 # list the files that are completely in it
 ```
 
 Options are written `--name VALUE` or `--name=VALUE`, before or after the
@@ -240,6 +241,7 @@ touch MOUNTPOINT/.cachefs/sync   # write everything to BACKING and wait
 touch MOUNTPOINT/.cachefs/flush  # write everything in the background
 touch MOUNTPOINT/.cachefs/pause  # stop writing to BACKING
 touch MOUNTPOINT/.cachefs/resume # resume, or write held changes
+ls MOUNTPOINT/.cachefs/full/     # the files that are completely in the cache
 cat MOUNTPOINT/.cachefs/version  # version of the running cachefs
 cat MOUNTPOINT/.cachefs/prefetch # prefetch settings, key=value
 cat MOUNTPOINT/.cachefs/lru      # cached data, next to be evicted first: Start Size Name
@@ -265,6 +267,32 @@ scripts/cachefs-ino CACHE INO -m MOUNTPOINT -b BACKING
 `sync` when everything is in BACKING, and fails if it could not be done. Reading
 them changes nothing: `cat FILE` tells what the file does, and when it was last
 run and with what answer. (Before version 20261261 reading them triggered them.)
+
+### Which files are completely in the cache
+
+`.cachefs/full/` has the same directories as the mount, but only the files that
+can be read to the end without BACKING, and only the directories that have such
+files:
+
+```
+ls MOUNTPOINT/.cachefs/full/films/           # what can be seen without the network
+find MOUNTPOINT/.cachefs/full -type f
+mpv MOUNTPOINT/.cachefs/full/films/foo.mov   # the files can be read there, too
+```
+
+Nothing in it can be changed. It takes no space, and is always up to date: each
+listing looks at what is cached at that moment. Only if it takes long to find out
+which directories have full files (many files), that is remembered for ten times as
+long, at most a minute. Listing it never reads from BACKING. Files without cached
+data, such as empty files, are not in it.
+
+It is no promise for later: a file in it can be evicted when the space is needed.
+
+When the cache is not mounted, `cachefs ls --full CACHE` lists the names, one on
+each line, or with `-0` with a NUL after each. Do not use `du` or `find` on
+`CACHE/data` for this: a copy of the cache can have zeros on the disk where nothing
+is cached. Exit code: 0, 1 if it failed (also if the cache is mounted) or not all
+could be read, 2 for wrong options.
 
 `prefetch` takes one or more `key=value` lines (`enabled`, `stream`,
 `read_ahead`, `lead`, `max_ahead`, `jobs`, `cold_insert`, `rate`,

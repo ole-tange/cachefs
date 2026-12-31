@@ -12,6 +12,8 @@ cachefs - FUSE file system that caches a slow directory on a fast disk
 
 B<cachefs> [I<options>] I<BACKING> I<CACHE> I<MOUNTPOINT>
 
+B<cachefs> B<ls> B<--full> [B<-0>] I<CACHE>
+
 B<cachefs> B<--help> | B<--version>
 
 =head1 DESCRIPTION
@@ -33,6 +35,9 @@ A mount is refused if I<BACKING> does not look like the directory that I<CACHE>
 belongs to: at least half of a sample of the files that the cache knows must be
 there, and at least one of them unchanged. B<--force> mounts it anyway.
 
+B<cachefs ls --full> I<CACHE> lists the files that are completely in a cache that
+is not mounted, one on each line, or with B<-0> with a NUL after each.
+
 =head1 FILES
 
 These files are not shown by B<ls> I<MOUNTPOINT>. Reading them
@@ -44,6 +49,11 @@ instance by B<touch>, and tell how it went when they are read:
 =item I<MOUNTPOINT>/.cachefs/status
 
 Show the status.
+
+=item I<MOUNTPOINT>/.cachefs/full/
+
+The files that are completely in the cache, in the same directories as in
+I<MOUNTPOINT>. They can be read, but not changed.
 
 =item I<MOUNTPOINT>/.cachefs/sync
 
