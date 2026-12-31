@@ -363,7 +363,9 @@ func (st *fileState) materializeLocked() error {
 	}
 	fs := st.fs
 	lp := fs.linkPath(st.ino)
-	os.MkdirAll(filepath.Dir(lp), 0700)
+	if err := os.MkdirAll(filepath.Dir(lp), 0700); err != nil {
+		return err
+	}
 	if fs.linkIno(st.ino) != st.ino {
 		os.Remove(lp)
 		src := fmt.Sprintf("/proc/self/fd/%d", st.fd)
@@ -374,12 +376,18 @@ func (st *fileState) materializeLocked() error {
 			// Deleted while open: track blocks in memory only.
 		}
 	}
+	gen := st.gen
 	st.gen = newGen()
 	st.flags |= fData
 	st.metaDirty = true
 	// The journal names the generation, and only the meta file knows the
 	// size in backing: after a crash both must be there.
-	return st.persistLocked(false)
+	if err := st.persistLocked(false); err != nil {
+		st.gen = gen
+		st.flags &^= fData
+		return err
+	}
+	return nil
 }
 
 func (fs *FS) putState(st *fileState) { fs.putStateTry(st, true) }

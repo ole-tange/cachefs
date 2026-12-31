@@ -61,6 +61,15 @@ func readUpTo(p string, limit int64) ([]byte, error) {
 func asPathErr(err error, pe **os.PathError) bool { return errors.As(err, pe) }
 func asLinkErr(err error, le **os.LinkError) bool { return errors.As(err, le) }
 
+// fallocate allocates or removes the space of a part of an open file.
+func fallocate(fd int, mode uint32, off, n int64) error {
+	for {
+		if err := unix.Fallocate(fd, mode, off, n); err != unix.EINTR {
+			return err
+		}
+	}
+}
+
 const (
 	renameNoreplace = 1 // RENAME_NOREPLACE
 	renameExchange  = 2 // RENAME_EXCHANGE

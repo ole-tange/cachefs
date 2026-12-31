@@ -9,7 +9,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -344,11 +343,7 @@ func TestJournalDoneLost(t *testing.T) {
 // A full disk: a line that cannot be written leaves nothing behind, and
 // the journal goes on when there is room.
 func TestJournalDiskFull(t *testing.T) {
-	d := t.TempDir()
-	if out, err := exec.Command("mount", "-t", "tmpfs", "-o", "size=40k", "tmpfs", d).CombinedOutput(); err != nil {
-		t.Skipf("mount: %v %s", err, out)
-	}
-	defer exec.Command("umount", d).Run()
+	d := smallDisk(t, "size=40k")
 	fill := filepath.Join(d, "fill")
 	must(t, os.WriteFile(fill, make([]byte, 16<<10), 0600))
 	j := openTestJournal(t, d)
@@ -373,28 +368,36 @@ func TestJournalDiskFull(t *testing.T) {
 	if failed < 20 {
 		t.Fatalf("the disk was not full (%d)", failed)
 	}
-	// A record merged while the disk is full is written later.
-	must(t, os.WriteFile(fill, nil, 0600))
-	f, err := os.OpenFile(fill, os.O_WRONLY, 0)
-	must(t, err)
-	for {
-		if _, err := f.Write(make([]byte, 100)); err != nil {
+	// No record is merged or forgotten while the disk is full, unless the
+	// operation is done already. Then it is written later.
+	fillDisk(t, d)
+	was, want := "", ""
+	for i := range 100 {
+		was = pendingOps(j)
+		to := fmt.Sprintf("a new name for the last file %d", i)
+		if j.Append(rename(j.pending[n-1].P, to, 0)) != nil {
+			want = to
 			break
 		}
 	}
-	f.Close()
-	for i := range 100 {
-		if err := j.Append(rename(j.pending[n-1].P, fmt.Sprintf("a new name for the last file %d", i), 0)); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if len(j.late) == 0 {
+	if want == "" {
 		t.Fatal("the disk was not full")
 	}
-	want := j.pending[n-1].P
+	if got := pendingOps(j); got != was {
+		t.Errorf("a failed append changed the records:\n%s\nwas:\n%s", got, was)
+	}
+	for i := 0; j.Unwritten() == 0; i++ { // there may be space for a few short lines
+		want = fmt.Sprintf("the name after that %d", i)
+		if err := j.AppendDone(rename(j.pending[n-1].P, want, 0)); (err == nil) != (j.Unwritten() == 0) || i == 100 {
+			t.Fatalf("%v, %d not written", err, j.Unwritten())
+		}
+	}
+	if j.Sync() == nil {
+		t.Error("synced, but a line is only in memory")
+	}
 	must(t, os.Remove(fill))
 	must(t, j.Close())
-	j, err = loadJournal(d)
+	j, err := loadJournal(d)
 	must(t, err)
 	if got := j.pending[n-1].P; got != want || len(j.pending) != n {
 		t.Errorf("%q, want %q; %d records, want %d", got, want, len(j.pending), n)

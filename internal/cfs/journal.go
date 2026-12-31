@@ -19,6 +19,8 @@ import (
 	"sync/atomic"
 	"time"
 	"unicode/utf8"
+
+	"golang.org/x/sys/unix"
 )
 
 // Journal operations. Namespace ops are replayed against the backing
@@ -172,12 +174,14 @@ type Journal struct {
 	donePath string
 
 	// chain is the checksum of the last line, size that of the file. torn:
-	// there is half a line after it, from a write that failed. late: new
-	// versions of records that could not be written yet (seal.go).
+	// there is half a line after it, from a write that failed. late: lines
+	// that could not be written yet (seal.go). room: there is space on the
+	// disk for the file up to here (Reserve).
 	chain uint32
 	size  int64
 	torn  bool
 	late  [][]byte
+	room  int64
 }
 
 // OpenJournal loads the journal in dir and makes it ready for appending.
@@ -203,6 +207,7 @@ func OpenJournal(dir string) (*Journal, error) {
 	if err != nil {
 		return nil, err
 	}
+	j.allocate(journalRoom)
 	return j, nil
 }
 
@@ -403,28 +408,94 @@ func (j *Journal) writeTo(path string) error {
 	return f.Sync()
 }
 
-// Append adds a record. The record is written to the OS page cache
-// immediately; Sync makes it durable.
-func (j *Journal) Append(r *Record) error {
+// journalRoom is how much space is allocated for the journal at a time, ahead
+// of its end.
+const journalRoom = 128 << 10
+
+// Reserve makes sure that there is space on the disk for the records rs. It
+// comes before an operation changes the cache: a change that cannot be
+// written down would never reach backing. After an error nothing may change.
+// Only the caller may append before it has appended rs (it holds nsMu). Only
+// the paths and values in rs matter.
+func (j *Journal) Reserve(rs ...*Record) error {
 	j.mu.Lock()
 	defer j.mu.Unlock()
+	return j.reserve(rs...)
+}
+
+func (j *Journal) reserve(rs ...*Record) error {
+	if err := j.writeLate(); err != nil {
+		return err
+	}
+	n := int64(0)
+	for _, r := range rs {
+		n += r.maxLine()
+	}
+	if j.size+n <= j.room {
+		return nil
+	}
+	if n < journalRoom && j.allocate(journalRoom) == nil {
+		return nil
+	}
+	return j.allocate(n)
+}
+
+// allocate allocates the space for the next n bytes of the journal. The file
+// keeps its size. Without an error there still may be none, if the file system
+// cannot do that. Caller holds j.mu.
+func (j *Journal) allocate(n int64) error {
+	switch err := fallocate(int(j.f.Fd()), unix.FALLOC_FL_KEEP_SIZE, j.size, n); err {
+	case nil:
+		j.room = j.size + n
+		return nil
+	case unix.ENOTSUP, unix.ENOSYS, unix.EINVAL:
+		return nil
+	default:
+		return err
+	}
+}
+
+// maxLine is more than the line of r can take in the journal.
+func (r *Record) maxLine() int64 {
+	// A byte takes up to 6 in JSON, and a name that is not UTF-8 is in the
+	// line twice.
+	return 1024 + 8*int64(len(r.P)+len(r.P2)+len(r.Name)) + 2*int64(len(r.Val))
+}
+
+// Append adds a record. The record is written to the OS page cache
+// immediately; Sync makes it durable. After an error nothing has changed.
+func (j *Journal) Append(r *Record) error { return j.append(r, false) }
+
+// AppendDone is Append for an operation that the cache has done already. The
+// record is kept in any case, so the flusher does it in backing. An error says
+// that it is only in memory. Then writing it is tried again before the next
+// line, and Sync fails until that is done.
+func (j *Journal) AppendDone(r *Record) error { return j.append(r, true) }
+
+func (j *Journal) append(r *Record, done bool) error {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	// Before compaction, which forgets records that r makes needless.
+	if err := j.reserve(r); err != nil && !done {
+		return err
+	}
 	r.Time = time.Now().UnixNano()
 	if !noCompactOnAppend && j.compact(r) {
 		// The merged record was rewritten instead.
 		j.cond.Broadcast()
-		return nil
+		return j.keepLate(done)
 	}
 	r.Seq = j.nextSeq
 	j.nextSeq++
 	b, err := json.Marshal(r)
-	r.Cancel, r.X = nil, nil // written; a later rewrite need not repeat them
 	if err != nil {
 		return err
 	}
-	if err := j.writeLate(); err != nil {
-		return err
-	}
-	if err := j.writeLine(b); err != nil {
+	keep := done || r.Cancel != nil
+	r.Cancel, r.X = nil, nil // written; a later rewrite need not repeat them
+	j.late = append(j.late, b)
+	if err := j.writeLate(); err != nil && !keep {
+		j.late = j.late[:len(j.late)-1]
 		return err
 	}
 	j.pending = append(j.pending, r)
@@ -438,7 +509,24 @@ func (j *Journal) Append(r *Record) error {
 		j.renames++
 	}
 	j.cond.Broadcast()
-	return nil
+	return j.keepLate(done)
+}
+
+// keepLate returns an error if lines are only in memory and the caller wants
+// to know. Caller holds j.mu.
+func (j *Journal) keepLate(want bool) error {
+	if !want || len(j.late) == 0 {
+		return nil
+	}
+	return j.writeLate()
+}
+
+// Unwritten returns how many lines are only in memory, because they could not
+// be written.
+func (j *Journal) Unwritten() int {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	return len(j.late)
 }
 
 // related reports whether paths a and b are the same or one is inside
@@ -948,8 +1036,9 @@ func (j *Journal) writeLine(b []byte) error {
 		j.torn = false
 	}
 	b, own := sealLine(b, j.chain)
-	if _, err := j.f.Write(b); err != nil {
-		j.torn = j.f.Truncate(j.size) != nil
+	if _, err := journalWrite(j.f, b); err != nil {
+		// That frees the space beyond the end, too.
+		j.torn, j.room = j.f.Truncate(j.size) != nil, 0
 		return err
 	}
 	j.chain = own
@@ -958,6 +1047,9 @@ func (j *Journal) writeLine(b []byte) error {
 	j.writes.Add(1)
 	return nil
 }
+
+// journalWrite writes a line to the journal. Tests let it fail.
+var journalWrite = (*os.File).Write
 
 // Next picks the oldest record that can be applied now: it is idle,
 // not waiting for a retry, eligible (flush delay, pause), and touches
@@ -1089,7 +1181,9 @@ func (j *Journal) Done(r *Record, err error, backoff time.Duration) error {
 		if err := j.f.Truncate(0); err != nil {
 			return err
 		}
-		j.chain, j.size, j.torn = 0, 0, false
+		j.chain, j.size, j.torn, j.room = 0, 0, false, 0
+		// Before others take the space.
+		j.allocate(journalRoom)
 		if j.doneF != nil {
 			j.doneF.Truncate(0)
 		}

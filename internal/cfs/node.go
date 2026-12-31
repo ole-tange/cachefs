@@ -156,6 +156,21 @@ func (cfs *FS) setOwnerMode(cp string, typ, mode, uid, gid uint32, rdev uint64) 
 	})
 }
 
+// reserve makes sure that operations with the paths and values of rs can be
+// recorded. It comes before the cache is changed: after an error the operation
+// must fail and change nothing. Caller holds nsMu until record.
+func (cfs *FS) reserve(rs ...*Record) syscall.Errno {
+	return errnoOf(cfs.j.Reserve(rs...))
+}
+
+// record appends the record of an operation that is done in the cache. Caller
+// holds nsMu.
+func (cfs *FS) record(r *Record) {
+	if err := cfs.j.AppendDone(r); err != nil {
+		cfs.log.Printf("journal: %v; until it can be written, a change is only in memory (%s): %s", err, r.Op, recNames(r))
+	}
+}
+
 func (n *Node) Setattr(ctx context.Context, f fs.FileHandle, in *fuse.SetAttrIn, out *fuse.AttrOut) syscall.Errno {
 	cfs := n.cfs
 	if sz, ok := in.GetSize(); ok {
@@ -191,6 +206,11 @@ func (n *Node) Setattr(ctx context.Context, f fs.FileHandle, in *fuse.SetAttrIn,
 		}
 		cfs.fixStat(&cur, bt)
 		typ := cur.Mode & unix.S_IFMT
+		each := &Record{P: rel}
+		if e := cfs.reserve(each, each, each); e != 0 {
+			cfs.nsMu.Unlock()
+			return e
+		}
 		if mok {
 			cur.Mode = typ | mode&07777
 			if cfs.isRoot {
@@ -201,7 +221,7 @@ func (n *Node) Setattr(ctx context.Context, f fs.FileHandle, in *fuse.SetAttrIn,
 			} else {
 				cfs.setOwnerMode(cp, typ, mode, cur.Uid, cur.Gid, cur.Rdev)
 			}
-			cfs.j.Append(&Record{Op: OpChmod, P: rel, Mode: mode & 07777, Ino: regIno(&cur)})
+			cfs.record(&Record{Op: OpChmod, P: rel, Mode: mode & 07777, Ino: regIno(&cur)})
 		}
 		if uok || gok {
 			if uok {
@@ -218,7 +238,7 @@ func (n *Node) Setattr(ctx context.Context, f fs.FileHandle, in *fuse.SetAttrIn,
 			} else {
 				cfs.setOwnerMode(cp, typ, cur.Mode, cur.Uid, cur.Gid, cur.Rdev)
 			}
-			cfs.j.Append(&Record{Op: OpChown, P: rel, Uid: int(cur.Uid), Gid: int(cur.Gid), Ino: regIno(&cur)})
+			cfs.record(&Record{Op: OpChown, P: rel, Uid: int(cur.Uid), Gid: int(cur.Gid), Ino: regIno(&cur)})
 		}
 		if mtok || atok {
 			r := &Record{Op: OpUtimes, P: rel, AOmit: !atok, MOmit: !mtok, Ino: regIno(&cur)}
@@ -232,7 +252,7 @@ func (n *Node) Setattr(ctx context.Context, f fs.FileHandle, in *fuse.SetAttrIn,
 				cfs.nsMu.Unlock()
 				return errnoOf(err)
 			}
-			cfs.j.Append(r)
+			cfs.record(r)
 		}
 		cfs.nsMu.Unlock()
 	}
@@ -370,6 +390,11 @@ func (n *Node) Mkdir(ctx context.Context, name string, mode uint32, out *fuse.En
 	cfs.nsMu.Lock()
 	rel := n.childRel(name)
 	cp := cfs.cpath(rel)
+	r := &Record{Op: OpMkdir, P: rel, Mode: mode & 07777, Uid: int(uid), Gid: int(gid), Pd: n.ino()}
+	if e := cfs.reserve(r); e != 0 {
+		cfs.nsMu.Unlock()
+		return nil, e
+	}
 	if err := unix.Mkdir(cp, 0700); err != nil {
 		cfs.nsMu.Unlock()
 		return nil, errnoOf(err)
@@ -378,7 +403,8 @@ func (n *Node) Mkdir(ctx context.Context, name string, mode uint32, out *fuse.En
 	cfs.setListed(rel)
 	var dst unix.Stat_t
 	unix.Lstat(cp, &dst)
-	cfs.j.Append(&Record{Op: OpMkdir, P: rel, Mode: mode & 07777, Uid: int(uid), Gid: int(gid), Ino: dst.Ino, Pd: n.ino()})
+	r.Ino = dst.Ino
+	cfs.record(r)
 	cfs.nsMu.Unlock()
 	return n.entry(ctx, rel, out)
 }
@@ -393,6 +419,11 @@ func (n *Node) Mknod(ctx context.Context, name string, mode, rdev uint32, out *f
 	cfs.nsMu.Lock()
 	rel := n.childRel(name)
 	cp := cfs.cpath(rel)
+	r := &Record{Op: OpMknod, P: rel, Mode: mode, Rdev: uint64(rdev), Uid: int(uid), Gid: int(gid), Pd: n.ino()}
+	if e := cfs.reserve(r); e != 0 {
+		cfs.nsMu.Unlock()
+		return nil, e
+	}
 	err := unix.Mknod(cp, typ|0600, int(rdev))
 	if err == unix.EPERM && !cfs.isRoot && typ != unix.S_IFREG {
 		var fd int
@@ -406,38 +437,45 @@ func (n *Node) Mknod(ctx context.Context, name string, mode, rdev uint32, out *f
 		return nil, errnoOf(err)
 	}
 	cfs.setOwnerMode(cp, typ, mode, uid, gid, uint64(rdev))
-	var ino uint64
 	if typ == unix.S_IFREG {
-		ino = cfs.newLocalFile(cp)
+		var e syscall.Errno
+		if r.Ino, e = cfs.newLocalFile(cp); e != 0 {
+			cfs.nsMu.Unlock()
+			return nil, e
+		}
 	}
-	cfs.j.Append(&Record{Op: OpMknod, P: rel, Mode: mode, Rdev: uint64(rdev), Uid: int(uid), Gid: int(gid), Ino: ino, Pd: n.ino()})
+	cfs.record(r)
 	cfs.nsMu.Unlock()
 	return n.entry(ctx, rel, out)
 }
 
 // newLocalFile writes the meta file of a file created locally: it has
-// no data in the backing directory. It returns the file's inode (0 if
-// it cannot be found).
-func (cfs *FS) newLocalFile(cp string) uint64 {
+// no data in the backing directory. It returns the file's inode. If the meta
+// file cannot be written, it removes the file again.
+func (cfs *FS) newLocalFile(cp string) (uint64, syscall.Errno) {
 	var s unix.Stat_t
-	if unix.Lstat(cp, &s) != nil {
-		return 0
+	if err := unix.Lstat(cp, &s); err != nil {
+		return 0, errnoOf(err)
 	}
 	st, err := cfs.getState(s.Ino, func() (int, error) {
 		return unix.Open(cp, unix.O_RDWR|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
 	})
 	if err != nil {
-		return s.Ino
+		unix.Unlink(cp)
+		cfs.entryGone(s.Ino)
+		return 0, errnoOf(err)
 	}
 	st.mu.Lock()
 	st.backingSize = 0
 	st.gen = 0
-	if err := st.materializeLocked(); err == nil {
-		st.persistLocked(false)
-	}
+	err = st.materializeLocked()
 	st.mu.Unlock()
+	if err != nil {
+		unix.Unlink(cp)
+		cfs.entryGone(s.Ino)
+	}
 	cfs.putState(st)
-	return s.Ino
+	return s.Ino, errnoOf(err)
 }
 
 func (n *Node) Create(ctx context.Context, name string, flags uint32, mode uint32, out *fuse.EntryOut) (*fs.Inode, fs.FileHandle, uint32, syscall.Errno) {
@@ -449,6 +487,11 @@ func (n *Node) Create(ctx context.Context, name string, flags uint32, mode uint3
 	cfs.nsMu.Lock()
 	rel := n.childRel(name)
 	cp := cfs.cpath(rel)
+	r := &Record{Op: OpMknod, P: rel, Mode: unix.S_IFREG | mode&07777, Uid: int(uid), Gid: int(gid), Pd: n.ino()}
+	if e := cfs.reserve(r); e != 0 {
+		cfs.nsMu.Unlock()
+		return nil, nil, 0, e
+	}
 	fd, err := unix.Open(cp, unix.O_CREAT|unix.O_EXCL|unix.O_RDWR|unix.O_CLOEXEC, 0600)
 	if err == unix.EEXIST && flags&syscall.O_EXCL == 0 {
 		cfs.nsMu.Unlock()
@@ -476,8 +519,12 @@ func (n *Node) Create(ctx context.Context, name string, flags uint32, mode uint3
 	}
 	unix.Close(fd)
 	cfs.setOwnerMode(cp, unix.S_IFREG, mode, uid, gid, 0)
-	ino := cfs.newLocalFile(cp)
-	cfs.j.Append(&Record{Op: OpMknod, P: rel, Mode: unix.S_IFREG | mode&07777, Uid: int(uid), Gid: int(gid), Ino: ino, Pd: n.ino()})
+	var e syscall.Errno
+	if r.Ino, e = cfs.newLocalFile(cp); e != 0 {
+		cfs.nsMu.Unlock()
+		return nil, nil, 0, e
+	}
+	cfs.record(r)
 	cfs.nsMu.Unlock()
 	ch, e := n.entry(ctx, rel, out)
 	if e != 0 {
@@ -500,12 +547,17 @@ func (n *Node) Symlink(ctx context.Context, target, name string, out *fuse.Entry
 	cfs.nsMu.Lock()
 	rel := n.childRel(name)
 	cp := cfs.cpath(rel)
+	r := &Record{Op: OpSymlink, P: rel, Name: target, Uid: int(uid), Gid: int(gid), Pd: n.ino()}
+	if e := cfs.reserve(r); e != 0 {
+		cfs.nsMu.Unlock()
+		return nil, e
+	}
 	if err := unix.Symlink(target, cp); err != nil {
 		cfs.nsMu.Unlock()
 		return nil, errnoOf(err)
 	}
 	cfs.setOwnerMode(cp, unix.S_IFLNK, 0777, uid, gid, 0)
-	cfs.j.Append(&Record{Op: OpSymlink, P: rel, Name: target, Uid: int(uid), Gid: int(gid), Pd: n.ino()})
+	cfs.record(r)
 	cfs.nsMu.Unlock()
 	return n.entry(ctx, rel, out)
 }
@@ -522,11 +574,16 @@ func (n *Node) Link(ctx context.Context, target fs.InodeEmbedder, name string, o
 	cfs.nsMu.Lock()
 	rel := n.childRel(name)
 	trel := t.rel()
+	r := &Record{Op: OpLink, P: rel, P2: trel, Ino: t.ino(), Pd: n.ino()}
+	if e := cfs.reserve(r); e != 0 {
+		cfs.nsMu.Unlock()
+		return nil, e
+	}
 	if err := unix.Link(cfs.cpath(trel), cfs.cpath(rel)); err != nil {
 		cfs.nsMu.Unlock()
 		return nil, errnoOf(err)
 	}
-	cfs.j.Append(&Record{Op: OpLink, P: rel, P2: trel, Ino: t.ino(), Pd: n.ino()})
+	cfs.record(r)
 	cfs.nsMu.Unlock()
 	return n.entry(ctx, rel, out)
 }
@@ -629,10 +686,13 @@ func (n *Node) Unlink(ctx context.Context, name string) syscall.Errno {
 	}
 	r := &Record{Op: OpUnlink, P: rel, Ino: regIno(&st), Pd: n.ino()}
 	cfs.noteVictim(r, cp, &st, h, hasMeta)
+	if e := cfs.reserve(r); e != 0 {
+		return e
+	}
 	if err := unix.Unlink(cp); err != nil {
 		return errnoOf(err)
 	}
-	cfs.j.Append(r)
+	cfs.record(r)
 	cfs.removed(&st, h, hasMeta)
 	return 0
 }
@@ -657,10 +717,14 @@ func (n *Node) Rmdir(ctx context.Context, name string) syscall.Errno {
 	cfs.nsMu.Lock()
 	defer cfs.nsMu.Unlock()
 	rel = n.childRel(name)
+	r := &Record{Op: OpRmdir, P: rel, Ino: st.Ino, Pd: n.ino()}
+	if e := cfs.reserve(r); e != 0 {
+		return e
+	}
 	if err := unix.Rmdir(cfs.cpath(rel)); err != nil {
 		return errnoOf(err)
 	}
-	cfs.j.Append(&Record{Op: OpRmdir, P: rel, Ino: st.Ino, Pd: n.ino()})
+	cfs.record(r)
 	cfs.entryGone(st.Ino)
 	return 0
 }
@@ -723,13 +787,16 @@ func (n *Node) Rename(ctx context.Context, name string, newParent fs.InodeEmbedd
 		r.RIno = regIno(&victim)
 		cfs.noteVictim(r, cfs.cpath(dstRel), &victim, vh, vHasMeta)
 	}
+	if e := cfs.reserve(r); e != 0 {
+		return e
+	}
 	if err := unix.Renameat2(unix.AT_FDCWD, cfs.cpath(src), unix.AT_FDCWD, cfs.cpath(dstRel), uint(flags)); err != nil {
 		return errnoOf(err)
 	}
 	if sameFile {
 		return 0 // two names of one file: rename(2) has done nothing
 	}
-	cfs.j.Append(r)
+	cfs.record(r)
 	if hasVictim {
 		cfs.removed(&victim, vh, vHasMeta)
 	}
@@ -781,10 +848,14 @@ func (n *Node) Setxattr(ctx context.Context, attr string, data []byte, flags uin
 	cfs.nsMu.Lock()
 	defer cfs.nsMu.Unlock()
 	rel := n.rel()
+	r := &Record{Op: OpSetxattr, P: rel, Name: attr, Val: append([]byte(nil), data...), Ino: n.regIno()}
+	if e := cfs.reserve(r); e != 0 {
+		return e
+	}
 	if err := unix.Lsetxattr(cfs.cpath(rel), attr, data, int(flags)); err != nil {
 		return errnoOf(err)
 	}
-	cfs.j.Append(&Record{Op: OpSetxattr, P: rel, Name: attr, Val: append([]byte(nil), data...), Ino: n.regIno()})
+	cfs.record(r)
 	return 0
 }
 
@@ -796,10 +867,14 @@ func (n *Node) Removexattr(ctx context.Context, attr string) syscall.Errno {
 	cfs.nsMu.Lock()
 	defer cfs.nsMu.Unlock()
 	rel := n.rel()
+	r := &Record{Op: OpRmxattr, P: rel, Name: attr, Ino: n.regIno()}
+	if e := cfs.reserve(r); e != 0 {
+		return e
+	}
 	if err := unix.Lremovexattr(cfs.cpath(rel), attr); err != nil {
 		return errnoOf(err)
 	}
-	cfs.j.Append(&Record{Op: OpRmxattr, P: rel, Name: attr, Ino: n.regIno()})
+	cfs.record(r)
 	return 0
 }
 
