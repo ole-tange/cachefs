@@ -41,6 +41,8 @@ import (
 //	        Start (MiB into the file), Size (MiB cached) and Name, one
 //	        line per run of extents of one file that follow each other
 //	        both in the LRU and in the file (see lrulist.go)
+//	full    a directory with the files that are completely in the cache
+//	        (full.go)
 //	prefetch
 //	        prefetch settings as key=value lines; writing key=value
 //	        lines changes them (EINVAL and no change on a bad line)
@@ -75,6 +77,9 @@ func (cfs *FS) ctlInode(ctx context.Context, parent *Node, out *fuse.EntryOut) *
 
 var ctlFiles = []string{"sync", "flush", "pause", "resume", "status", "version", "stacks", "prefetch", "list-open-files", "lru"}
 
+// ctlFull is the directory of full files (full.go).
+const ctlFull = "full"
+
 // ctlWritable reports whether a control file can be written.
 func ctlWritable(name string) bool { return name == "prefetch" || ctlIsAction(name) }
 
@@ -99,11 +104,14 @@ func (cfs *FS) ctlAttr(name string, a *fuse.Attr) {
 func (d *ctlDir) Getattr(ctx context.Context, f fs.FileHandle, out *fuse.AttrOut) syscall.Errno {
 	out.Mode = syscall.S_IFDIR | 0555
 	out.Ino = ctlIno
-	out.Nlink = 2
+	out.Nlink = 3 // itself, its name and full/
 	return 0
 }
 
 func (d *ctlDir) Lookup(ctx context.Context, name string, out *fuse.EntryOut) (*fs.Inode, syscall.Errno) {
+	if name == ctlFull {
+		return d.cfs.fullDirInode(ctx, &d.Inode, "", out)
+	}
 	for i, n := range ctlFiles {
 		if n == name {
 			ino := uint64(ctlIno + 1 + i)
@@ -120,7 +128,7 @@ func (d *ctlDir) Lookup(ctx context.Context, name string, out *fuse.EntryOut) (*
 }
 
 func (d *ctlDir) Readdir(ctx context.Context) (fs.DirStream, syscall.Errno) {
-	var es []fuse.DirEntry
+	es := []fuse.DirEntry{{Name: ctlFull, Mode: syscall.S_IFDIR, Ino: fullDirIno("")}}
 	for i, n := range ctlFiles {
 		es = append(es, fuse.DirEntry{Name: n, Mode: syscall.S_IFREG, Ino: uint64(ctlIno + 1 + i)})
 	}

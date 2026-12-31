@@ -1463,9 +1463,34 @@ reading one tells what it does, and when it was last run and with what answer:
 | `version` | Version of the running cachefs |
 | `stacks` | Goroutine dump (for bug reports) |
 | `lru` | The cached data in LRU order, next to be evicted first: `Start` (MiB into the file), `Size` (MiB cached) and `Name`. Extents of one file that follow each other in the LRU and in the file are one line |
+| `full/` | A directory with the files that are completely in the cache (see below) |
 | `list-open-files` | `scripts/list-open-files`: without arguments lists what keeps the mount busy (see *Shutdown*) |
 
-The contents are made at `open` and read with direct I/O. Some kernels and
+`full/` (`full.go`) shows the tree of the mount with only the full files, and only
+the directories that have one somewhere below. Nothing of it is stored. A stored
+tree would have to follow every fetch, eviction, truncation and rename, and a
+rename of a directory would be two renames that a crash can separate; hard links
+to the data files would keep the space of deleted files. A file is full if a block
+of it is cached and no block below the size in backing is missing. That is read
+from its words, in memory or in the meta file, at each `lookup` and `readdir`. The
+kernel may keep names and attributes for one clock tick only. To find the
+directories, `readdir` walks `data/` below each of them until it meets a full file;
+files without an extent in the LRU are passed over by the inode number that
+`readdir` gives. The answers are kept for ten times as long as the walk took (at
+most a minute), so that `find` does not walk the same directories at each level.
+A lookup by name does not check whether a directory has full files.
+
+The files in `full/` are read through the same file state as those in the mount: a
+block that is evicted meanwhile is fetched again, checksums are checked, and the
+first open compares the file with backing. They have the attributes of the file
+without the write permissions, and another inode number, so that the kernel and
+tools take them for other files.
+
+`cachefs ls --full CACHE` lists the same files of a cache that is not mounted. It
+takes the lock as fsck does, and refuses a cache that was moved, because its meta
+files have the inode numbers of the old place.
+
+The contents of the files are made at `open` and read with direct I/O. Some kernels and
 tools still trust the size, so all files show their real size.
 `tail` takes the size from `fstat` or `lseek(SEEK_END)` after `open` and reads
 only up to it, so the size must be that of the open file's content, not of an
