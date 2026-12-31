@@ -491,15 +491,9 @@ func randomOnFullDisk(t *testing.T, r *rand.Rand) {
 		b := make([]byte, n)
 		if r.Intn(2) == 0 {
 			n, err := unix.Pread(int(f.Fd()), b, int64(off))
-			if err != nil {
-				if err != unix.ENOSPC {
-					t.Fatal(err)
-				}
-				failed++
-			} else if n > 0 && !bytes.Equal(b[:n], want[off:off+n]) {
+			must(t, err) // also without space to store what is read
+			if !bytes.Equal(b[:n], want[min(off, len(want)):min(off+len(b), len(want))]) {
 				t.Fatalf("step %d: wrong data read, %d bytes at %d", step, n, off)
-			} else if n < min(len(b), len(want)-off) {
-				short++
 			}
 		} else {
 			r.Read(b)
@@ -549,7 +543,7 @@ func randomOnFullDisk(t *testing.T, r *rand.Rand) {
 	e.leaveFree(2 << 20)
 	e.sync()
 	e.backingIs("f", want)
-	t.Logf("block size %d: %d failed, %d short", bs, failed, short)
+	t.Logf("block size %d: %d failed, %d short, %d reads not stored", bs, failed, short, e.fs.uncachedReads.Load())
 	e.unmount()
 }
 
@@ -745,4 +739,29 @@ func TestJournalOpenedOnFullDisk(t *testing.T) {
 	must(t, j.Close())
 	j = openTestJournal(t, d)
 	wantOps(t, j, "rename a c", "mknod a", "unlink z")
+}
+
+// What cannot be stored in the cache is still read.
+func TestReadOnFullDisk(t *testing.T) {
+	e := newSmallEnv(t, Config{BlockSize: 1 << 20}, "size=4m")
+	want := pattern(1, 5<<20+1234)
+	must(t, os.WriteFile(e.b("f"), want, 0644))
+	must(t, os.WriteFile(e.b("cached"), want[:1<<20], 0644))
+	e.mount()
+	os.ReadFile(e.m("cached"))
+	must(t, unix.Access(e.m("f"), unix.R_OK))
+	e.fillDisk()
+	for _, f := range []string{"f", "cached"} {
+		if b, err := os.ReadFile(e.m(f)); err != nil || !bytes.Equal(b, want[:len(b)]) || len(b) < 1<<20 {
+			t.Errorf("%s: %d bytes, %v", f, len(b), err)
+		}
+	}
+	if b, err := os.ReadFile(e.m("f")); err != nil || !bytes.Equal(b, want) {
+		t.Errorf("read again: %d bytes, %v", len(b), err)
+	}
+	e.emptyDisk()
+	if b, err := os.ReadFile(e.m("f")); err != nil || !bytes.Equal(b, want) {
+		t.Errorf("with space: %d bytes, %v", len(b), err)
+	}
+	e.unmount()
 }

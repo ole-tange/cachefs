@@ -223,6 +223,7 @@ type FS struct {
 	demandStallNs   atomic.Int64
 	demandInflight  atomic.Int32 // client fetches running
 	readRetries     atomic.Int64 // reads redone after an eviction
+	uncachedReads   atomic.Int64 // reads from backing without storing the data
 	// Prefetched bytes later read by a client, and evicted unread.
 	prefetchUsedByte   atomic.Int64
 	prefetchWastedByte atomic.Int64

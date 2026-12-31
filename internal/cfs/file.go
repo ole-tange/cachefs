@@ -51,6 +51,14 @@ func (h *fileHandle) Read(ctx context.Context, dest []byte, off int64) (fuse.Rea
 		}
 		waited, e := st.ensure(off, end)
 		st.fs.demandWaited(waited)
+		if e == unix.ENOSPC || e == unix.EDQUOT {
+			// No space to store it.
+			n, e := st.readDirect(dest, off)
+			if e != 0 {
+				return nil, e
+			}
+			return fuse.ReadResultData(dest[:n]), 0
+		}
 		if e == 0 {
 			e = st.checkRange(off, end)
 		}
@@ -296,47 +304,8 @@ func (st *fileState) fetch(b0, b1 int64, prefetch bool) syscall.Errno {
 		return e
 	}
 	buf := make([]byte, end-start)
-	n := 0
-	tries := 0
-	for n < len(buf) {
-		t0 := fs.bstats.begin()
-		m, err := backingPread(bfd, buf[n:], start+int64(n))
-		fs.bstats.end(t0, int64(max(m, 0)), prefetch)
-		if err == unix.EINTR {
-			continue
-		}
-		if err != nil {
-			tries++
-			if prefetch {
-				return errnoOf(err)
-			}
-			rel, _ := st.rel()
-			var bst unix.Stat_t
-			bsz := "?"
-			if unix.Fstat(bfd, &bst) == nil {
-				bsz = fmt.Sprint(bst.Size)
-			}
-			if tries <= len(fetchRetry) {
-				fs.log.Printf("fetch ino %d [%d,%d), backing size %s: %v; retrying in %v: %s", st.ino, start+int64(n), end, bsz, err, fetchRetry[tries-1], logName(rel))
-				time.Sleep(fetchRetry[tries-1])
-				continue
-			}
-			fs.log.Printf("fetch ino %d [%d,%d), backing size %s: %v; giving up: %s", st.ino, start+int64(n), end, bsz, err, logName(rel))
-			return errnoOf(err)
-		}
-		if m == 0 {
-			break // backing file is shorter: rest is zeros
-		}
-		n += m
-	}
-	for i := n; i < len(buf); i++ {
-		buf[i] = 0
-	}
-	fs.fetchedByte.Add(int64(n))
-	if prefetch {
-		fs.prefetchByte.Add(int64(n))
-	} else {
-		fs.demandFetchByte.Add(int64(n))
+	if e := st.readBacking(bfd, buf, start, prefetch); e != 0 {
+		return e
 	}
 
 	crcs := make([]uint32, b1-b0)
@@ -399,6 +368,54 @@ func (st *fileState) fetch(b0, b1 int64, prefetch bool) syscall.Errno {
 		}
 	}
 	fs.kickEvict()
+	return 0
+}
+
+// readBacking reads buf from the backing file, open as bfd, at start. What is
+// behind its end is zeros. prefetch: see fetch.
+func (st *fileState) readBacking(bfd int, buf []byte, start int64, prefetch bool) syscall.Errno {
+	fs := st.fs
+	end := start + int64(len(buf))
+	n := 0
+	tries := 0
+	for n < len(buf) {
+		t0 := fs.bstats.begin()
+		m, err := backingPread(bfd, buf[n:], start+int64(n))
+		fs.bstats.end(t0, int64(max(m, 0)), prefetch)
+		if err == unix.EINTR {
+			continue
+		}
+		if err != nil {
+			tries++
+			if prefetch {
+				return errnoOf(err)
+			}
+			rel, _ := st.rel()
+			var bst unix.Stat_t
+			bsz := "?"
+			if unix.Fstat(bfd, &bst) == nil {
+				bsz = fmt.Sprint(bst.Size)
+			}
+			if tries <= len(fetchRetry) {
+				fs.log.Printf("fetch ino %d [%d,%d), backing size %s: %v; retrying in %v: %s", st.ino, start+int64(n), end, bsz, err, fetchRetry[tries-1], logName(rel))
+				time.Sleep(fetchRetry[tries-1])
+				continue
+			}
+			fs.log.Printf("fetch ino %d [%d,%d), backing size %s: %v; giving up: %s", st.ino, start+int64(n), end, bsz, err, logName(rel))
+			return errnoOf(err)
+		}
+		if m == 0 {
+			break // backing file is shorter: rest is zeros
+		}
+		n += m
+	}
+	clear(buf[n:])
+	fs.fetchedByte.Add(int64(n))
+	if prefetch {
+		fs.prefetchByte.Add(int64(n))
+	} else {
+		fs.demandFetchByte.Add(int64(n))
+	}
 	return 0
 }
 
