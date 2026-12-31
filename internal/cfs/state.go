@@ -77,6 +77,9 @@ type fileState struct {
 	readTo, readSeq int64
 	ahead           bool
 
+	// syncErr: the disk did not take some of the data, see syncDataLocked.
+	syncErr error
+
 	removed  bool          // the file is gone, meta deleted
 	gonePend bool          // file lost its last name while open
 	hint     func() string // path of the file from the FUSE tree
@@ -408,7 +411,8 @@ func (fs *FS) putStateTry(st *fileState, persist bool) {
 	}
 	st.mu.Lock()
 	gone := st.gonePend && !st.removed
-	keep := (st.metaDirty || len(st.unsummed) > 0) && !st.removed && !gone
+	// syncErr: also a client that opens the file later must get it.
+	keep := (st.metaDirty || len(st.unsummed) > 0 || st.syncErr != nil && st.nDirty > 0) && !st.removed && !gone
 	st.mu.Unlock()
 	if gone {
 		fs.removeStateLocked(st)
@@ -482,16 +486,20 @@ func (st *fileState) persistLocked(syncMeta bool) error {
 	if !st.metaDirty {
 		// Nothing changed; make sure what is there is durable.
 		if f, err := os.Open(st.fs.metaPath(st.ino)); err == nil {
-			f.Sync()
+			err = f.Sync()
 			f.Close()
+			if err != nil {
+				// The kernel takes it for written now.
+				st.metaDirty, st.whole = true, true
+				return err
+			}
 		}
 		return nil
 	}
 	if st.dataDirty {
-		if err := unix.Fdatasync(st.fd); err != nil {
+		if err := st.syncDataLocked(); err != nil {
 			return err
 		}
-		st.dataDirty = false
 	}
 	st.dataCtime = 0
 	if st.hasData() {
@@ -529,6 +537,31 @@ func (st *fileState) persistLocked(syncMeta bool) error {
 	st.metaDirty = false
 	return nil
 }
+
+// syncDataLocked makes the data that is written durable. If the disk did not
+// take some of it, the kernel tells that once, and takes it for written from
+// then on. So the error stays with the file, and each fsync of a client is an
+// error, until backing has all of its changes. Caller holds st.mu.
+func (st *fileState) syncDataLocked() error {
+	if err := cacheSync(st.fd); err != nil {
+		if st.syncErr == nil && st.nDirty > 0 {
+			st.fs.log.Printf("the cache disk did not take data: %v; fsync is an error until backing has it: %s", err, st.nameForLog())
+		}
+		st.syncErr = err
+		st.dataDirty = true
+		// What is read from now on may come from the disk.
+		clear(st.checked)
+		return err
+	}
+	st.dataDirty = false
+	if st.nDirty == 0 {
+		st.syncErr = nil
+	}
+	return nil
+}
+
+// cacheSync makes the data of a cache file durable. Tests let it fail.
+var cacheSync = unix.Fdatasync
 
 // testHookPunch, if set (tests), runs before the data of a block is removed.
 var testHookPunch func(st *fileState, b int64)

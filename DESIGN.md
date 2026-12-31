@@ -763,6 +763,11 @@ Each call is a round trip over a network, so the flusher saves where it can:
 * `fsync` on a file: data and meta file are fsynced, and the journal is
   fsynced. The data is then safe locally – not in backing. `fsync` on a
   directory fsyncs the journal.
+* If the cache disk does not take the data (`EIO`, a thin volume that is full), the
+  kernel says so once, and calls it written from then on. The checkpoint may be the
+  one that is told. So the error stays with the file, and each `fsync` of it is an
+  error until backing has all its changes. If the journal is hit, the next `fsync`
+  writes it to a new file first.
 * Checkpoint every 2 seconds: meta files are written after the corresponding
   data has been `fdatasync`ed, and the journal is fsynced. So a meta file never
   claims a block is cached if its data could be lost.

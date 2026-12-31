@@ -725,10 +725,12 @@ func (st *fileState) truncate(size int64) syscall.Errno {
 func (st *fileState) fsync() syscall.Errno {
 	st.makeSums(true)
 	st.mu.Lock()
-	err := unix.Fdatasync(st.fd)
+	err := st.syncDataLocked()
 	if err == nil {
-		st.dataDirty = false
 		err = st.persistLocked(true)
+	}
+	if err == nil {
+		err = st.syncErr
 	}
 	st.mu.Unlock()
 	if err != nil {

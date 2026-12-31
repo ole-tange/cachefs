@@ -182,6 +182,9 @@ type Journal struct {
 	torn  bool
 	late  [][]byte
 	room  int64
+	// lost: the disk did not take some of the lines. The kernel tells that
+	// once. The next Sync writes all of them to a new file.
+	lost bool
 
 	// unnoted: applied records of which the disk does not have that yet. It
 	// was last tried at noteTry. posErr: why journal.pos cannot be written,
@@ -200,7 +203,7 @@ func OpenJournal(dir string) (*Journal, error) {
 	// Rewrite the journal with only the pending records so a torn
 	// tail is removed before we start appending.
 	tmp := j.path + ".tmp"
-	if err := j.writeTo(tmp); err != nil {
+	if j.chain, j.size, err = j.writeTo(tmp); err != nil {
 		return nil, err
 	}
 	if err := os.Rename(tmp, j.path); err != nil {
@@ -395,28 +398,60 @@ func (j *Journal) whichDone(seqs map[uint64]bool) []bool {
 	return done
 }
 
-// writeTo writes the pending records to a new file at path and fsyncs
-// it.
-func (j *Journal) writeTo(path string) error {
+// writeTo writes the records that are not applied to a new file at path and
+// fsyncs it. It returns the checksum of the last line, and the size.
+func (j *Journal) writeTo(path string) (chain uint32, size int64, err error) {
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0600)
 	if err != nil {
-		return err
+		return 0, 0, err
 	}
 	defer f.Close()
 	w := bufio.NewWriter(f)
-	j.chain, j.size = 0, 0
 	for _, r := range j.pending {
+		if r.state == recApplied {
+			continue
+		}
 		// What compaction at load cancelled is not written at all.
 		r.Cancel, r.X = nil, nil
 		b, _ := json.Marshal(r)
-		b, j.chain = sealLine(b, j.chain)
+		b, chain = sealLine(b, chain)
 		w.Write(b)
-		j.size += int64(len(b))
+		size += int64(len(b))
 	}
 	if err := w.Flush(); err != nil {
+		return 0, 0, err
+	}
+	return chain, size, f.Sync()
+}
+
+// renew replaces the file by a new one with the records that are not applied,
+// and makes it durable. Caller holds j.mu.
+func (j *Journal) renew() error {
+	tmp := j.path + ".tmp"
+	chain, size, err := j.writeTo(tmp)
+	if err != nil {
+		os.Remove(tmp)
 		return err
 	}
-	return f.Sync()
+	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_APPEND, 0600)
+	if err != nil {
+		os.Remove(tmp)
+		return err
+	}
+	if err := os.Rename(tmp, j.path); err != nil {
+		f.Close()
+		os.Remove(tmp)
+		return err
+	}
+	j.f.Close()
+	j.f, j.chain, j.size, j.torn, j.room = f, chain, size, false, 0
+	// The applied records are not in it, and it has all the others.
+	j.late, j.unnoted = nil, nil
+	if j.doneF != nil {
+		j.doneF.Truncate(0)
+	}
+	j.allocate(journalRoom)
+	return syncDir(filepath.Dir(j.path))
 }
 
 // journalRoom is how much space is allocated for the journal at a time, ahead
@@ -1329,18 +1364,29 @@ func (j *Journal) Merged() int64 {
 func (j *Journal) Sync() error {
 	j.mu.Lock()
 	defer j.mu.Unlock()
+	if j.lost {
+		if err := j.renew(); err != nil {
+			return err
+		}
+		j.lost, j.dirtyW = false, false
+		return nil
+	}
 	if err := j.writeLate(); err != nil {
 		return err
 	}
 	if !j.dirtyW {
 		return nil
 	}
-	if err := j.f.Sync(); err != nil {
+	if err := journalSync(j.f); err != nil {
+		j.lost = true
 		return err
 	}
 	j.dirtyW = false
 	return nil
 }
+
+// journalSync makes the journal durable. Tests let it fail.
+var journalSync = (*os.File).Sync
 
 // Head returns the oldest pending record, or nil.
 func (j *Journal) Head() *Record {

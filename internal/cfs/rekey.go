@@ -1342,7 +1342,7 @@ func (r *rekeyer) write() error {
 	if err := rekeyStep("write journal"); err != nil {
 		return err
 	}
-	if err := r.j.writeTo(fs.rekeyPath("journal")); err != nil {
+	if _, _, err := r.j.writeTo(fs.rekeyPath("journal")); err != nil {
 		return err
 	}
 	if err := rekeyStep("sync"); err != nil {

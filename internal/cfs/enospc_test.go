@@ -250,15 +250,18 @@ func TestNamespaceOnFullDisk(t *testing.T) {
 // A write error in the journal after the cache was changed: the change still
 // gets to backing, and no record that it replaces is lost before.
 func TestJournalWriteError(t *testing.T) {
-	defer func() { journalWrite = (*os.File).Write }()
-	fail := func(f *os.File, b []byte) (int, error) {
+	var fail atomic.Bool
+	journalWrite = func(f *os.File, b []byte) (int, error) {
+		if !fail.Load() {
+			return f.Write(b)
+		}
 		f.Write(b[:len(b)/2])
 		return len(b) / 2, unix.EIO
 	}
 	d := t.TempDir()
 	j := openTestJournal(t, d)
 	appendAll(t, j, mknod("a", 1), data("a", 1), mknod("b", 2), data("b", 2), mknod("c", 3))
-	journalWrite = fail
+	fail.Store(true)
 	if j.Append(data("c", 3)) == nil {
 		t.Error("appended")
 	}
@@ -273,7 +276,7 @@ func TestJournalWriteError(t *testing.T) {
 		t.Error("synced")
 	}
 	checkCounters(t, j)
-	journalWrite = (*os.File).Write
+	fail.Store(false)
 	must(t, j.Sync())
 	l, err := loadJournal(d)
 	must(t, err)
@@ -281,10 +284,11 @@ func TestJournalWriteError(t *testing.T) {
 
 	// And in a mount.
 	e := newEnv(t, Config{})
+	t.Cleanup(func() { e.unmount(); journalWrite = (*os.File).Write })
 	e.mount()
 	must(t, os.WriteFile(e.m("a"), []byte("new"), 0644))
 	must(t, os.WriteFile(e.m("b"), []byte("old"), 0644))
-	journalWrite = fail
+	fail.Store(true)
 	must(t, os.Rename(e.m("a"), e.m("b")))
 	f, err := os.Open(e.m("b"))
 	must(t, err)
@@ -292,7 +296,7 @@ func TestJournalWriteError(t *testing.T) {
 		t.Errorf("fsync: %v", err)
 	}
 	f.Close()
-	journalWrite = (*os.File).Write
+	fail.Store(false)
 	e.sync()
 	same(t, "backing", describe(t, e.back), describe(t, e.mnt))
 }
@@ -555,4 +559,83 @@ func randomOnFullDisk(t *testing.T, r *rand.Rand) {
 	e.backingIs("f", want)
 	t.Logf("block size %d: %d failed, %d short", bs, failed, short)
 	e.unmount()
+}
+
+// Data that the disk did not take is an error for the client that wants it to
+// be durable, though the kernel tells that only once, and the checkpointer was
+// first.
+func TestFsyncAfterLostData(t *testing.T) {
+	var fail atomic.Bool
+	cacheSync = func(fd int) error {
+		if fail.Swap(false) {
+			return unix.EIO
+		}
+		return unix.Fdatasync(fd)
+	}
+	e := newEnv(t, Config{CheckpointInterval: time.Hour})
+	t.Cleanup(func() { e.unmount(); cacheSync = unix.Fdatasync })
+	must(t, os.WriteFile(e.b("other"), pattern(3, 1000), 0644))
+	e.mount()
+	f, err := os.Create(e.m("f"))
+	must(t, err)
+	_, err = f.Write(pattern(1, 100<<10))
+	must(t, err)
+	fail.Store(true)
+	if e.fs.checkpoint(false) {
+		t.Error("the checkpoint says that all is written")
+	}
+	e.fs.checkpoint(false) // the kernel says that all is well
+	for range 2 {
+		if err := f.Sync(); !errors.Is(err, unix.EIO) {
+			t.Errorf("fsync: %v", err)
+		}
+	}
+	must(t, f.Close())
+	e.fs.checkpoint(false)
+	f, err = os.OpenFile(e.m("f"), os.O_RDWR, 0)
+	must(t, err)
+	if err := f.Sync(); !errors.Is(err, unix.EIO) {
+		t.Errorf("fsync after it was opened again: %v", err)
+	}
+	// Others are fine, and this one when backing has it.
+	o, err := os.OpenFile(e.m("other"), os.O_RDWR, 0)
+	must(t, err)
+	_, err = o.Write([]byte("change"))
+	must(t, err)
+	must(t, o.Sync())
+	must(t, o.Close())
+	e.sync()
+	e.backingIs("f", pattern(1, 100<<10))
+	must(t, f.Sync())
+	must(t, f.Close())
+}
+
+// The same for the journal: it is written anew before it counts as durable.
+func TestJournalAfterLostLines(t *testing.T) {
+	defer func() { journalSync = (*os.File).Sync }()
+	d := t.TempDir()
+	j := openTestJournal(t, d)
+	appendAll(t, j, mknod("a", 1), mknod("b", 2), rename("c", "d", 3))
+	any := func(*Record) bool { return true }
+	a, b := j.Next(64, any), j.Next(64, any)
+	must(t, j.Done(b, nil, 0))
+	journalSync = func(*os.File) error { return unix.EIO }
+	if err := j.Sync(); !errors.Is(err, unix.EIO) {
+		t.Errorf("%v", err)
+	}
+	journalSync = func(*os.File) error { return nil }
+	was := statOf(t, j.path).Ino
+	must(t, j.Sync())
+	if statOf(t, j.path).Ino == was {
+		t.Error("the journal was not written again")
+	}
+	appendAll(t, j, unlink("e", 5))
+	l, err := loadJournal(d)
+	must(t, err)
+	wantOps(t, l, "mknod a", "rename c d", "unlink e")
+	must(t, j.Done(a, nil, 0))
+	l, err = loadJournal(d)
+	must(t, err)
+	wantOps(t, l, "rename c d", "unlink e")
+	checkCounters(t, j)
 }
