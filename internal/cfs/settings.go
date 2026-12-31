@@ -266,6 +266,28 @@ func ParseCacheSize(s string) (int64, float64, error) {
 	return n, 0, nil
 }
 
+// ParseKeepFree parses how much is kept free: a size as ParseSize reads it, or
+// a percentage of what is cached. It returns the bytes, or 0 and the
+// percentage, which is -1 for "0": nothing.
+func ParseKeepFree(s string) (int64, float64, error) {
+	t := strings.TrimSpace(s)
+	if p, ok := strings.CutSuffix(t, "%"); ok {
+		v, err := strconv.ParseFloat(strings.TrimSpace(p), 64)
+		if err != nil || !(v > 0 && v <= 100) {
+			return 0, 0, fmt.Errorf("bad percentage %q (want more than 0%% and at most 100%%)", s)
+		}
+		return 0, v, nil
+	}
+	n, err := ParseSize(t)
+	if err != nil {
+		return 0, 0, err
+	}
+	if n == 0 {
+		return 0, -1, nil
+	}
+	return n, 0, nil
+}
+
 // FormatSize shows a size the way ParseSize reads it.
 func FormatSize(n int64) string {
 	for _, u := range []struct {

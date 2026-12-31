@@ -41,17 +41,24 @@ func (h *fileHandle) Read(ctx context.Context, dest []byte, off int64) (fuse.Rea
 		st.mu.Lock()
 		size := st.sizeLocked()
 		gen := st.evictGen
+		end := min(off+int64(len(dest)), size)
+		missing := st.missingLocked(off, end)
 		st.mu.Unlock()
 		if off >= size {
 			return fuse.ReadResultData(nil), 0
 		}
-		end := off + int64(len(dest))
-		if end > size {
-			end = size
+		space := &st.fs.space
+		room := missing == 0 || space.take(missing, spaceFull)
+		var waited time.Duration
+		var e syscall.Errno
+		if room {
+			waited, e = st.ensure(off, end)
+			st.fs.demandWaited(waited)
+			if missing > 0 {
+				space.drop(missing)
+			}
 		}
-		waited, e := st.ensure(off, end)
-		st.fs.demandWaited(waited)
-		if e == unix.ENOSPC || e == unix.EDQUOT {
+		if !room || space.sawFull(e) {
 			// No space to store it.
 			n, e := st.readDirect(dest, off)
 			if e != 0 {
@@ -119,13 +126,29 @@ func (st *fileState) evictedSinceLocked(gen uint64, off, end int64) bool {
 }
 
 func (h *fileHandle) Write(ctx context.Context, data []byte, off int64) (uint32, syscall.Errno) {
-	if h.appendMode {
-		h.st.mu.Lock()
-		off = h.st.sizeLocked()
-		h.st.mu.Unlock()
+	st := h.st
+	space := &st.fs.space
+	var w spaceWait
+	for {
+		st.mu.Lock()
+		if h.appendMode {
+			off = st.sizeLocked()
+		}
+		more := st.growthLocked(off, off+int64(len(data)))
+		st.mu.Unlock()
+		if more == 0 || space.take(more, spaceFull) {
+			n, e := st.write(data, off)
+			if more > 0 {
+				space.drop(more)
+			}
+			if n > 0 || !space.sawFull(e) {
+				return uint32(n), e
+			}
+		}
+		if e := st.fs.waitSpace(ctx, &w, more, spaceFull, spaceMax); e != 0 {
+			return 0, e
+		}
 	}
-	n, e := h.st.write(data, off)
-	return uint32(n), e
 }
 
 func (h *fileHandle) Flush(ctx context.Context) syscall.Errno { return 0 }

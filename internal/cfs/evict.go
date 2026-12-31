@@ -13,7 +13,8 @@ import (
 // The evicter keeps the cached data below the capacity by punching
 // holes into the least recently used extents. Dirty blocks are never
 // evicted. It runs every half second, and at once when a fetch takes
-// the cache over the capacity (the prefetch waits for it then).
+// the cache over the capacity (the prefetch waits for it then). If the
+// disk has little space, it evicts more (space.go).
 //
 // It evicts down to 95 % of the capacity (with the default cold_insert
 // of 0.9: 1 − (1 − cold_insert)/2, kept within 90–99 %). One round then
@@ -33,12 +34,17 @@ func (fs *FS) evictLoop() {
 		case <-fs.evictKick:
 		}
 		fs.evictIfNeeded()
+		if fs.space.evictWanted() {
+			fs.evictForSpace()
+		}
+		fs.space.log()
 	}
 }
 
-// kickEvict makes the evicter run now if the cache is over capacity.
+// kickEvict makes the evicter run now if the cache is over capacity, or the
+// disk has too little space.
 func (fs *FS) kickEvict() {
-	if fs.cachedBlocks.Load()*fs.bs <= fs.capacity.Load() {
+	if fs.cachedBlocks.Load()*fs.bs <= fs.capacity.Load() && !fs.space.evictWanted() {
 		return
 	}
 	select {
@@ -57,21 +63,30 @@ func (fs *FS) evictIfNeeded() {
 	tries := fs.lru.len()
 	for fs.cachedBlocks.Load()*fs.bs > low && tries > 0 {
 		tries--
-		k, pf, ok := fs.lru.popOldest()
-		if !ok {
+		if _, ok := fs.evictOldest(); !ok {
 			return
 		}
-		dirty, n := fs.evictExtent(k)
-		if w := min(n, pf); w > 0 {
-			// Prefetched and never read: wasted.
-			fs.prefetchWastedByte.Add(int64(w) * fs.bs)
-			fs.pf.wasted(k.ino, k.ext*fs.lru.extBlocks*fs.bs, (k.ext+1)*fs.lru.extBlocks*fs.bs)
-		}
-		if dirty {
-			// Still holds dirty blocks: keep it around.
-			fs.lru.touch(k.ino, k.ext*fs.lru.extBlocks)
-		}
 	}
+}
+
+// evictOldest evicts the least recently used extent, and returns how many
+// blocks that were. ok is false if there is none.
+func (fs *FS) evictOldest() (n int, ok bool) {
+	k, pf, ok := fs.lru.popOldest()
+	if !ok {
+		return 0, false
+	}
+	dirty, n := fs.evictExtent(k)
+	if w := min(n, pf); w > 0 {
+		// Prefetched and never read: wasted.
+		fs.prefetchWastedByte.Add(int64(w) * fs.bs)
+		fs.pf.wasted(k.ino, k.ext*fs.lru.extBlocks*fs.bs, (k.ext+1)*fs.lru.extBlocks*fs.bs)
+	}
+	if dirty {
+		// Still holds dirty blocks: keep it around.
+		fs.lru.touch(k.ino, k.ext*fs.lru.extBlocks)
+	}
+	return n, true
 }
 
 // lowWater is what the evicter evicts down to.
@@ -143,18 +158,6 @@ func (fs *FS) evictExtent(k lruKey) (bool, int) {
 	return hasDirty, len(clean)
 }
 
-// percentCapacity is CachePercent of (free space in the cache directory
-// + what is already cached): with an empty cache that is a share of the
-// free space, and on a full disk a share of what the cache holds now.
-func (fs *FS) percentCapacity() (int64, error) {
-	var s unix.Statfs_t
-	if err := unix.Statfs(fs.cfg.CacheDir, &s); err != nil {
-		return 0, err
-	}
-	free := int64(s.Bavail) * int64(s.Bsize)
-	return int64(float64(free+fs.cachedBlocks.Load()*fs.bs) * fs.cfg.CachePercent / 100), nil
-}
-
 // capacityLoop recomputes a percentage capacity every CacheResize, so
 // the cache grows when space is freed on the disk and shrinks when
 // others fill it.
@@ -168,11 +171,7 @@ func (fs *FS) capacityLoop() {
 			return
 		case <-t.C:
 		}
-		c, err := fs.percentCapacity()
-		if err != nil {
-			fs.log.Printf("cache capacity: %v", err)
-			continue
-		}
+		c := fs.percentCapacity()
 		old := fs.capacity.Swap(c)
 		if d := c - old; d > old/20 || -d > old/20 {
 			fs.log.Printf("cache capacity %d MiB (was %d MiB)", c>>20, old>>20)

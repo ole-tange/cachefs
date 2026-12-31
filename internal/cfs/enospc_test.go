@@ -47,9 +47,13 @@ func fillDisk(t *testing.T, dir string) {
 	}
 }
 
-// newSmallEnv is newEnv with the cache on a small tmpfs.
+// newSmallEnv is newEnv with the cache on a small tmpfs. It keeps nothing free
+// unless cfg says so.
 func newSmallEnv(t *testing.T, cfg Config, opts string) *env {
 	t.Helper()
+	if cfg.KeepFree == 0 && cfg.KeepFreePercent == 0 {
+		cfg.KeepFreePercent = -1
+	}
 	d := smallDisk(t, opts)
 	e := newEnv(t, cfg)
 	e.cache = filepath.Join(d, "cache")
@@ -634,6 +638,9 @@ func newDiskEnv(t *testing.T, cfg Config, fs string) *env {
 	}
 	d := filepath.Join(t.TempDir(), "disk")
 	extMount(t, d)
+	if cfg.KeepFree == 0 && cfg.KeepFreePercent == 0 {
+		cfg.KeepFreePercent = -1
+	}
 	e := newEnv(t, cfg)
 	e.cache = filepath.Join(d, "cache")
 	must(t, os.Mkdir(e.cache, 0755))

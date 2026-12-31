@@ -160,7 +160,9 @@ func (cfs *FS) setOwnerMode(cp string, typ, mode, uid, gid uint32, rdev uint64) 
 // recorded. It comes before the cache is changed: after an error the operation
 // must fail and change nothing. Caller holds nsMu until record.
 func (cfs *FS) reserve(rs ...*Record) syscall.Errno {
-	return errnoOf(cfs.j.Reserve(rs...))
+	err := cfs.j.Reserve(rs...)
+	cfs.space.sawFull(err)
+	return errnoOf(err)
 }
 
 // record appends the record of an operation that is done in the cache. Caller
@@ -364,10 +366,14 @@ func (n *Node) Readlink(ctx context.Context) ([]byte, syscall.Errno) {
 	return []byte(t), 0
 }
 
-// prepCreate checks a new name and lists the parent directory.
-func (n *Node) prepCreate(name string) syscall.Errno {
+// prepCreate checks a new name and lists the parent directory. The disk must
+// have space for it.
+func (n *Node) prepCreate(ctx context.Context, name string) syscall.Errno {
 	if n.IsRoot() && name == n.cfs.cfg.CtlName {
 		return syscall.EPERM
+	}
+	if e := n.cfs.roomForName(ctx); e != 0 {
+		return e
 	}
 	return n.cfs.ensureListed(n.ino(), n.rel())
 }
@@ -382,7 +388,7 @@ func (n *Node) entry(ctx context.Context, rel string, out *fuse.EntryOut) (*fs.I
 }
 
 func (n *Node) Mkdir(ctx context.Context, name string, mode uint32, out *fuse.EntryOut) (*fs.Inode, syscall.Errno) {
-	if e := n.prepCreate(name); e != 0 {
+	if e := n.prepCreate(ctx, name); e != 0 {
 		return nil, e
 	}
 	cfs := n.cfs
@@ -410,7 +416,7 @@ func (n *Node) Mkdir(ctx context.Context, name string, mode uint32, out *fuse.En
 }
 
 func (n *Node) Mknod(ctx context.Context, name string, mode, rdev uint32, out *fuse.EntryOut) (*fs.Inode, syscall.Errno) {
-	if e := n.prepCreate(name); e != 0 {
+	if e := n.prepCreate(ctx, name); e != 0 {
 		return nil, e
 	}
 	cfs := n.cfs
@@ -471,6 +477,7 @@ func (cfs *FS) newLocalFile(cp string) (uint64, syscall.Errno) {
 	err = st.materializeLocked()
 	st.mu.Unlock()
 	if err != nil {
+		cfs.space.sawFull(err)
 		unix.Unlink(cp)
 		cfs.entryGone(s.Ino)
 	}
@@ -479,7 +486,7 @@ func (cfs *FS) newLocalFile(cp string) (uint64, syscall.Errno) {
 }
 
 func (n *Node) Create(ctx context.Context, name string, flags uint32, mode uint32, out *fuse.EntryOut) (*fs.Inode, fs.FileHandle, uint32, syscall.Errno) {
-	if e := n.prepCreate(name); e != 0 {
+	if e := n.prepCreate(ctx, name); e != 0 {
 		return nil, nil, 0, e
 	}
 	cfs := n.cfs
@@ -539,7 +546,7 @@ func (n *Node) Create(ctx context.Context, name string, flags uint32, mode uint3
 }
 
 func (n *Node) Symlink(ctx context.Context, target, name string, out *fuse.EntryOut) (*fs.Inode, syscall.Errno) {
-	if e := n.prepCreate(name); e != 0 {
+	if e := n.prepCreate(ctx, name); e != 0 {
 		return nil, e
 	}
 	cfs := n.cfs
@@ -567,7 +574,7 @@ func (n *Node) Link(ctx context.Context, target fs.InodeEmbedder, name string, o
 	if !ok {
 		return nil, syscall.EXDEV
 	}
-	if e := n.prepCreate(name); e != 0 {
+	if e := n.prepCreate(ctx, name); e != 0 {
 		return nil, e
 	}
 	cfs := n.cfs
@@ -845,6 +852,9 @@ func (n *Node) Setxattr(ctx context.Context, attr string, data []byte, flags uin
 		return syscall.EPERM
 	}
 	cfs := n.cfs
+	if e := cfs.roomForName(ctx); e != 0 {
+		return e
+	}
 	cfs.nsMu.Lock()
 	defer cfs.nsMu.Unlock()
 	rel := n.rel()

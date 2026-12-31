@@ -47,6 +47,12 @@ type Config struct {
 	// CacheResize is how often a percentage capacity is recomputed
 	// (default 1 minute).
 	CacheResize time.Duration
+	// KeepFree is how much of the disk of the cache is kept free, in bytes.
+	// If it is 0, it is KeepFreePercent of what is cached, but 64 MiB to
+	// 1 GiB, and at most 1/16 of the disk (space.go). 0 means 1, a negative
+	// value that nothing is kept free.
+	KeepFree        int64
+	KeepFreePercent float64
 	// CheckpointInterval is how often the block words are written to the meta
 	// files and the journal is fsynced.
 	CheckpointInterval time.Duration
@@ -109,6 +115,9 @@ func (c *Config) setDefaults() {
 	if c.CheckpointInterval == 0 {
 		c.CheckpointInterval = 2 * time.Second
 	}
+	if c.KeepFree == 0 && c.KeepFreePercent == 0 {
+		c.KeepFreePercent = 1
+	}
 	if c.ExtentBlocks == 0 {
 		c.ExtentBlocks = 16
 	}
@@ -170,6 +179,7 @@ type FS struct {
 	dirtyBlocks  atomic.Int64
 	capacity     atomic.Int64
 	lru          *lru
+	space        spaceGuard
 	// cacheID is the random id in CACHE/cacheid; lruFrom says how the
 	// LRU was built at mount: "snapshot" (lru.snap) or "scan".
 	cacheID uint64
@@ -328,6 +338,7 @@ func New(cfg Config) (*FS, error) {
 		evictKick:   make(chan struct{}, 1),
 		ckptKick:    make(chan struct{}, 1),
 	}
+	fs.space.fs = fs
 	fs.pf = newPrefetcher(fs)
 	fs.lru.setColdInsert(fs.pf.coldInsert())
 	if err := checkRepairs(cfg.CacheDir); err != nil {
@@ -499,15 +510,17 @@ func New(cfg Config) (*FS, error) {
 		if fs.cfg.CacheResize <= 0 {
 			fs.cfg.CacheResize = time.Minute
 		}
-		c, err := fs.percentCapacity()
-		if err != nil {
-			return nil, err
-		}
-		fs.capacity.Store(c)
+		fs.capacity.Store(fs.percentCapacity())
 	}
 	how := ""
 	if cfg.CacheSize == 0 {
 		how = fmt.Sprintf(" (%g%% of free + cached, rechecked every %v)", fs.cfg.CachePercent, fs.cfg.CacheResize)
+	}
+	if free, r, _ := fs.space.state(); r > 0 {
+		fs.log.Printf("the disk of the cache has %d MiB free, %d MiB of them are kept free", free>>20, r>>20)
+		if r >= fs.space.size {
+			fs.log.Printf("--keep-free is more than the whole disk has: nothing will be cached")
+		}
 	}
 	fs.log.Printf("cache capacity %d MiB%s, cached %d MiB, block size %d KiB",
 		fs.capacity.Load()>>20, how, fs.cachedBlocks.Load()*fs.bs>>20, fs.bs>>10)

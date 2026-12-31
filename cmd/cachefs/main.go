@@ -40,6 +40,7 @@ func main() {
 	var (
 		blockSize  = flag.String("block-size", "1M", "cache block size")
 		cacheSize  = flag.String("cache-size", "50%", "max cached data: a size (1M, 0.1G, 0.01T) or a percentage of free space in CACHE + already cached, rechecked every minute")
+		keepFree   = flag.String("keep-free", "1%", "space kept free on the disk of CACHE: a size, or a percentage of what is cached (then 64M to 1G, and at most 1/16 of the disk); 0 = none")
 		readAhead  = flag.Int("read-ahead", 2, "blocks fetched in the background after a sequential read")
 		stream     = flag.Bool("stream", true, "detect streaming readers and prefetch ahead of them")
 		lead       = flag.Duration("stream-lead", 65*time.Second, "wanted lead in time for a stream with a tempo of its own")
@@ -103,6 +104,10 @@ func main() {
 	if err != nil {
 		log.Fatalf("bad --cache-size %q", *cacheSize)
 	}
+	kf, kfpct, err := cfs.ParseKeepFree(*keepFree)
+	if err != nil {
+		log.Fatalf("bad --keep-free %q", *keepFree)
+	}
 	ma, err := cfs.ParseSize(*maxAhead)
 	if err != nil || ma <= 0 {
 		log.Fatalf("bad --stream-max-ahead %q", *maxAhead)
@@ -132,29 +137,31 @@ func main() {
 		log.Fatal(err)
 	}
 	c, err := cfs.New(cfs.Config{
-		Backing:        args[0],
-		CacheDir:       args[1],
-		BlockSize:      bs,
-		CacheSize:      cs,
-		CachePercent:   cpct,
-		ReadAhead:      *readAhead,
-		NoStream:       !*stream,
-		StreamLead:     *lead,
-		StreamMaxAhead: ma,
-		PrefetchJobs:   *pfJobs,
-		CloseGrace:     *closeGrace,
-		ColdInsert:     ci,
-		PrefetchRate:   rate,
-		FlushDelay:     *flushDelay,
-		FlushJobs:      *flushJobs,
-		SlowFlush:      *slowFlush,
-		CtlName:        *ctlName,
-		MountPoint:     mnt,
-		Offline:        *offline,
-		Nearline:       *nearline,
-		NearlineAwake:  *nlAwake,
-		NoCopyXattrs:   !*copyXattr,
-		Force:          *force,
+		Backing:         args[0],
+		CacheDir:        args[1],
+		BlockSize:       bs,
+		CacheSize:       cs,
+		CachePercent:    cpct,
+		KeepFree:        kf,
+		KeepFreePercent: kfpct,
+		ReadAhead:       *readAhead,
+		NoStream:        !*stream,
+		StreamLead:      *lead,
+		StreamMaxAhead:  ma,
+		PrefetchJobs:    *pfJobs,
+		CloseGrace:      *closeGrace,
+		ColdInsert:      ci,
+		PrefetchRate:    rate,
+		FlushDelay:      *flushDelay,
+		FlushJobs:       *flushJobs,
+		SlowFlush:       *slowFlush,
+		CtlName:         *ctlName,
+		MountPoint:      mnt,
+		Offline:         *offline,
+		Nearline:        *nearline,
+		NearlineAwake:   *nlAwake,
+		NoCopyXattrs:    !*copyXattr,
+		Force:           *force,
 	})
 	if err != nil {
 		log.Fatal(err)
