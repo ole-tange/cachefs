@@ -54,9 +54,6 @@ func (e *env) wantFull(when, want string) {
 	// Not an answer from just before the change: the kernel keeps names for
 	// a clock tick (10 ms at most).
 	time.Sleep(20 * time.Millisecond)
-	e.fs.fullDirs.mu.Lock()
-	e.fs.fullDirs.m = nil
-	e.fs.fullDirs.mu.Unlock()
 	if got := e.full(); got != want {
 		e.t.Errorf("%s: full: %q, want %q", when, got, want)
 	}
@@ -84,7 +81,10 @@ func TestFull(t *testing.T) {
 	must(t, os.WriteFile(e.b("a/hole"), nil, 0644))
 	must(t, os.Truncate(e.b("a/hole"), 2*bs)) // zeros in backing must be fetched too
 	e.mount()
-	e.wantFull("nothing read", "")
+	e.wantFull("nothing known", "") // it does not look in BACKING
+	_, err := os.ReadDir(e.m(""))
+	must(t, err)
+	e.wantFull("nothing read", "a/ none/")
 	if n := e.fetched(); n != 0 {
 		t.Errorf("listing fetched %d bytes", n)
 	}
@@ -98,22 +98,21 @@ func TestFull(t *testing.T) {
 	readSome(t, e.m("a/part"), 0, 10)
 	readSome(t, e.m("none/x/part"), 3*bs, 10)
 	read("a/empty")
-	e.wantFull("one read", "a/ a/b/ a/b/c/ a/b/c/whole")
+	e.wantFull("one read", "a/ a/b/ a/b/c/ a/b/c/whole none/ none/x/")
 	read("a/hole")
 	read("top")
-	all := "a/ a/b/ a/b/c/ a/b/c/whole a/hole top"
-	e.wantFull("three read", all)
+	e.wantFull("three read", "a/ a/b/ a/b/c/ a/b/c/whole a/hole none/ none/x/ top")
 
 	// The rest of a file makes it full.
 	readSome(t, e.m("a/part"), 0, len(data))
-	e.wantFull("rest read", "a/ a/b/ a/b/c/ a/b/c/whole a/hole a/part top")
+	e.wantFull("rest read", "a/ a/b/ a/b/c/ a/b/c/whole a/hole a/part none/ none/x/ top")
 
 	// Made here: written, extended (the new end is zeros), only a hole.
 	must(t, os.WriteFile(e.m("new"), data[:10], 0644))
 	must(t, os.Truncate(e.m("new"), 5*bs))
 	must(t, os.WriteFile(e.m("zeros"), nil, 0644))
 	must(t, os.Truncate(e.m("zeros"), 5*bs))
-	e.wantFull("written", "a/ a/b/ a/b/c/ a/b/c/whole a/hole a/part new top")
+	e.wantFull("written", "a/ a/b/ a/b/c/ a/b/c/whole a/hole a/part new none/ none/x/ top")
 
 	// Cut to what is cached, and to nothing.
 	must(t, os.Truncate(e.m("a/part"), 0))
@@ -148,7 +147,7 @@ func TestFull(t *testing.T) {
 
 	// Evicted.
 	e.fs.evictExtent(lruKey{e.fs.lruInoOf(t, "moved/c/whole"), 0})
-	e.wantFull("evicted", "a/ a/hole none/ none/x/ none/x/unread")
+	e.wantFull("evicted", "a/ a/hole moved/ moved/c/ none/ none/x/ none/x/unread")
 	if err := ListFull(context.Background(), e.cache, nil); !errors.Is(err, ErrInUse) {
 		t.Errorf("ListFull while mounted: %v", err)
 	}
@@ -223,7 +222,7 @@ func TestFullFiles(t *testing.T) {
 
 	// Evicted while it is open: fetched again, not zeros.
 	e.fs.evictExtent(lruKey{e.fs.lruInoOf(t, "d/f"), 0})
-	e.wantFull("evicted", "")
+	e.wantFull("evicted", "d/")
 	must(t, unix.Fadvise(int(f.Fd()), 0, 0, unix.FADV_DONTNEED)) // the kernel has it too
 	if _, err = f.ReadAt(buf, 0); err != nil || !bytes.Equal(buf, data) {
 		t.Errorf("after an eviction: %v, right: %v", err, bytes.Equal(buf, data))
@@ -277,7 +276,7 @@ func TestFullManyFiles(t *testing.T) {
 	t0 := time.Now()
 	got := len(strings.Fields(e.full()))
 	t.Logf("find: %v", time.Since(t0))
-	if want := n/2 + n/200 + (n+9999)/10000; got != want {
+	if want := n/2 + n/100 + (n+9999)/10000; got != want {
 		t.Errorf("%d names, want %d", got, want)
 	}
 	e.sync()

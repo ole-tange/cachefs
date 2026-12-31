@@ -283,8 +283,6 @@ type FS struct {
 	lruList   string
 	lruListAt time.Time
 
-	fullDirs fullDirs // for the control directory "full"
-
 	wg sync.WaitGroup
 }
 

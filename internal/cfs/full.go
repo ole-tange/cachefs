@@ -12,7 +12,6 @@ import (
 	"sync"
 	"sync/atomic"
 	"syscall"
-	"time"
 
 	"github.com/hanwen/go-fuse/v2/fs"
 	"github.com/hanwen/go-fuse/v2/fuse"
@@ -26,9 +25,9 @@ import (
 //
 // A file is full if at least one block of it is cached, and none would have
 // to be fetched. So files without cached data (empty ones, or only a hole)
-// are not shown. A directory is listed if there is a full file somewhere
-// below it; looking up a directory by name does not check that. Only what
-// the cache knows is looked at, never BACKING.
+// are not shown. All directories are shown, also those without full files: to
+// find out would take a walk of all that is below them. Only what the cache
+// knows is looked at, never BACKING.
 //
 // The files can be read, but nothing can be changed here. They are the same
 // cache files as in the mount, so a block that is evicted after the file was
@@ -82,120 +81,6 @@ func (l *lru) has(ino uint64) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	return len(l.byIno[ino]) > 0
-}
-
-// fullDirs remembers which directories have a full file below them. To find
-// out can take a walk of all of data/, and find asks again at each level. It
-// is kept for ten times as long as the walk took: where that is noticeable
-// the answer can be a bit old, elsewhere it is not.
-type fullDirs struct {
-	mu    sync.Mutex
-	until time.Time
-	m     map[uint64]bool // by inode in data/
-}
-
-func (d *fullDirs) get(ino uint64) (full, known bool) {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	if d.m == nil || time.Now().After(d.until) {
-		d.m = nil
-		return false, false
-	}
-	full, known = d.m[ino]
-	return full, known
-}
-
-func (d *fullDirs) add(m map[uint64]bool, took time.Duration) {
-	now := time.Now()
-	until := now.Add(min(10*took, time.Minute))
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	if d.m == nil || now.After(d.until) {
-		d.m, d.until = m, until
-		return
-	}
-	// The older answers may not live longer than they should.
-	if until.Before(d.until) {
-		d.until = until
-	}
-	for ino, full := range m {
-		d.m[ino] = full
-	}
-}
-
-// fullEntries calls fn for each full file and each directory in directory
-// rel of data/, until fn returns false. Directories come last.
-func (cfs *FS) fullEntries(ctx context.Context, rel string, fn func(name string, ino uint64, dir bool) bool) syscall.Errno {
-	ds, e := fs.NewLoopbackDirStream(cfs.cpath(rel))
-	if e != 0 {
-		return e
-	}
-	defer ds.Close()
-	var dirs []fuse.DirEntry
-	for ds.HasNext() {
-		if ctx.Err() != nil {
-			return syscall.EINTR
-		}
-		de, e := ds.Next()
-		if e != 0 {
-			return e
-		}
-		if de.Name == "." || de.Name == ".." {
-			continue
-		}
-		typ := de.Mode & unix.S_IFMT
-		var st unix.Stat_t
-		if typ == 0 { // a file system that does not tell
-			if unix.Lstat(cfs.cpath(joinPath(rel, de.Name)), &st) != nil {
-				continue
-			}
-			typ, de.Ino = st.Mode&unix.S_IFMT, st.Ino
-		}
-		switch typ {
-		case unix.S_IFDIR:
-			dirs = append(dirs, de)
-		case unix.S_IFREG:
-			if !cfs.lru.has(de.Ino) {
-				continue
-			}
-			if full, err := cfs.fullStat(joinPath(rel, de.Name), &st); err == nil && full && !fn(de.Name, st.Ino, false) {
-				return 0
-			}
-		}
-	}
-	for _, de := range dirs {
-		if !fn(de.Name, de.Ino, true) {
-			return 0
-		}
-	}
-	return 0
-}
-
-// anyFull reports whether there is a full file below directory rel (inode
-// ino). seen gets the answers for the directories it looked at.
-func (cfs *FS) anyFull(ctx context.Context, rel string, ino uint64, seen map[uint64]bool) (bool, syscall.Errno) {
-	if full, known := cfs.fullDirs.get(ino); known {
-		return full, 0
-	}
-	found := false
-	var sub syscall.Errno
-	e := cfs.fullEntries(ctx, rel, func(name string, ino uint64, dir bool) bool {
-		if dir {
-			found, sub = cfs.anyFull(ctx, joinPath(rel, name), ino, seen)
-		} else {
-			found = true
-		}
-		return !found && sub == 0
-	})
-	if e == 0 {
-		e = sub
-	}
-	if e == syscall.EINTR {
-		return false, e
-	}
-	// Any other error: it is removed now, or cannot be read.
-	seen[ino] = found
-	return found, 0
 }
 
 // fullIno is the inode number that entry ino of data/ has in "full". Tools
@@ -294,29 +179,45 @@ func (d *fullDir) Lookup(ctx context.Context, name string, out *fuse.EntryOut) (
 }
 
 func (d *fullDir) Readdir(ctx context.Context) (fs.DirStream, syscall.Errno) {
-	start := time.Now()
-	seen := map[uint64]bool{}
-	var es []fuse.DirEntry
-	var sub syscall.Errno
-	e := d.cfs.fullEntries(ctx, d.rel, func(name string, ino uint64, dir bool) bool {
-		if !dir {
-			es = append(es, fuse.DirEntry{Name: name, Mode: syscall.S_IFREG, Ino: fullIno(ino)})
-			return true
-		}
-		rel := joinPath(d.rel, name)
-		var full bool
-		if full, sub = d.cfs.anyFull(ctx, rel, ino, seen); full {
-			es = append(es, fuse.DirEntry{Name: name, Mode: syscall.S_IFDIR, Ino: fullDirIno(rel)})
-		}
-		return sub == 0
-	})
-	if e == 0 {
-		e = sub
-	}
+	cfs := d.cfs
+	ds, e := fs.NewLoopbackDirStream(cfs.cpath(d.rel))
 	if e != 0 {
 		return nil, e
 	}
-	d.cfs.fullDirs.add(seen, time.Since(start))
+	defer ds.Close()
+	var es []fuse.DirEntry
+	for ds.HasNext() {
+		if ctx.Err() != nil {
+			return nil, syscall.EINTR
+		}
+		de, e := ds.Next()
+		if e != 0 {
+			return nil, e
+		}
+		if de.Name == "." || de.Name == ".." {
+			continue
+		}
+		rel := joinPath(d.rel, de.Name)
+		typ := de.Mode & unix.S_IFMT
+		var st unix.Stat_t
+		if typ == 0 { // a file system that does not tell
+			if unix.Lstat(cfs.cpath(rel), &st) != nil {
+				continue
+			}
+			typ, de.Ino = st.Mode&unix.S_IFMT, st.Ino
+		}
+		switch typ {
+		case unix.S_IFDIR:
+			es = append(es, fuse.DirEntry{Name: de.Name, Mode: syscall.S_IFDIR, Ino: fullDirIno(rel)})
+		case unix.S_IFREG:
+			if !cfs.lru.has(de.Ino) {
+				continue // nothing of it is cached
+			}
+			if full, err := cfs.fullStat(rel, &st); err == nil && full {
+				es = append(es, fuse.DirEntry{Name: de.Name, Mode: syscall.S_IFREG, Ino: fullIno(st.Ino)})
+			}
+		}
+	}
 	return fs.NewListDirStream(es), 0
 }
 

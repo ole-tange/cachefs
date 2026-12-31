@@ -1466,19 +1466,17 @@ reading one tells what it does, and when it was last run and with what answer:
 | `full/` | A directory with the files that are completely in the cache (see below) |
 | `list-open-files` | `scripts/list-open-files`: without arguments lists what keeps the mount busy (see *Shutdown*) |
 
-`full/` (`full.go`) shows the tree of the mount with only the full files, and only
-the directories that have one somewhere below. Nothing of it is stored. A stored
+`full/` (`full.go`) shows the tree of the mount with all directories, but only the
+full files. Nothing of it is stored. A stored
 tree would have to follow every fetch, eviction, truncation and rename, and a
 rename of a directory would be two renames that a crash can separate; hard links
 to the data files would keep the space of deleted files. A file is full if a block
 of it is cached and no block below the size in backing is missing. That is read
 from its words, in memory or in the meta file, at each `lookup` and `readdir`. The
-kernel may keep names and attributes for one clock tick only. To find the
-directories, `readdir` walks `data/` below each of them until it meets a full file;
-files without an extent in the LRU are passed over by the inode number that
-`readdir` gives. The answers are kept for ten times as long as the walk took (at
-most a minute), so that `find` does not walk the same directories at each level.
-A lookup by name does not check whether a directory has full files.
+kernel may keep names and attributes for one clock tick only. `readdir` reads only
+that directory of `data/`, and passes over files without an extent in the LRU by
+their inode number. Directories without full files are not left out, because to
+find them would take a walk of all that is below.
 
 The files in `full/` are read through the same file state as those in the mount: a
 block that is evicted meanwhile is fetched again, checksums are checked, and the
