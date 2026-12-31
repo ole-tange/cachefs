@@ -515,6 +515,15 @@ is not known: then nothing is uploaded, and the log says so. Writes to an `O_APP
 offset, as the kernel's idea of the size may be stale if the file was changed
 in backing before `open`.
 
+The space for blocks that are not cached is allocated before data is written to
+them, both for a write and for a fetch. So a full disk does not stop the write
+halfway, and if cachefs is killed there, the space counts as a hole. If data
+still cannot be written, or only a part of it (a short write), what is in blocks
+that were not cached is removed again. Such a block never counts as cached or
+changed with only a part of its data: the rest would be uploaded as zeros. The
+client gets the number of bytes that are kept, or the error. Cached blocks stay
+as they are.
+
 `truncate` lowers `backingSize` if the file becomes shorter than it, and the
 meta file is written and fsynced right away, so a crash can never make the
 cache fetch stale data beyond the new size. A partial last block becomes dirty

@@ -364,6 +364,9 @@ func (st *fileState) fetch(b0, b1 int64, prefetch bool) syscall.Errno {
 	}
 	defer st.keepMtimeLocked()()
 	size := st.sizeLocked()
+	if err := st.allocLocked(start, min(end, size, st.backingSize)); err != nil {
+		return errnoOf(err)
+	}
 	for b := b0; b < b1; b++ {
 		if st.bits(b) != bNone || b*bs >= st.backingSize {
 			continue
@@ -373,7 +376,8 @@ func (st *fileState) fetch(b0, b1 int64, prefetch bool) syscall.Errno {
 		have := min(bstart+bs, end)
 		bend := min(have, size, st.backingSize)
 		if bend > bstart {
-			if _, err := unix.Pwrite(st.fd, buf[bstart-start:bend-start], bstart); err != nil {
+			if _, err := pwriteFull(st.fd, buf[bstart-start:bend-start], bstart); err != nil {
+				st.clearLocked(bstart, bend)
 				return errnoOf(err)
 			}
 		}
@@ -543,10 +547,10 @@ func (st *fileState) write(data []byte, off int64) (int, syscall.Errno) {
 			}
 			continue
 		}
-		n, err := unix.Pwrite(st.fd, data, off)
-		if err != nil {
+		n, e := st.storeLocked(data, off)
+		if n == 0 {
 			st.mu.Unlock()
-			return 0, errnoOf(err)
+			return 0, e
 		}
 		end = off + int64(n)
 		for b := first; b*bs < end; b++ {
@@ -564,6 +568,27 @@ func (st *fileState) write(data []byte, off int64) (int, syscall.Errno) {
 		}
 		return n, 0
 	}
+}
+
+// storeLocked writes data at off to the cache file, and returns how much of it
+// is there. If that is nothing, the file is as it was. Caller holds st.mu.
+func (st *fileState) storeLocked(data []byte, off int64) (int, syscall.Errno) {
+	end := off + int64(len(data))
+	mtime := st.keepMtimeLocked()
+	if err := st.allocLocked(off, end); err != nil {
+		mtime()
+		return 0, errnoOf(err)
+	}
+	n, err := pwriteFull(st.fd, data, off)
+	if err == nil {
+		return n, 0
+	}
+	good := st.keptLocked(off, off+int64(n))
+	st.clearLocked(good, end)
+	if good == off {
+		mtime()
+	}
+	return int(good - off), errnoOf(err)
 }
 
 // uncheckedOfLocked returns which of the blocks holds data that stays when

@@ -5,11 +5,16 @@
 package cfs
 
 import (
+	"bytes"
 	"errors"
+	"fmt"
+	"math/rand"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -388,4 +393,166 @@ func TestAppliedRecordNotNoted(t *testing.T) {
 	e.sync()
 	e.backingIs("log", []byte("the new log"))
 	e.backingIs("log.1", []byte("the old log"))
+}
+
+// leaveFree makes n bytes of the small disk free.
+func (e *env) leaveFree(n int64) {
+	e.t.Helper()
+	p := filepath.Join(filepath.Dir(e.cache), "fill")
+	os.Remove(p)
+	var s unix.Statfs_t
+	must(e.t, unix.Statfs(filepath.Dir(p), &s))
+	if n = int64(s.Bavail)*s.Bsize - n; n > 0 {
+		if err := os.WriteFile(p, make([]byte, n), 0600); !errors.Is(err, unix.ENOSPC) {
+			must(e.t, err)
+		}
+	}
+}
+
+// Random reads and writes while the disk is full now and then, and kills:
+// what was written gets to backing, and nothing else is changed there. Not
+// zeros either, where a write stopped halfway.
+func TestRandomOnFullDisk(t *testing.T) {
+	for _, how := range []string{"alloc", "no alloc", "zeros left"} {
+		for seed := range testSeeds(t, 30) {
+			t.Run(fmt.Sprintf("%s %d", how, seed), func(t *testing.T) {
+				noAlloc = how != "alloc"
+				defer func() { noAlloc, cachePwrite = false, unix.Pwrite }()
+				r := rand.New(rand.NewSource(seed))
+				if how == "zeros left" {
+					cachePwrite = zerosLeft(rand.New(rand.NewSource(seed)))
+				}
+				randomOnFullDisk(t, r)
+			})
+		}
+	}
+}
+
+// zerosLeft returns a pwrite that fails now and then as ext4 does: it leaves
+// blocks of zeros where it did not write.
+func zerosLeft(r *rand.Rand) func(fd int, b []byte, off int64) (int, error) {
+	var mu sync.Mutex
+	full := false
+	return func(fd int, b []byte, off int64) (int, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		if !full && (r.Intn(4) > 0 || !pwriteFails.Load()) {
+			return unix.Pwrite(fd, b, off)
+		}
+		if full = !full; !full {
+			return 0, unix.ENOSPC
+		}
+		var st unix.Stat_t
+		unix.Fstat(fd, &st)
+		n := r.Intn(len(b))
+		if z := b[n:min(int64(len(b)), max(st.Size-off, int64(n)))]; allUnused(fd, off+int64(n), int64(len(z))) {
+			unix.Pwrite(fd, make([]byte, len(z)), off+int64(n))
+		}
+		if n == 0 {
+			full = false
+			return 0, unix.ENOSPC
+		}
+		return unix.Pwrite(fd, b[:n], off)
+	}
+}
+
+// pwriteFails: zerosLeft may fail.
+var pwriteFails atomic.Bool
+
+// allUnused reports whether there is a hole at [off, off+n) of the file.
+func allUnused(fd int, off, n int64) bool {
+	at, err := unix.Seek(fd, off, unix.SEEK_DATA)
+	return err != nil || at >= off+n
+}
+
+func randomOnFullDisk(t *testing.T, r *rand.Rand) {
+	bs := []int64{4096, 16 << 10, 64 << 10}[r.Intn(3)]
+	e := newSmallEnv(t, Config{BlockSize: bs, ReadAhead: -1, NoStream: true}, "size=4m")
+	e.unsummed = true
+	want := randBytes(r, 8*int(bs)+r.Intn(int(2*bs)))
+	must(t, os.WriteFile(e.b("f"), want, 0644))
+	e.mount()
+	failed, short := 0, 0
+	for step := range 60 {
+		pwriteFails.Store(true)
+		if r.Intn(3) == 0 {
+			e.leaveFree(r.Int63n(4 * bs))
+		} else if r.Intn(6) == 0 {
+			e.leaveFree(2 << 20)
+		}
+		f, err := os.OpenFile(e.m("f"), os.O_RDWR, 0)
+		if errors.Is(err, unix.ENOSPC) { // to list the directory again takes space
+			failed++
+			continue
+		}
+		must(t, err)
+		off := r.Intn(len(want) + 1000)
+		n := 1 + r.Intn(int(3*bs))
+		if r.Intn(2) == 0 {
+			off -= off % int(bs)
+			n = int(bs) * (1 + r.Intn(3))
+		}
+		b := make([]byte, n)
+		if r.Intn(2) == 0 {
+			n, err := unix.Pread(int(f.Fd()), b, int64(off))
+			if err != nil {
+				if err != unix.ENOSPC {
+					t.Fatal(err)
+				}
+				failed++
+			} else if n > 0 && !bytes.Equal(b[:n], want[off:off+n]) {
+				t.Fatalf("step %d: wrong data read, %d bytes at %d", step, n, off)
+			} else if n < min(len(b), len(want)-off) {
+				short++
+			}
+		} else {
+			r.Read(b)
+			n, err := unix.Pwrite(int(f.Fd()), b, int64(off))
+			if err != nil {
+				if err != unix.ENOSPC {
+					t.Fatal(err)
+				}
+				failed++
+				n = 0
+			} else if n < len(b) {
+				short++
+			}
+			if n > 0 {
+				if len(want) < off+n {
+					want = append(want, make([]byte, off+n-len(want))...)
+				}
+				copy(want[off:], b[:n])
+			}
+		}
+		must(t, f.Close())
+		pwriteFails.Store(false)
+		switch r.Intn(12) {
+		case 0, 2:
+			e.sync()
+			e.backingIs("f", want)
+			// Fetch again, so that there is something to go wrong.
+			for {
+				k, _, ok := e.fs.lru.popOldest()
+				if !ok {
+					break
+				}
+				e.fs.evictExtent(k)
+			}
+		case 1:
+			e.killed()
+			e.leaveFree(2 << 20)
+			e.mount()
+			if e.fs.hold.Load() != nil {
+				t.Fatal("held")
+			}
+			if b, err := os.ReadFile(e.m("f")); err != nil || !bytes.Equal(b, want) {
+				t.Fatalf("step %d: wrong after a kill: %v", step, err)
+			}
+		}
+	}
+	e.leaveFree(2 << 20)
+	e.sync()
+	e.backingIs("f", want)
+	t.Logf("block size %d: %d failed, %d short", bs, failed, short)
+	e.unmount()
 }
